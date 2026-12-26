@@ -200,24 +200,28 @@ class BackgroundPlaybackServiceTest {
         assertEquals(customQueue[0].id, PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(customQueueIds, PlayFiPlaybackController.state.value.queueIds)
 
-        // First track clamps cleanly at index 0 without wrapping to last track
+        // First track wraps smoothly around to last track when Previous is pressed
         vm.seekTo(18)
         vm.previousTrack()
-        assertEquals(customQueue[0].id, PlayFiPlaybackController.state.value.currentAudioId)
+        assertEquals(customQueue[2].id, PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(0, PlayFiPlaybackController.state.value.positionSeconds)
         assertEquals(customQueueIds, PlayFiPlaybackController.state.value.queueIds)
 
-        // Next moves strictly index + 1 and clamps at last track without wrapping to first track
+        // Next wraps smoothly around from last track back to first track
+        vm.nextTrack()
+        assertEquals(customQueue[0].id, PlayFiPlaybackController.state.value.currentAudioId)
         vm.nextTrack()
         assertEquals(customQueue[1].id, PlayFiPlaybackController.state.value.currentAudioId)
         vm.nextTrack()
         assertEquals(customQueue[2].id, PlayFiPlaybackController.state.value.currentAudioId)
         vm.seekTo(25)
-        vm.nextTrack() // Already at last track (index 2) -> must NOT wrap to index 0
-        assertEquals(customQueue[2].id, PlayFiPlaybackController.state.value.currentAudioId)
+        vm.nextTrack() // Wraps cleanly from index 2 to index 0
+        assertEquals(customQueue[0].id, PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(0, PlayFiPlaybackController.state.value.positionSeconds)
         assertEquals(customQueueIds, PlayFiPlaybackController.state.value.queueIds)
 
+        vm.previousTrack() // 0 -> 2
+        assertEquals(customQueue[2].id, PlayFiPlaybackController.state.value.currentAudioId)
         vm.previousTrack() // 2 -> 1
         assertEquals(customQueue[1].id, PlayFiPlaybackController.state.value.currentAudioId)
         vm.previousTrack() // 1 -> 0
@@ -354,11 +358,18 @@ class BackgroundPlaybackServiceTest {
         assertEquals(0, PlayFiPlaybackController.state.value.positionSeconds)
         assertTrue(PlayFiPlaybackController.state.value.isPlaying)
 
-        // Cycling again disables repeat without ever enabling RepeatMode.ALL
+        // Cycling again disables repeat without ever enabling RepeatMode.ALL;
+        // starting at playlist[2] completes the forward cycle (2 -> 0 -> 1) and stops cleanly on playlist[1].
         vm.cycleRepeatMode()
         assertEquals(RepeatMode.OFF, PlayFiPlaybackController.state.value.repeatMode)
         PlayFiPlaybackController.handleAudioTrackCompleted()
-        assertEquals(playlist[2].id, PlayFiPlaybackController.state.value.currentAudioId)
+        assertEquals(playlist[0].id, PlayFiPlaybackController.state.value.currentAudioId)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+        PlayFiPlaybackController.handleAudioTrackCompleted()
+        assertEquals(playlist[1].id, PlayFiPlaybackController.state.value.currentAudioId)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+        PlayFiPlaybackController.handleAudioTrackCompleted()
+        assertEquals(playlist[1].id, PlayFiPlaybackController.state.value.currentAudioId)
         assertFalse(PlayFiPlaybackController.state.value.isPlaying)
         assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
         assertEquals(PauseReason.STOPPED, PlayFiPlaybackController.state.value.pauseReason)
@@ -471,28 +482,42 @@ class BackgroundPlaybackServiceTest {
         assertEquals("song_1", PlayFiPlaybackController.state.value.currentAudioId)
         assertTrue(PlayFiPlaybackController.state.value.isPlaying)
 
-        // Song 1 finishes -> stops completely at beginning (does NOT wrap to Song 7)
+        // Song 1 finishes -> wraps around to Song 7 -> Song 6 -> stops after completing full cycle (5 -> 4 -> 3 -> 2 -> 1 -> 7 -> 6)
         PlayFiPlaybackController.handleAudioTrackCompleted()
-        assertEquals("song_1", PlayFiPlaybackController.state.value.currentAudioId)
+        assertEquals("song_7", PlayFiPlaybackController.state.value.currentAudioId)
+        assertEquals(PlaybackDirection.REVERSE, PlayFiPlaybackController.state.value.playbackDirection)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+
+        PlayFiPlaybackController.handleAudioTrackCompleted()
+        assertEquals("song_6", PlayFiPlaybackController.state.value.currentAudioId)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+
+        PlayFiPlaybackController.handleAudioTrackCompleted()
+        assertEquals("song_6", PlayFiPlaybackController.state.value.currentAudioId)
         assertFalse(PlayFiPlaybackController.state.value.isPlaying)
         assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
         assertEquals(PauseReason.STOPPED, PlayFiPlaybackController.state.value.pauseReason)
 
-        // Start on Song 5, click Next ONCE -> plays Song 6 and activates continuous forward playback
+        // Start on Song 5, click Next ONCE -> plays Song 6 and completes full forward cycle (5 -> 6 -> 7 -> 1 -> 2 -> 3 -> 4)
         PlayFiPlaybackController.playMedia(songs[4], startPositionSeconds = 0, requestService = false)
         vm.nextTrack()
         assertEquals("song_6", PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(PlaybackDirection.FORWARD, PlayFiPlaybackController.state.value.playbackDirection)
         assertTrue(PlayFiPlaybackController.state.value.isPlaying)
 
-        // Finishes naturally -> automatically plays Song 7 -> finishes -> stops completely (does NOT wrap to Song 1)
         PlayFiPlaybackController.handleAudioTrackCompleted()
         assertEquals("song_7", PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(PlaybackDirection.FORWARD, PlayFiPlaybackController.state.value.playbackDirection)
         assertTrue(PlayFiPlaybackController.state.value.isPlaying)
 
+        for (wrapped in 1..4) {
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            assertEquals("song_$wrapped", PlayFiPlaybackController.state.value.currentAudioId)
+            assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+        }
+
         PlayFiPlaybackController.handleAudioTrackCompleted()
-        assertEquals("song_7", PlayFiPlaybackController.state.value.currentAudioId)
+        assertEquals("song_4", PlayFiPlaybackController.state.value.currentAudioId)
         assertFalse(PlayFiPlaybackController.state.value.isPlaying)
         assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
         assertEquals(PauseReason.STOPPED, PlayFiPlaybackController.state.value.pauseReason)

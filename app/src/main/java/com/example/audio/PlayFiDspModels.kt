@@ -377,14 +377,14 @@ object BuiltInPresets {
     fun defaultDeepSubReverbEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -15f,
-        bandsDb = listOf(15f, 4f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
     )
 
     fun defaultDeepSubReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 21f,
-        distancePercent = 38f,
-        spreadPercent = 91f,
+        volumePercent = 18f,
+        distancePercent = 100f,
+        spreadPercent = 100f,
     )
 
     fun defaultDeepSubReverbSub(): SubState = SubState(
@@ -726,7 +726,7 @@ object BuiltInPresets {
         id = DEEP_SUB_REVERB_ID,
         name = DEEP_SUB_REVERB_NAME,
         gainDb = -15f,
-        bandsDb = listOf(15f, 4f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
         isCustom = false,
         audioOnly = true,
         supportsAudio = true,

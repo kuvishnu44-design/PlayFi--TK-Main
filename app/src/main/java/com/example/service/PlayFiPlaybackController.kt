@@ -77,6 +77,7 @@ data class PlaybackSnapshot(
     val shuffleEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val playbackDirection: PlaybackDirection = PlaybackDirection.FORWARD,
+    val cycleStartId: String = "",
     val playbackSpeed: Float = 1.0f,
     val isDucked: Boolean = false,
     val catalog: List<MediaItem> = emptyList(),
@@ -111,6 +112,7 @@ object PlayFiPlaybackController {
     private const val KEY_SHUFFLE = "shuffle_enabled"
     private const val KEY_REPEAT = "repeat_mode"
     private const val KEY_PLAYBACK_DIRECTION = "playback_direction"
+    private const val KEY_CYCLE_START_ID = "cycle_start_id"
     private const val KEY_SPEED = "playback_speed"
     private const val KEY_VIDEO_RESUME_MAP = "video_resume_positions_ms"
     private const val KEY_LAST_VIDEO_ID = "last_video_id"
@@ -327,6 +329,10 @@ object PlayFiPlaybackController {
                     PauseReason.STOPPED
                 }
 
+                val resolvedCycleStartId = persisted.cycleStartId
+                    .takeIf { it.isNotBlank() && (resolvedQueue.isEmpty() || it in resolvedQueue) }
+                    ?: resolvedAudioId
+
                 _state.value = PlaybackSnapshot(
                     currentAudioId = resolvedAudioId,
                     activeVideoOverlayId = null,
@@ -342,6 +348,7 @@ object PlayFiPlaybackController {
                     shuffleEnabled = persisted.shuffleEnabled,
                     repeatMode = persisted.repeatMode,
                     playbackDirection = persisted.playbackDirection,
+                    cycleStartId = resolvedCycleStartId,
                     playbackSpeed = persisted.playbackSpeed,
                     catalog = effectiveCatalog,
                 )
@@ -395,12 +402,16 @@ object PlayFiPlaybackController {
                 if (s.activeVideoOverlayId == null) {
                     savedAudioPositionMs = preservedPosMs
                 }
+                val resolvedCycleStartId = s.cycleStartId
+                    .takeIf { it.isNotBlank() && (resolvedQueue.isEmpty() || it in resolvedQueue) }
+                    ?: resolvedAudioId
                 s.copy(
                     catalog = mergedCatalog,
                     currentAudioId = resolvedAudioId,
                     currentItem = current,
                     queueIds = resolvedQueue,
                     shuffledQueueIds = resolvedShuffled,
+                    cycleStartId = resolvedCycleStartId,
                     positionMs = preservedPosMs,
                     positionSeconds = preservedPosSec,
                 )
@@ -686,6 +697,7 @@ object PlayFiPlaybackController {
         queueIdsOverride: List<String>? = null,
         startPositionMsOverride: Long? = null,
         playbackDirectionOverride: PlaybackDirection? = null,
+        resetCycleAnchor: Boolean = true,
     ) {
         synchronized(playbackLock) {
             val maxDurMs = item.durationSeconds.coerceAtLeast(0).toLong() * 1000L
@@ -765,6 +777,11 @@ object PlayFiPlaybackController {
                         }
                     }
                     val nextDirection = playbackDirectionOverride ?: PlaybackDirection.FORWARD
+                    val nextCycleStartId = if (resetCycleAnchor || s.cycleStartId.isBlank() || s.cycleStartId !in updatedQueue) {
+                        item.id
+                    } else {
+                        s.cycleStartId
+                    }
                     s.copy(
                         catalog = mergedCatalog,
                         currentAudioId = item.id,
@@ -773,6 +790,7 @@ object PlayFiPlaybackController {
                         queueIds = updatedQueue,
                         shuffledQueueIds = updatedShuffledQueue,
                         playbackDirection = nextDirection,
+                        cycleStartId = nextCycleStartId,
                         positionSeconds = clampedSec,
                         positionMs = clampedMs,
                         activeDurationMs = maxDurMs,
@@ -954,11 +972,13 @@ object PlayFiPlaybackController {
             if (activeItem.type == MediaType.AUDIO) {
                 savedAudioPositionMs = resumePosMs
             }
+            val restartingAfterStop = s.isSessionStopped && activeItem.type == MediaType.AUDIO
             _state.update {
                 it.copy(
                     currentItem = activeItem,
                     positionSeconds = resumePosSec,
                     positionMs = resumePosMs,
+                    cycleStartId = if (restartingAfterStop || it.cycleStartId.isBlank()) activeItem.id else it.cycleStartId,
                     isPlaying = true,
                     isSessionStopped = false,
                     pauseReason = PauseReason.NONE,
@@ -1258,22 +1278,14 @@ object PlayFiPlaybackController {
             val idx = order.indexOf(s.currentAudioId)
             if (idx == -1) return
 
-            val nextIndex = idx + 1
-            if (nextIndex !in order.indices) {
-                _state.update { it.copy(playbackDirection = PlaybackDirection.FORWARD) }
-                seekTo(0)
-                if (!s.isPlaying && !s.isSessionStopped) {
-                    resumePlayback(notifyService = notifyService, userInitiated = true)
-                }
-                persistSession(synchronous = false)
-                return
-            }
+            val nextIndex = nextCycleIndex(idx, order.size, PlaybackDirection.FORWARD)
             val nextItem = audioCatalog.firstOrNull { it.id == order[nextIndex] } ?: return
             playMedia(
                 item = nextItem,
                 startPositionSeconds = 0,
                 requestService = notifyService,
                 playbackDirectionOverride = PlaybackDirection.FORWARD,
+                resetCycleAnchor = s.isSessionStopped,
             )
         }
     }
@@ -1292,22 +1304,14 @@ object PlayFiPlaybackController {
             val idx = order.indexOf(s.currentAudioId)
             if (idx == -1) return
 
-            val prevIndex = idx - 1
-            if (prevIndex !in order.indices) {
-                _state.update { it.copy(playbackDirection = PlaybackDirection.REVERSE) }
-                seekTo(0)
-                if (!s.isPlaying && !s.isSessionStopped) {
-                    resumePlayback(notifyService = notifyService, userInitiated = true)
-                }
-                persistSession(synchronous = false)
-                return
-            }
+            val prevIndex = nextCycleIndex(idx, order.size, PlaybackDirection.REVERSE)
             val prevItem = audioCatalog.firstOrNull { it.id == order[prevIndex] } ?: return
             playMedia(
                 item = prevItem,
                 startPositionSeconds = 0,
                 requestService = notifyService,
                 playbackDirectionOverride = PlaybackDirection.REVERSE,
+                resetCycleAnchor = s.isSessionStopped,
             )
         }
     }
@@ -1359,11 +1363,14 @@ object PlayFiPlaybackController {
                     s.copy(
                         shuffleEnabled = true,
                         shuffledQueueIds = shuffled,
+                        cycleStartId = s.currentAudioId.ifBlank { shuffled.firstOrNull().orEmpty() },
                     )
                 } else {
                     s.copy(
                         shuffleEnabled = false,
                         shuffledQueueIds = emptyList(),
+                        cycleStartId = s.cycleStartId.takeIf { it.isNotBlank() && it in s.queueIds }
+                            ?: s.currentAudioId,
                     )
                 }
             }
@@ -1432,9 +1439,14 @@ object PlayFiPlaybackController {
                 } else {
                     emptyList()
                 }
+                val nextCycleStartId = s.cycleStartId
+                    .takeIf { it.isNotBlank() && it in deduped }
+                    ?: s.currentAudioId.takeIf { it in deduped }
+                    ?: deduped.firstOrNull().orEmpty()
                 s.copy(
                     queueIds = deduped,
                     shuffledQueueIds = updatedShuffled,
+                    cycleStartId = nextCycleStartId,
                 )
             }
             persistSession(synchronous = false)
@@ -1469,12 +1481,18 @@ object PlayFiPlaybackController {
                 }
                 val nextItem = nextVideoId?.let { vid -> updatedCatalog.firstOrNull { it.id == vid } }
                     ?: updatedCatalog.firstOrNull { it.id == nextAudioId }
+                val nextCycleStartId = when {
+                    s.cycleStartId == itemId -> nextAudioId
+                    s.cycleStartId.isNotBlank() && s.cycleStartId in updatedQueue -> s.cycleStartId
+                    else -> nextAudioId
+                }
                 s.copy(
                     catalog = updatedCatalog,
                     queueIds = updatedQueue,
                     shuffledQueueIds = updatedShuffled,
                     activeVideoOverlayId = nextVideoId,
                     currentAudioId = nextAudioId,
+                    cycleStartId = nextCycleStartId,
                     currentItem = nextItem,
                     activeDurationMs = if (shouldStopAudio || shouldStopVideo) {
                         (nextItem?.durationSeconds?.coerceAtLeast(0) ?: 0).toLong() * 1000L
@@ -1801,6 +1819,15 @@ object PlayFiPlaybackController {
         return if (missing.isEmpty()) kept else kept + missing
     }
 
+    private fun nextCycleIndex(currentIndex: Int, size: Int, direction: PlaybackDirection): Int {
+        if (size <= 1) return 0
+        return if (direction == PlaybackDirection.REVERSE) {
+            (currentIndex - 1 + size) % size
+        } else {
+            (currentIndex + 1) % size
+        }
+    }
+
     internal fun handleAudioTrackCompleted() {
         synchronized(playbackLock) {
             val s = _state.value
@@ -1815,6 +1842,7 @@ object PlayFiPlaybackController {
                         startPositionSeconds = 0,
                         requestService = true,
                         playbackDirectionOverride = direction,
+                        resetCycleAnchor = false,
                     )
                 } else {
                     seekTo(0)
@@ -1822,25 +1850,28 @@ object PlayFiPlaybackController {
                 return
             }
 
-            // Strict sequential playback: automatic playlist wrapping and RepeatMode.ALL are disabled.
+            // Single-pass folder playback cycle: wraps seamlessly between first and last song
+            // in the chosen direction and stops only after every song in the folder has played once.
             val order = activePlaybackOrder(s)
             val currentIndex = order.indexOf(s.currentAudioId)
-            val nextIndex = if (direction == PlaybackDirection.REVERSE) {
-                currentIndex - 1
-            } else {
-                currentIndex + 1
-            }
-            if (currentIndex >= 0 && nextIndex in order.indices) {
+            if (order.isNotEmpty() && currentIndex >= 0) {
+                val effectiveCycleStartId = s.cycleStartId
+                    .takeIf { it.isNotBlank() && it in order }
+                    ?: order[currentIndex]
+                val nextIndex = nextCycleIndex(currentIndex, order.size, direction)
                 val nextId = order[nextIndex]
-                val nextItem = s.catalog.firstOrNull { it.id == nextId && it.type == MediaType.AUDIO }
-                if (nextItem != null) {
-                    playMedia(
-                        item = nextItem,
-                        startPositionSeconds = 0,
-                        requestService = true,
-                        playbackDirectionOverride = direction,
-                    )
-                    return
+                if (nextId != effectiveCycleStartId) {
+                    val nextItem = s.catalog.firstOrNull { it.id == nextId && it.type == MediaType.AUDIO }
+                    if (nextItem != null) {
+                        playMedia(
+                            item = nextItem,
+                            startPositionSeconds = 0,
+                            requestService = true,
+                            playbackDirectionOverride = direction,
+                            resetCycleAnchor = false,
+                        )
+                        return
+                    }
                 }
             }
 
@@ -1868,6 +1899,16 @@ object PlayFiPlaybackController {
         }
         resumeOnFocusGain = false
         val wasDucked = currentSnapshot.isDucked
+        fallbackRampGeneration++
+        // Tear down playback resources cleanly BEFORE emitting isSessionStopped so
+        // PlayFiPlaybackService's Immediate observer never runs stopSelf() mid-teardown.
+        runCatching { releaseRealAudioPlayers() }
+        runCatching { audioEngine.stopAndReset() }
+        runCatching { abandonAudioFocus() }
+        if (wasDucked) {
+            runCatching { audioEngine.setDucking(false) }
+        }
+        runCatching { stopEngineAndTicker(keepWarm = false) }
         _state.update {
             it.copy(
                 isPlaying = false,
@@ -1879,13 +1920,7 @@ object PlayFiPlaybackController {
                 activeDurationMs = durMs,
             )
         }
-        fallbackRampGeneration++
-        releaseRealAudioPlayers()
-        audioEngine.stopAndReset()
-        abandonAudioFocus()
-        if (wasDucked) audioEngine.setDucking(false)
-        stopEngineAndTicker(keepWarm = false)
-        persistSession(synchronous = true, flushToDisk = false)
+        runCatching { persistSession(synchronous = true, flushToDisk = false) }
     }
 
     private fun releaseRealAudioPlayers() {
@@ -2134,6 +2169,7 @@ object PlayFiPlaybackController {
         val shuffleEnabledSnapshot = s.shuffleEnabled
         val repeatModeSnapshot = s.repeatMode
         val playbackDirectionSnapshot = s.playbackDirection
+        val cycleStartIdSnapshot = s.cycleStartId
         val playbackSpeedSnapshot = s.playbackSpeed
         val activeVideoOverlayIdSnapshot = s.activeVideoOverlayId
         val isSessionStoppedSnapshot = s.isSessionStopped
@@ -2204,6 +2240,7 @@ object PlayFiPlaybackController {
                     .putBoolean(KEY_SHUFFLE, shuffleEnabledSnapshot)
                     .putString(KEY_REPEAT, repeatModeSnapshot.name)
                     .putString(KEY_PLAYBACK_DIRECTION, playbackDirectionSnapshot.name)
+                    .putString(KEY_CYCLE_START_ID, cycleStartIdSnapshot)
                     .putFloat(KEY_SPEED, playbackSpeedSnapshot)
                     .putString(KEY_VIDEO_RESUME_MAP, videoMapJson)
                     .putString(KEY_LAST_VIDEO_ID, activeVideoOverlayIdSnapshot.orEmpty())
@@ -2277,6 +2314,7 @@ object PlayFiPlaybackController {
         val shuffleEnabled: Boolean,
         val repeatMode: RepeatMode,
         val playbackDirection: PlaybackDirection,
+        val cycleStartId: String,
         val playbackSpeed: Float,
         val videoResumeMap: Map<String, Long>,
         val isSessionStopped: Boolean,
@@ -2317,6 +2355,7 @@ object PlayFiPlaybackController {
                     ?: PlaybackDirection.FORWARD.name,
             )
         }.getOrDefault(PlaybackDirection.FORWARD)
+        val cycleStartId = prefs.getString(KEY_CYCLE_START_ID, "").orEmpty()
         val speed = prefs.getFloat(KEY_SPEED, 1.0f).coerceIn(0.25f, 3.0f)
         val isSessionStopped = prefs.getBoolean(KEY_IS_SESSION_STOPPED, true)
         val pauseReason = runCatching {
@@ -2360,6 +2399,7 @@ object PlayFiPlaybackController {
             shuffleEnabled = shuffle,
             repeatMode = repeat,
             playbackDirection = direction,
+            cycleStartId = cycleStartId,
             playbackSpeed = speed,
             videoResumeMap = videoMap,
             isSessionStopped = isSessionStopped,

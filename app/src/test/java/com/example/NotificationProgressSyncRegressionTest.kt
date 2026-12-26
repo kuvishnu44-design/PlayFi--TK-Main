@@ -293,13 +293,22 @@ class NotificationProgressSyncRegressionTest {
             assertEquals(0L, service.getMediaSessionPlaybackStateForTesting()!!.position)
             assertEquals(songs[0].durationSeconds, shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getInt(Notification.EXTRA_PROGRESS_MAX))
 
-            // Turn repeat OFF, jump to last song, complete -> stops cleanly at end of playlist
+            // Turn repeat OFF, jump to songs[2], complete full cycle (2 -> 0 -> 1) -> stops cleanly on songs[1]
             PlayFiPlaybackController.cycleRepeatMode()
             assertEquals(RepeatMode.OFF, PlayFiPlaybackController.state.value.repeatMode)
             PlayFiPlaybackController.playMedia(songs[2], startPositionSeconds = 0, requestService = false)
             mainLooper.idle()
             PlayFiPlaybackController.handleAudioTrackCompleted()
             mainLooper.idle()
+            assertEquals(songs[0].id, PlayFiPlaybackController.state.value.currentAudioId)
+            assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            mainLooper.idle()
+            assertEquals(songs[1].id, PlayFiPlaybackController.state.value.currentAudioId)
+            assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            mainLooper.idle()
+            assertEquals(songs[1].id, PlayFiPlaybackController.state.value.currentAudioId)
             assertFalse(PlayFiPlaybackController.state.value.isPlaying)
             assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
             assertEquals(PlaybackState.STATE_STOPPED, service.getMediaSessionPlaybackStateForTesting()!!.state)

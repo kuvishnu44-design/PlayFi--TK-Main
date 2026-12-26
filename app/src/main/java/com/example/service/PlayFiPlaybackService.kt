@@ -107,6 +107,7 @@ class PlayFiPlaybackService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         initWakeLock()
+        renderThemedFallbackArtwork()
         initMediaSession()
         registerNoisyReceiver()
         observePlaybackState()
@@ -220,6 +221,7 @@ class PlayFiPlaybackService : Service() {
         themedFallbackArtwork = null
         lastArtworkKey = ""
         inFlightArtworkKey = ""
+        missingStorageArtworkUris.clear()
         lastMetadataKey = null
         lastPlaybackStateKey = null
         lastRenderedKey = null
@@ -326,7 +328,7 @@ class PlayFiPlaybackService : Service() {
             PlayFiPlaybackController.state.collectLatest { snapshot ->
                 if (isServiceDestroyed) return@collectLatest
                 if (snapshot.isSessionStopped) {
-                    if (isForegroundActive || mediaSession?.isActive == true || lastRenderedKey != null) {
+                    if (isForegroundActive || lastRenderedKey != null) {
                         handleExplicitStop()
                     }
                     return@collectLatest
@@ -663,6 +665,7 @@ class PlayFiPlaybackService : Service() {
         artworkLoadJob?.cancel()
         artworkLoadJob = null
         inFlightArtworkKey = ""
+        missingStorageArtworkUris.clear()
         cachedArtwork = null
         lastArtworkKey = ""
         lastRenderedKey = null
@@ -687,7 +690,10 @@ class PlayFiPlaybackService : Service() {
             notificationManager.cancel(NOTIFICATION_ID)
         } catch (_: Throwable) {
         }
-        stopSelf()
+        try {
+            stopSelf()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun buildContentPendingIntent(): PendingIntent {
@@ -745,6 +751,29 @@ class PlayFiPlaybackService : Service() {
 
     private var lastArtworkKey: String = ""
     private var inFlightArtworkKey: String = ""
+    private val missingStorageArtworkUris = LinkedHashSet<String>()
+
+    private fun recordMissingStorageArtwork(uriKey: String) {
+        if (uriKey.isEmpty()) return
+        missingStorageArtworkUris.remove(uriKey)
+        missingStorageArtworkUris.add(uriKey)
+        while (missingStorageArtworkUris.size > MAX_MISSING_ARTWORK_CACHE) {
+            val eldest = missingStorageArtworkUris.iterator().next()
+            missingStorageArtworkUris.remove(eldest)
+        }
+    }
+
+    private fun toNotificationSafeBitmap(bitmap: Bitmap?): Bitmap? {
+        if (bitmap == null || bitmap.isRecycled) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE) {
+            return try {
+                bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return bitmap
+    }
 
     private fun resolveArtwork(itemId: String, resId: Int, storageUri: String? = null): Bitmap? {
         val cachedStorageBmp = if (!storageUri.isNullOrBlank()) {
@@ -762,12 +791,13 @@ class PlayFiPlaybackService : Service() {
             resId != 0 && resId != R.drawable.ic_playfi_mark -> "res:$resId"
             else -> "themed_fallback"
         }
-        if (key == "themed_fallback") {
-            val fallback = themedFallbackArtwork?.takeUnless { it.isRecycled }
-            if (fallback != null) {
+        val hasCustomResFallback = resId != 0 && resId != R.drawable.ic_playfi_mark
+        if (key == "themed_fallback" || (key.startsWith("storage:") && !hasCustomResFallback && key in missingStorageArtworkUris)) {
+            val fallback = renderThemedFallbackArtwork()
+            if (fallback != null && !fallback.isRecycled) {
                 artworkLoadJob?.cancel()
                 inFlightArtworkKey = ""
-                lastArtworkKey = key
+                lastArtworkKey = "themed_fallback"
                 lastArtworkResId = resId
                 cachedArtwork = fallback
                 return fallback
@@ -778,23 +808,30 @@ class PlayFiPlaybackService : Service() {
             if (existing != null && !existing.isRecycled) return existing
         }
         if (cachedStorageBmp != null) {
-            artworkLoadJob?.cancel()
-            inFlightArtworkKey = ""
-            lastArtworkKey = key
-            lastArtworkResId = resId
-            cachedArtwork = cachedStorageBmp
-            return cachedStorageBmp
+            val safeBmp = toNotificationSafeBitmap(cachedStorageBmp)
+            if (safeBmp != null) {
+                missingStorageArtworkUris.remove(key)
+                artworkLoadJob?.cancel()
+                inFlightArtworkKey = ""
+                lastArtworkKey = key
+                lastArtworkResId = resId
+                cachedArtwork = safeBmp
+                return safeBmp
+            }
         }
-        // Immediately drop the previous song's bitmap so stale artwork NEVER leaks onto a new track.
+        // Immediately replace the previous song's bitmap with PlayFi's stable pre-warmed fallback
+        // artwork so stale art never leaks AND colorized MediaStyle notifications never drop
+        // largeIcon/METADATA_KEY_ALBUM_ART to null mid-transition (preventing brightness flashes).
+        val placeholder = renderThemedFallbackArtwork()
         if (key != lastArtworkKey) {
-            cachedArtwork = null
-            lastArtworkKey = ""
+            cachedArtwork = placeholder
+            lastArtworkKey = if (placeholder != null) "themed_fallback" else ""
         }
         if (inFlightArtworkKey != key) {
             inFlightArtworkKey = key
             artworkLoadJob?.cancel()
             artworkLoadJob = serviceScope.launch {
-                val decoded = if (!storageUri.isNullOrBlank()) {
+                val decodedRaw = if (!storageUri.isNullOrBlank()) {
                     val embedded = try {
                         com.example.ui.components.MediaThumbnailCache.load(
                             context = applicationContext,
@@ -806,27 +843,29 @@ class PlayFiPlaybackService : Service() {
                     } catch (_: Throwable) {
                         null
                     }
-                    embedded ?: withContext(Dispatchers.Default) {
-                        if (resId != 0 && resId != R.drawable.ic_playfi_mark) {
+                    if (embedded != null) {
+                        toNotificationSafeBitmap(embedded)
+                    } else if (hasCustomResFallback) {
+                        withContext(Dispatchers.Default) {
                             try {
-                                decodeScaledResource(resId, 256) ?: renderThemedFallbackArtwork()
+                                decodeScaledResource(resId, 256)
                             } catch (_: Throwable) {
-                                renderThemedFallbackArtwork()
+                                null
                             }
-                        } else {
-                            renderThemedFallbackArtwork()
                         }
+                    } else {
+                        null
                     }
                 } else {
                     withContext(Dispatchers.Default) {
-                        if (resId != 0 && resId != R.drawable.ic_playfi_mark) {
+                        if (hasCustomResFallback) {
                             try {
-                                decodeScaledResource(resId, 256) ?: renderThemedFallbackArtwork()
+                                decodeScaledResource(resId, 256)
                             } catch (_: Throwable) {
-                                renderThemedFallbackArtwork()
+                                null
                             }
                         } else {
-                            renderThemedFallbackArtwork()
+                            null
                         }
                     }
                 }
@@ -834,17 +873,34 @@ class PlayFiPlaybackService : Service() {
                 inFlightArtworkKey = ""
                 val latest = PlayFiPlaybackController.state.value
                 if (latest.isSessionStopped || latest.activeMediaItem?.id != itemId) return@launch
-                if (decoded != null && !decoded.isRecycled) {
+                if (decodedRaw != null && !decodedRaw.isRecycled) {
+                    missingStorageArtworkUris.remove(key)
                     lastArtworkKey = key
                     lastArtworkResId = resId
-                    cachedArtwork = decoded
+                    cachedArtwork = decodedRaw
                     val keepFg = latest.isAudioBackgroundPlayback &&
                         (latest.isPlaying || latest.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT)
                     syncSessionAndNotification(latest, forceForeground = keepFg)
+                } else {
+                    if (key.startsWith("storage:") && !hasCustomResFallback) {
+                        recordMissingStorageArtwork(key)
+                    }
+                    // Skip redundant notify()/setMetadata() if the stable themed fallback is already shown.
+                    if (lastArtworkKey != "themed_fallback" || cachedArtwork == null || cachedArtwork?.isRecycled == true) {
+                        val fallback = renderThemedFallbackArtwork()
+                        if (fallback != null && !fallback.isRecycled) {
+                            lastArtworkKey = "themed_fallback"
+                            lastArtworkResId = resId
+                            cachedArtwork = fallback
+                            val keepFg = latest.isAudioBackgroundPlayback &&
+                                (latest.isPlaying || latest.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT)
+                            syncSessionAndNotification(latest, forceForeground = keepFg)
+                        }
+                    }
                 }
             }
         }
-        return null
+        return placeholder
     }
 
     private fun decodeScaledResource(resId: Int, targetPx: Int): Bitmap? {
@@ -921,6 +977,7 @@ class PlayFiPlaybackService : Service() {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && !isForegroundActive) {
             cachedArtwork = null
             themedFallbackArtwork = null
+            missingStorageArtworkUris.clear()
             lastArtworkKey = ""
         }
     }
@@ -934,6 +991,7 @@ class PlayFiPlaybackService : Service() {
         if (!isForegroundActive) {
             cachedArtwork = null
             themedFallbackArtwork = null
+            missingStorageArtworkUris.clear()
             lastArtworkKey = ""
         }
     }
@@ -1007,5 +1065,6 @@ class PlayFiPlaybackService : Service() {
         private const val REQUEST_DELETE = 106
         private const val PLAYBACK_STATE_PLAYING_DRIFT_RESYNC_MS = 1_000L
         private const val PLAYBACK_STATE_PAUSED_DRIFT_RESYNC_MS = 250L
+        private const val MAX_MISSING_ARTWORK_CACHE = 256
     }
 }

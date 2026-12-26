@@ -214,7 +214,7 @@ class PlaylistBoundarySequentialPlaybackTest {
     }
 
     @Test
-    fun legacyPersistedRepeatAllIsDisabledAndManualBoundaryClicksDoNotWrap() {
+    fun legacyPersistedRepeatAllIsDisabledAndManualBoundaryClicksWrapAround() {
         val songs = create50Songs()
         val songIds = songs.map { it.id }
 
@@ -239,33 +239,206 @@ class PlaylistBoundarySequentialPlaybackTest {
         }
         assertEquals(RepeatMode.OFF, PlayFiPlaybackController.state.value.repeatMode)
 
-        // Manual Next at Song 50 stays at Song 50 (never wraps to Song 1)
+        // Manual Next at Song 50 wraps smoothly to Song 1
         PlayFiPlaybackController.playMedia(songs[49], startPositionSeconds = 12, requestService = false)
         vm.nextTrack()
+        assertEquals("song_1", PlayFiPlaybackController.state.value.currentAudioId)
+        assertEquals(0, PlayFiPlaybackController.state.value.positionSeconds)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+
+        // Manual Previous at Song 1 wraps smoothly back to Song 50
+        vm.previousTrack()
         assertEquals("song_50", PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(0, PlayFiPlaybackController.state.value.positionSeconds)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
 
-        // After stopping at Song 50, manual Next stays stopped on Song 50 without restarting/wrapping
+        // When forward cycle started at Song 50 completes Song 49, playback stops cleanly on Song 49
+        PlayFiPlaybackController.playMedia(songs[49], startPositionSeconds = 0, requestService = false)
+        for (expected in (1..49)) {
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            assertEquals("song_$expected", PlayFiPlaybackController.state.value.currentAudioId)
+            assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+        }
         PlayFiPlaybackController.handleAudioTrackCompleted()
+        assertEquals("song_49", PlayFiPlaybackController.state.value.currentAudioId)
+        assertFalse(PlayFiPlaybackController.state.value.isPlaying)
         assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
+
+        // After cycle stops, Next/Previous remain functional and wrap seamlessly
         vm.nextTrack()
         assertEquals("song_50", PlayFiPlaybackController.state.value.currentAudioId)
-        assertFalse(PlayFiPlaybackController.state.value.isPlaying)
-        assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+        assertFalse(PlayFiPlaybackController.state.value.isSessionStopped)
+    }
 
-        // Manual Previous at Song 1 stays at Song 1 (never wraps to Song 50)
-        PlayFiPlaybackController.playMedia(songs[0], startPositionSeconds = 15, requestService = false)
-        vm.previousTrack()
-        assertEquals("song_1", PlayFiPlaybackController.state.value.currentAudioId)
-        assertEquals(0, PlayFiPlaybackController.state.value.positionSeconds)
+    @Test
+    fun folderForwardCycleFromSong13Plays50SongsOnceAndStopsWithoutClosingApp() {
+        val songs = create50Songs().map { it.copy(folder = "RoadTrip50") }
+        val songIds = songs.map { it.id }
 
-        // Completing Song 1 in reverse stops cleanly on Song 1, and manual Previous stays stopped
-        PlayFiPlaybackController.handleAudioTrackCompleted()
-        assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
-        vm.previousTrack()
-        assertEquals("song_1", PlayFiPlaybackController.state.value.currentAudioId)
-        assertFalse(PlayFiPlaybackController.state.value.isPlaying)
-        assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
+        val vm = PlayFiViewModel(app)
+        vm.setMediaItemsForTesting(songs)
+        vm.selectAudioFolder("RoadTrip50")
+        vm.openMediaWithQueue(songs[12], songIds) // Song 13 (0-based index 12)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val activityController = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(app, MainActivity::class.java).putExtra(PlayFiPlaybackService.EXTRA_OPEN_AUDIO_PLAYER, true),
+        ).create().start().resume()
+        val activity = activityController.get()
+
+        try {
+            val played = mutableListOf<String>()
+            played.add(PlayFiPlaybackController.state.value.currentAudioId)
+            assertEquals("song_13", played.first())
+            assertEquals(PlaybackDirection.FORWARD, PlayFiPlaybackController.state.value.playbackDirection)
+            assertEquals("song_13", PlayFiPlaybackController.state.value.cycleStartId)
+
+            val expectedOrder = ((13..50) + (1..12)).map { "song_$it" }
+            for (step in 1 until 50) {
+                PlayFiPlaybackController.handleAudioTrackCompleted()
+                val cur = PlayFiPlaybackController.state.value
+                assertEquals(expectedOrder[step], cur.currentAudioId)
+                assertTrue("Song ${cur.currentAudioId} must be playing mid-cycle", cur.isPlaying)
+                assertFalse(cur.isSessionStopped)
+                played.add(cur.currentAudioId)
+            }
+
+            assertEquals(expectedOrder, played)
+            assertEquals(50, played.distinct().size)
+
+            // Finishing Song 12 completes the cycle -> stops playback cleanly and keeps app open
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val finalSnap = PlayFiPlaybackController.state.value
+            assertEquals("song_12", finalSnap.currentAudioId)
+            assertFalse(finalSnap.isPlaying)
+            assertTrue(finalSnap.isSessionStopped)
+            assertEquals(PauseReason.STOPPED, finalSnap.pauseReason)
+            assertEquals("RoadTrip50", vm.uiState.value.audioLibrary.selectedFolder)
+            assertEquals(com.example.model.PlayFiTab.AUDIO_PLAYER, vm.uiState.value.currentTab)
+            assertFalse("Activity must NEVER close when folder cycle finishes", activity.isFinishing)
+            assertFalse("Activity must NEVER be destroyed when folder cycle finishes", activity.isDestroyed)
+
+            // Does not auto-restart another cycle
+            PlayFiPlaybackController.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+            assertFalse(PlayFiPlaybackController.state.value.isPlaying)
+            assertEquals("song_12", PlayFiPlaybackController.state.value.currentAudioId)
+        } finally {
+            activityController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun folderReverseCycleFromSong13ViaPreviousPlays50SongsOnceAndStopsWithoutClosingApp() {
+        val songs = create50Songs().map { it.copy(folder = "RoadTrip50") }
+        val songIds = songs.map { it.id }
+
+        val vm = PlayFiViewModel(app)
+        vm.setMediaItemsForTesting(songs)
+        vm.selectAudioFolder("RoadTrip50")
+        vm.openMediaWithQueue(songs[12], songIds) // Start at Song 13
+
+        val activityController = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(app, MainActivity::class.java).putExtra(PlayFiPlaybackService.EXTRA_OPEN_AUDIO_PLAYER, true),
+        ).create().start().resume()
+        val activity = activityController.get()
+
+        try {
+            val played = mutableListOf<String>()
+            played.add(PlayFiPlaybackController.state.value.currentAudioId)
+            assertEquals("song_13", played.first())
+
+            // Press Previous to activate reverse cycle: 13 -> 12 -> ... -> 1 -> 50 -> ... -> 14
+            vm.previousTrack()
+            assertEquals("song_12", PlayFiPlaybackController.state.value.currentAudioId)
+            assertEquals(PlaybackDirection.REVERSE, PlayFiPlaybackController.state.value.playbackDirection)
+            assertEquals("song_13", PlayFiPlaybackController.state.value.cycleStartId)
+            played.add(PlayFiPlaybackController.state.value.currentAudioId)
+
+            val expectedOrder = ((13 downTo 1) + (50 downTo 14)).map { "song_$it" }
+            for (step in 2 until 50) {
+                PlayFiPlaybackController.handleAudioTrackCompleted()
+                val cur = PlayFiPlaybackController.state.value
+                assertEquals(expectedOrder[step], cur.currentAudioId)
+                assertTrue("Song ${cur.currentAudioId} must be playing mid reverse-cycle", cur.isPlaying)
+                assertFalse(cur.isSessionStopped)
+                played.add(cur.currentAudioId)
+            }
+
+            assertEquals(expectedOrder, played)
+            assertEquals(50, played.distinct().size)
+
+            // Finishing Song 14 completes the reverse cycle -> stops cleanly, app stays open
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val finalSnap = PlayFiPlaybackController.state.value
+            assertEquals("song_14", finalSnap.currentAudioId)
+            assertFalse(finalSnap.isPlaying)
+            assertTrue(finalSnap.isSessionStopped)
+            assertEquals(PauseReason.STOPPED, finalSnap.pauseReason)
+            assertEquals("RoadTrip50", vm.uiState.value.audioLibrary.selectedFolder)
+            assertEquals(com.example.model.PlayFiTab.AUDIO_PLAYER, vm.uiState.value.currentTab)
+            assertFalse("Activity must NEVER close when reverse folder cycle finishes", activity.isFinishing)
+            assertFalse("Activity must NEVER be destroyed when reverse folder cycle finishes", activity.isDestroyed)
+        } finally {
+            activityController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun folderCyclesWorkFromDifferentStartingSongsWithNoSkipsOrDuplicates() {
+        val songs = create50Songs()
+        val songIds = songs.map { it.id }
+        PlayFiPlaybackController.updateCatalog(songs)
+        PlayFiPlaybackController.setQueue(songIds)
+
+        val startSongs = listOf(1, 25, 50)
+        for (start in startSongs) {
+            // Forward cycle
+            PlayFiPlaybackController.playMedia(
+                item = songs[start - 1],
+                startPositionSeconds = 0,
+                requestService = false,
+                playbackDirectionOverride = PlaybackDirection.FORWARD,
+            )
+            val fwdExpected = ((start..50) + (1 until start)).map { "song_$it" }
+            val fwdPlayed = mutableListOf(PlayFiPlaybackController.state.value.currentAudioId)
+            repeat(49) {
+                PlayFiPlaybackController.handleAudioTrackCompleted()
+                fwdPlayed.add(PlayFiPlaybackController.state.value.currentAudioId)
+            }
+            assertEquals(fwdExpected, fwdPlayed)
+            assertEquals(50, fwdPlayed.distinct().size)
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
+            assertFalse(PlayFiPlaybackController.state.value.isPlaying)
+            assertEquals(fwdExpected.last(), PlayFiPlaybackController.state.value.currentAudioId)
+
+            // Reverse cycle
+            PlayFiPlaybackController.playMedia(
+                item = songs[start - 1],
+                startPositionSeconds = 0,
+                requestService = false,
+                playbackDirectionOverride = PlaybackDirection.REVERSE,
+            )
+            val revExpected = ((start downTo 1) + (50 downTo start + 1)).map { "song_$it" }
+            val revPlayed = mutableListOf(PlayFiPlaybackController.state.value.currentAudioId)
+            repeat(49) {
+                PlayFiPlaybackController.handleAudioTrackCompleted()
+                revPlayed.add(PlayFiPlaybackController.state.value.currentAudioId)
+            }
+            assertEquals(revExpected, revPlayed)
+            assertEquals(50, revPlayed.distinct().size)
+            PlayFiPlaybackController.handleAudioTrackCompleted()
+            assertTrue(PlayFiPlaybackController.state.value.isSessionStopped)
+            assertFalse(PlayFiPlaybackController.state.value.isPlaying)
+            assertEquals(revExpected.last(), PlayFiPlaybackController.state.value.currentAudioId)
+        }
     }
 
     @Test
