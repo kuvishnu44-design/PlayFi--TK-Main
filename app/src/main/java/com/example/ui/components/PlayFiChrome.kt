@@ -124,7 +124,7 @@ fun PlayFiTopBar(
     onAboutClick: () -> Unit,
     showBackButton: Boolean = false,
     onBackClick: () -> Unit = {},
-    transparentBackground: Boolean = false,
+    transparentBackground: Boolean = true,
     stackedAudioFx: Boolean = false,
     hideAudioFxInOverflow: Boolean = false,
     modifier: Modifier = Modifier,

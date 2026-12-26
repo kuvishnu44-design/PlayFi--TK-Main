@@ -73,7 +73,6 @@ import com.example.ui.screens.VideoLibraryScreen
 import com.example.ui.screens.VideoPlayerScreen
 import com.example.ui.screens.VideosScreen
 import com.example.ui.screens.playFiCobaltBackdrop
-import com.example.ui.theme.CharcoalBackground
 import com.example.ui.theme.PlayFiTheme
 
 class MainActivity : ComponentActivity() {
@@ -275,14 +274,10 @@ private fun PlayFiRoot(
     val onShowDetails = remember(viewModel) { { id: String -> viewModel.openDetails(id) } }
     val onShareItem = remember(context) { { item: MediaItem -> shareMediaItem(context, item) } }
 
-    val rootBackdropModifier = remember(isAudioTab) {
-        if (isAudioTab) Modifier.playFiCobaltBackdrop() else Modifier.background(CharcoalBackground)
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .then(rootBackdropModifier),
+            .playFiCobaltBackdrop(),
     ) {
         Scaffold(
             containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -298,7 +293,7 @@ private fun PlayFiRoot(
                         onSleepTimerClick = onSleepTimerClick,
                         onSortClick = onSortClick,
                         onAboutClick = onAboutClick,
-                        transparentBackground = isAudioTab,
+                        transparentBackground = true,
                     )
                 }
             },
