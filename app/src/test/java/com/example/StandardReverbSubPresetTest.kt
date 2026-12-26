@@ -97,12 +97,12 @@ class StandardReverbSubPresetTest {
         assertEquals(-5f, preset.gainDb, 0.001f)
         assertEquals(listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f), preset.bandsDb)
 
-        // 2. Reverb: ON, Volume 36%, Distance 49%, Spread 60%
+        // 2. Reverb: ON, Volume 22%, Distance 49%, Spread 78%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
-        assertEquals(36f, reverb.volumePercent, 0.001f)
+        assertEquals(22f, reverb.volumePercent, 0.001f)
         assertEquals(49f, reverb.distancePercent, 0.001f)
-        assertEquals(60f, reverb.spreadPercent, 0.001f)
+        assertEquals(78f, reverb.spreadPercent, 0.001f)
 
         // 3. Sub Bass: ON, Volume +12 dB, 32Hz +15 dB, 42Hz +18 dB, 52Hz +15 dB, Mono Sub ON
         val sub = preset.sub!!
@@ -146,9 +146,9 @@ class StandardReverbSubPresetTest {
 
         // Verify Reverb
         assertTrue(live.reverb.enabled)
-        assertEquals(36f, live.reverb.volumePercent, 0.001f)
+        assertEquals(22f, live.reverb.volumePercent, 0.001f)
         assertEquals(49f, live.reverb.distancePercent, 0.001f)
-        assertEquals(60f, live.reverb.spreadPercent, 0.001f)
+        assertEquals(78f, live.reverb.spreadPercent, 0.001f)
 
         // Verify Sub Bass + Mono Sub
         assertTrue(live.sub.enabled)
@@ -377,10 +377,10 @@ class StandardReverbSubPresetTest {
         composeRule.onNodeWithText("4").assertIsDisplayed()
         composeRule.onNodeWithText("9").assertIsDisplayed()
 
-        // Verify Reverb values: 36%, 49%, 60%
-        composeRule.onNodeWithText("36%").assertIsDisplayed()
+        // Verify Reverb values: 22%, 49%, 78%
+        composeRule.onNodeWithText("22%").assertIsDisplayed()
         composeRule.onNodeWithText("49%").assertIsDisplayed()
-        composeRule.onNodeWithText("60%").assertIsDisplayed()
+        composeRule.onNodeWithText("78%").assertIsDisplayed()
 
         // Switch to Sub tab -> Volume +12 dB, 32Hz +15 dB, 42Hz +18 dB, 52Hz +15 dB, Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()

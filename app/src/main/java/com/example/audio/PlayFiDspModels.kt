@@ -233,9 +233,9 @@ object BuiltInPresets {
 
     fun defaultStandardReverbSubReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 36f,
+        volumePercent = 22f,
         distancePercent = 49f,
-        spreadPercent = 60f,
+        spreadPercent = 78f,
     )
 
     fun defaultStandardReverbSubSub(): SubState = SubState(
