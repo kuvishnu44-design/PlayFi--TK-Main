@@ -193,6 +193,15 @@ object BuiltInPresets {
     const val MOVIE_ID = "movie"
     const val MOVIE_NAME = "Movie"
 
+    const val MOVIE_MINIMAL_REVERB_ID = "movie_minimal_reverb"
+    const val MOVIE_MINIMAL_REVERB_NAME = "Movie - Minimal Reverb"
+
+    const val DEVOTIONAL_ID = "devotional"
+    const val DEVOTIONAL_NAME = "Devotional"
+
+    const val DEVOTIONAL_REVERB_ID = "devotional_reverb"
+    const val DEVOTIONAL_REVERB_NAME = "Devotional Reverb"
+
     fun defaultNormalReverbEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -3f,
@@ -353,8 +362,8 @@ object BuiltInPresets {
 
     fun defaultDeepSubSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 12f,
-        gain32HzDb = 12f,
+        volumeDb = 8f,
+        gain32HzDb = 11f,
         gain42HzDb = 15f,
         gain52HzDb = 8f,
         monoSubEnabled = true,
@@ -368,22 +377,22 @@ object BuiltInPresets {
     fun defaultDeepSubReverbEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -15f,
-        bandsDb = listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 4f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
     )
 
     fun defaultDeepSubReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 35f,
-        distancePercent = 50f,
-        spreadPercent = 90f,
+        volumePercent = 21f,
+        distancePercent = 38f,
+        spreadPercent = 91f,
     )
 
     fun defaultDeepSubReverbSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 13f,
-        gain32HzDb = 13f,
-        gain42HzDb = 17f,
-        gain52HzDb = 13f,
+        volumeDb = 8f,
+        gain32HzDb = 11f,
+        gain42HzDb = 15f,
+        gain52HzDb = 8f,
         monoSubEnabled = true,
     )
 
@@ -498,6 +507,77 @@ object BuiltInPresets {
     fun defaultMovieTreble(): TrebleState = TrebleState(
         enabled = true,
         gainDb = 3f,
+    )
+
+    fun defaultMovieMinimalReverbEqualizer(): EqualizerState = EqualizerState(
+        enabled = true,
+        gainDb = -5f,
+        bandsDb = listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f),
+    )
+
+    fun defaultMovieMinimalReverbReverb(): ReverbState = ReverbState(
+        enabled = true,
+        volumePercent = 15f,
+        distancePercent = 49f,
+        spreadPercent = 91f,
+    )
+
+    fun defaultMovieMinimalReverbSub(): SubState = SubState(
+        enabled = true,
+        volumeDb = 6f,
+        gain32HzDb = 10f,
+        gain42HzDb = 13f,
+        gain52HzDb = 5f,
+        monoSubEnabled = true,
+    )
+
+    fun defaultMovieMinimalReverbTreble(): TrebleState = TrebleState(
+        enabled = true,
+        gainDb = 3f,
+    )
+
+    fun defaultDevotionalEqualizer(): EqualizerState = EqualizerState(
+        enabled = true,
+        gainDb = -8f,
+        bandsDb = listOf(15f, 7f, 2f, 3f, 3f, 1f, 1f, 1f, 9f, 5f),
+    )
+
+    fun defaultDevotionalReverb(): ReverbState = ReverbState(
+        enabled = false,
+        volumePercent = 0f,
+        distancePercent = ReverbState.DEFAULT_DISTANCE_PERCENT,
+        spreadPercent = ReverbState.DEFAULT_SPREAD_PERCENT,
+    )
+
+    fun defaultDevotionalSub(): SubState = SubState(
+        enabled = true,
+        volumeDb = 10f,
+        gain32HzDb = 9f,
+        gain42HzDb = 12f,
+        gain52HzDb = 9f,
+        monoSubEnabled = true,
+    )
+
+    fun defaultDevotionalReverbEqualizer(): EqualizerState = EqualizerState(
+        enabled = true,
+        gainDb = -8f,
+        bandsDb = listOf(15f, 7f, 2f, 3f, 3f, 1f, 1f, 1f, 9f, 5f),
+    )
+
+    fun defaultDevotionalReverbReverb(): ReverbState = ReverbState(
+        enabled = true,
+        volumePercent = 26f,
+        distancePercent = 44f,
+        spreadPercent = 87f,
+    )
+
+    fun defaultDevotionalReverbSub(): SubState = SubState(
+        enabled = true,
+        volumeDb = 10f,
+        gain32HzDb = 9f,
+        gain42HzDb = 12f,
+        gain52HzDb = 9f,
+        monoSubEnabled = true,
     )
 
     val normalPreset: AudioFxPreset = AudioFxPreset(
@@ -646,7 +726,7 @@ object BuiltInPresets {
         id = DEEP_SUB_REVERB_ID,
         name = DEEP_SUB_REVERB_NAME,
         gainDb = -15f,
-        bandsDb = listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 4f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
         isCustom = false,
         audioOnly = true,
         supportsAudio = true,
@@ -743,6 +823,67 @@ object BuiltInPresets {
         adjust = null,
     )
 
+    val movieMinimalReverbPreset: AudioFxPreset = AudioFxPreset(
+        id = MOVIE_MINIMAL_REVERB_ID,
+        name = MOVIE_MINIMAL_REVERB_NAME,
+        gainDb = -5f,
+        bandsDb = listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f),
+        isCustom = false,
+        audioOnly = false,
+        videoOnly = true,
+        supportsAudio = false,
+        supportsVideo = true,
+        supportsSpeaker = false,
+        saveForAudioAndVideo = false,
+        saveForAllDestinations = false,
+        showCompatibilityIcons = true,
+        reverb = defaultMovieMinimalReverbReverb(),
+        sub = defaultMovieMinimalReverbSub(),
+        treble = defaultMovieMinimalReverbTreble(),
+        channel = null,
+        adjust = null,
+    )
+
+    val devotionalPreset: AudioFxPreset = AudioFxPreset(
+        id = DEVOTIONAL_ID,
+        name = DEVOTIONAL_NAME,
+        gainDb = -8f,
+        bandsDb = listOf(15f, 7f, 2f, 3f, 3f, 1f, 1f, 1f, 9f, 5f),
+        isCustom = false,
+        audioOnly = true,
+        supportsAudio = true,
+        supportsVideo = false,
+        supportsSpeaker = false,
+        saveForAudioAndVideo = false,
+        saveForAllDestinations = false,
+        showCompatibilityIcons = true,
+        reverb = defaultDevotionalReverb(),
+        sub = defaultDevotionalSub(),
+        treble = null,
+        channel = null,
+        adjust = null,
+    )
+
+    val devotionalReverbPreset: AudioFxPreset = AudioFxPreset(
+        id = DEVOTIONAL_REVERB_ID,
+        name = DEVOTIONAL_REVERB_NAME,
+        gainDb = -8f,
+        bandsDb = listOf(15f, 7f, 2f, 3f, 3f, 1f, 1f, 1f, 9f, 5f),
+        isCustom = false,
+        audioOnly = true,
+        supportsAudio = true,
+        supportsVideo = false,
+        supportsSpeaker = false,
+        saveForAudioAndVideo = false,
+        saveForAllDestinations = false,
+        showCompatibilityIcons = true,
+        reverb = defaultDevotionalReverbReverb(),
+        sub = defaultDevotionalReverbSub(),
+        treble = null,
+        channel = null,
+        adjust = null,
+    )
+
     val list: List<AudioFxPreset> = listOf(
         normalPreset,
         normalReverbPreset,
@@ -756,6 +897,9 @@ object BuiltInPresets {
         extremeDeepSubReverbPreset,
         dreamNightPreset,
         moviePreset,
+        movieMinimalReverbPreset,
+        devotionalPreset,
+        devotionalReverbPreset,
     )
 
     fun presetsFor(destination: AudioFxDestination): List<AudioFxPreset> =

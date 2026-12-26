@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
@@ -195,7 +196,7 @@ class PlayFiPcmAudioPlayer(
                 { runDecodeLoop() },
                 "PlayFi-PCM-DSP",
             ).apply {
-                priority = Thread.MAX_PRIORITY - 1
+                priority = Thread.NORM_PRIORITY
                 isDaemon = true
                 start()
             }
@@ -517,16 +518,27 @@ class PlayFiPcmAudioPlayer(
             workerThread = null
             lock.notifyAll()
         }
-        runCatching {
-            track?.setVolume(0f)
-            track?.pause()
-            track?.flush()
-        }
         if (toJoin != null && toJoin !== Thread.currentThread()) {
             runCatching { toJoin.interrupt() }
-            // Never stall the Android UI/Main thread waiting on MediaCodec/AudioTrack teardown;
-            // the worker's finally block releases track/codec/extractor deterministically.
-            if (Looper.myLooper() != Looper.getMainLooper()) {
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            // Never stall the UI/RenderThread on AudioFlinger Binder IPC (setVolume/pause/flush)
+            if (track != null) {
+                teardownExecutor.execute {
+                    runCatching {
+                        track.setVolume(0f)
+                        track.pause()
+                        track.flush()
+                    }
+                }
+            }
+        } else {
+            runCatching {
+                track?.setVolume(0f)
+                track?.pause()
+                track?.flush()
+            }
+            if (toJoin != null && toJoin !== Thread.currentThread()) {
                 try {
                     toJoin.join(120L)
                 } catch (_: InterruptedException) {
@@ -562,9 +574,6 @@ class PlayFiPcmAudioPlayer(
 
     private fun runDecodeLoop() {
         workerAlive = true
-        runCatching {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-        }
         var extractor: MediaExtractor? = null
         var codec: MediaCodec? = null
         var track: AudioTrack? = null
@@ -788,6 +797,9 @@ class PlayFiPcmAudioPlayer(
             track = initTrackAndProcessor(sampleRate, channelCount, pcmEncoding)
             audioTrackRef = track
             isPreparedInternal = true
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            }
             mainHandler.post {
                 if (!released) onPrepared(durationMsInternal)
             }
@@ -1887,6 +1899,9 @@ class PlayFiPcmAudioPlayer(
         private const val INV_INT16 = 1f / 32768f
         private const val INV_INT24 = 1f / 8388608f
         private const val INV_INT32 = 1f / 2147483648f
+        private val teardownExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "PlayFi-AudioTeardown").apply { isDaemon = true }
+        }
     }
 }
 

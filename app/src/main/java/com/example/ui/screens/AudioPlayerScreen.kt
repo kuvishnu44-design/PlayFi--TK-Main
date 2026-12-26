@@ -53,17 +53,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import com.example.R
 import com.example.data.MediaMetadataHelper
 import com.example.model.MediaItem
@@ -85,35 +97,134 @@ import com.example.ui.theme.TextSecondary
 
 /**
  * Full-screen subtle black-to-deep-cobalt-blue gradient backdrop for the PlayFi Audio Player.
- * No scenery, waves, ribbons, glossy sheen, or excessive glow.
+ * Pre-rasterized once per layout size into a single opaque dithered bitmap so HWUI performs
+ * one solid blit per frame with zero multi-pass alpha-blended shader overdraw.
  */
+private fun bakeCobaltBackdropBitmap(widthPx: Int, heightPx: Int): ImageBitmap {
+    val maxDim = 720f
+    val scale = min(1f, maxDim / max(widthPx, heightPx).coerceAtLeast(1).toFloat())
+    val bmpW = (widthPx * scale).roundToInt().coerceAtLeast(1)
+    val bmpH = (heightPx * scale).roundToInt().coerceAtLeast(1)
+    val w = bmpW.toFloat()
+    val h = bmpH.toFloat()
+
+    val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bitmap)
+    val black = DeepCobaltBlack.toArgb()
+    val midStop = Color(0xFF040A16).toArgb()
+    val transparent = android.graphics.Color.TRANSPARENT
+
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+    canvas.drawColor(black)
+
+    paint.shader = LinearGradient(
+        0f,
+        0f,
+        0f,
+        h,
+        intArrayOf(black, midStop, black),
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    canvas.drawRect(0f, 0f, w, h, paint)
+
+    paint.shader = RadialGradient(
+        w * 0.48f,
+        h * 0.14f,
+        (w * 0.92f).coerceAtLeast(1f),
+        intArrayOf(DeepCobaltGlow.copy(alpha = 0.42f).toArgb(), transparent),
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    canvas.drawRect(0f, 0f, w, h, paint)
+
+    paint.shader = RadialGradient(
+        w * 0.72f,
+        h * 0.56f,
+        (w * 0.85f).coerceAtLeast(1f),
+        intArrayOf(DeepCobaltMid.copy(alpha = 0.58f).toArgb(), transparent),
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    canvas.drawRect(0f, 0f, w, h, paint)
+
+    paint.shader = RadialGradient(
+        w * 0.5f,
+        h * 0.96f,
+        (w * 0.85f).coerceAtLeast(1f),
+        intArrayOf(DeepCobaltGlow.copy(alpha = 0.28f).toArgb(), transparent),
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    canvas.drawRect(0f, 0f, w, h, paint)
+
+    bitmap.setHasAlpha(false)
+    return bitmap.asImageBitmap()
+}
+
+private fun bakeArtworkBackdropBitmap(widthPx: Int, heightPx: Int): ImageBitmap {
+    val maxDim = 512f
+    val scale = min(1f, maxDim / max(widthPx, heightPx).coerceAtLeast(1).toFloat())
+    val bmpW = (widthPx * scale).roundToInt().coerceAtLeast(1)
+    val bmpH = (heightPx * scale).roundToInt().coerceAtLeast(1)
+    val w = bmpW.toFloat()
+    val h = bmpH.toFloat()
+
+    val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bitmap)
+    val black = DeepCobaltBlack.toArgb()
+    val baseEnd = Color(0xFF040812).toArgb()
+    val transparent = android.graphics.Color.TRANSPARENT
+
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+    canvas.drawColor(black)
+
+    paint.shader = LinearGradient(
+        w * 0.65f,
+        0f,
+        w * 0.2f,
+        h,
+        intArrayOf(black, baseEnd),
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    canvas.drawRect(0f, 0f, w, h, paint)
+
+    paint.shader = RadialGradient(
+        w * 0.16f,
+        h * 0.08f,
+        (w * 0.72f).coerceAtLeast(1f),
+        intArrayOf(DeepCobaltGlow.copy(alpha = 0.90f).toArgb(), transparent),
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    canvas.drawRect(0f, 0f, w, h, paint)
+
+    paint.shader = RadialGradient(
+        w * 0.92f,
+        h * 0.88f,
+        (w * 0.68f).coerceAtLeast(1f),
+        intArrayOf(DeepCobaltGlow.copy(alpha = 0.85f).toArgb(), transparent),
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    canvas.drawRect(0f, 0f, w, h, paint)
+
+    bitmap.setHasAlpha(false)
+    return bitmap.asImageBitmap()
+}
+
 fun Modifier.playFiCobaltBackdrop(): Modifier = this.drawWithCache {
-    val verticalBrush = Brush.verticalGradient(
-        colors = listOf(DeepCobaltBlack, Color(0xFF040A16), DeepCobaltBlack),
-    )
-    // Subtle deep cobalt illumination from top-center
-    val topGlowBrush = Brush.radialGradient(
-        colors = listOf(DeepCobaltGlow.copy(alpha = 0.42f), Color.Transparent),
-        center = Offset(size.width * 0.48f, size.height * 0.14f),
-        radius = (size.width * 0.92f).coerceAtLeast(1f),
-    )
-    // Subtle deep cobalt balance near lower-right and base
-    val midGlowBrush = Brush.radialGradient(
-        colors = listOf(DeepCobaltMid.copy(alpha = 0.58f), Color.Transparent),
-        center = Offset(size.width * 0.72f, size.height * 0.56f),
-        radius = (size.width * 0.85f).coerceAtLeast(1f),
-    )
-    val bottomGlowBrush = Brush.radialGradient(
-        colors = listOf(DeepCobaltGlow.copy(alpha = 0.28f), Color.Transparent),
-        center = Offset(size.width * 0.5f, size.height * 0.96f),
-        radius = (size.width * 0.85f).coerceAtLeast(1f),
-    )
+    val targetW = size.width.roundToInt().coerceAtLeast(1)
+    val targetH = size.height.roundToInt().coerceAtLeast(1)
+    val cachedBitmap = bakeCobaltBackdropBitmap(targetW, targetH)
+    val dstSize = IntSize(targetW, targetH)
     onDrawBehind {
-        drawRect(color = DeepCobaltBlack)
-        drawRect(brush = verticalBrush)
-        drawRect(brush = topGlowBrush)
-        drawRect(brush = midGlowBrush)
-        drawRect(brush = bottomGlowBrush)
+        drawImage(
+            image = cachedBitmap,
+            dstSize = dstSize,
+            filterQuality = FilterQuality.Low,
+        )
     }
 }
 
@@ -180,26 +291,16 @@ fun AudioPlayerScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .drawWithCache {
-                            val baseBrush = Brush.linearGradient(
-                                colors = listOf(DeepCobaltBlack, Color(0xFF040812)),
-                                start = Offset(size.width * 0.65f, 0f),
-                                end = Offset(size.width * 0.2f, size.height),
-                            )
-                            val topLeftGlow = Brush.radialGradient(
-                                colors = listOf(DeepCobaltGlow.copy(alpha = 0.90f), Color.Transparent),
-                                center = Offset(size.width * 0.16f, size.height * 0.08f),
-                                radius = (size.width * 0.72f).coerceAtLeast(1f),
-                            )
-                            val bottomRightGlow = Brush.radialGradient(
-                                colors = listOf(DeepCobaltGlow.copy(alpha = 0.85f), Color.Transparent),
-                                center = Offset(size.width * 0.92f, size.height * 0.88f),
-                                radius = (size.width * 0.68f).coerceAtLeast(1f),
-                            )
+                            val targetW = size.width.roundToInt().coerceAtLeast(1)
+                            val targetH = size.height.roundToInt().coerceAtLeast(1)
+                            val cachedBitmap = bakeArtworkBackdropBitmap(targetW, targetH)
+                            val dstSize = IntSize(targetW, targetH)
                             onDrawBehind {
-                                drawRect(color = DeepCobaltBlack)
-                                drawRect(brush = baseBrush)
-                                drawRect(brush = topLeftGlow)
-                                drawRect(brush = bottomRightGlow)
+                                drawImage(
+                                    image = cachedBitmap,
+                                    dstSize = dstSize,
+                                    filterQuality = FilterQuality.Low,
+                                )
                             }
                         },
                     contentAlignment = Alignment.Center,

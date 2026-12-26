@@ -62,7 +62,7 @@ class DreamNightPresetTest {
     @Test
     fun dreamNightMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(12, list.size)
+        assertEquals(15, list.size)
         assertEquals("dream_night", list[10].id)
         assertEquals("Dream Night", list[10].name)
 

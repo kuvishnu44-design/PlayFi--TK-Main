@@ -72,14 +72,17 @@ class AudioFxRepository(context: Context) {
             decoded.selectedPresetId == BuiltInPresets.NORMAL_REVERB_ID ||
             decoded.selectedPresetId == BuiltInPresets.FLAT_ID ||
             (decoded.selectedPresetId == BuiltInPresets.FLAT_SUB_ID && destination != AudioFxDestination.SPEAKER) ||
-            (decoded.selectedPresetId == BuiltInPresets.MOVIE_ID && destination == AudioFxDestination.VIDEO) ||
+            ((decoded.selectedPresetId == BuiltInPresets.MOVIE_ID ||
+                decoded.selectedPresetId == BuiltInPresets.MOVIE_MINIMAL_REVERB_ID) && destination == AudioFxDestination.VIDEO) ||
             ((decoded.selectedPresetId == BuiltInPresets.STANDARD_SUB_ID ||
                 decoded.selectedPresetId == BuiltInPresets.STANDARD_REVERB_SUB_ID ||
                 decoded.selectedPresetId == BuiltInPresets.DEEP_SUB_ID ||
                 decoded.selectedPresetId == BuiltInPresets.DEEP_SUB_REVERB_ID ||
                 decoded.selectedPresetId == BuiltInPresets.EXTREME_DEEP_SUB_ID ||
                 decoded.selectedPresetId == BuiltInPresets.EXTREME_DEEP_SUB_REVERB_ID ||
-                decoded.selectedPresetId == BuiltInPresets.DREAM_NIGHT_ID) && destination == AudioFxDestination.AUDIO)
+                decoded.selectedPresetId == BuiltInPresets.DREAM_NIGHT_ID ||
+                decoded.selectedPresetId == BuiltInPresets.DEVOTIONAL_ID ||
+                decoded.selectedPresetId == BuiltInPresets.DEVOTIONAL_REVERB_ID) && destination == AudioFxDestination.AUDIO)
         val isKnownId = isBuiltInAllowed ||
             decoded.selectedPresetId == "custom" ||
             decoded.selectedPresetId.startsWith("custom_")

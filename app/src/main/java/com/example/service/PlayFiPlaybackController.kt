@@ -357,6 +357,9 @@ object PlayFiPlaybackController {
         synchronized(playbackLock) {
             val wasHydrating = pendingCatalogHydration
             _state.update { s ->
+                if (!wasHydrating && items == s.catalog) {
+                    return@update s
+                }
                 val currentAudioStillExists = s.currentAudioId.isNotBlank() &&
                     items.any { it.id == s.currentAudioId && it.type == MediaType.AUDIO }
                 val resolvedAudioId = when {

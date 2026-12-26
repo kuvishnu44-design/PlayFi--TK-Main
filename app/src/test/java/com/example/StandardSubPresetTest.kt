@@ -64,7 +64,7 @@ class StandardSubPresetTest {
     @Test
     fun builtInPresetOrderAndExactStandardSubSettings() {
         val list = BuiltInPresets.list
-        assertEquals(12, list.size)
+        assertEquals(15, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("normal_reverb", list[1].id)
         assertEquals("flat", list[2].id)
@@ -86,7 +86,7 @@ class StandardSubPresetTest {
 
         // Audio-only: must NOT appear in Video preset list
         val videoList = BuiltInPresets.presetsFor(AudioFxDestination.VIDEO)
-        assertEquals(listOf("normal", "normal_reverb", "flat", "flat_sub", "movie"), videoList.map { it.id })
+        assertEquals(listOf("normal", "normal_reverb", "flat", "flat_sub", "movie", "movie_minimal_reverb"), videoList.map { it.id })
 
         val preset = BuiltInPresets.standardSubPreset
         assertFalse(preset.isCustom)

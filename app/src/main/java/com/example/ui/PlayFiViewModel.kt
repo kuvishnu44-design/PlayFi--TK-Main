@@ -1371,10 +1371,13 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 presetId == BuiltInPresets.DEEP_SUB_REVERB_ID ||
                 presetId == BuiltInPresets.EXTREME_DEEP_SUB_ID ||
                 presetId == BuiltInPresets.EXTREME_DEEP_SUB_REVERB_ID ||
-                presetId == BuiltInPresets.DREAM_NIGHT_ID
+                presetId == BuiltInPresets.DREAM_NIGHT_ID ||
+                presetId == BuiltInPresets.DEVOTIONAL_ID ||
+                presetId == BuiltInPresets.DEVOTIONAL_REVERB_ID
             )
         val disallowedOnAudio = destination == AudioFxDestination.AUDIO && (
-            presetId == BuiltInPresets.MOVIE_ID
+            presetId == BuiltInPresets.MOVIE_ID ||
+                presetId == BuiltInPresets.MOVIE_MINIMAL_REVERB_ID
             )
         val disallowedOnSpeaker = destination == AudioFxDestination.SPEAKER && (
             presetId == BuiltInPresets.FLAT_SUB_ID ||
@@ -1385,7 +1388,10 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 presetId == BuiltInPresets.EXTREME_DEEP_SUB_ID ||
                 presetId == BuiltInPresets.EXTREME_DEEP_SUB_REVERB_ID ||
                 presetId == BuiltInPresets.DREAM_NIGHT_ID ||
-                presetId == BuiltInPresets.MOVIE_ID
+                presetId == BuiltInPresets.DEVOTIONAL_ID ||
+                presetId == BuiltInPresets.DEVOTIONAL_REVERB_ID ||
+                presetId == BuiltInPresets.MOVIE_ID ||
+                presetId == BuiltInPresets.MOVIE_MINIMAL_REVERB_ID
             )
         return if (disallowedOnAudio || disallowedOnVideo || disallowedOnSpeaker) {
             config.copy(selectedPresetId = "custom")

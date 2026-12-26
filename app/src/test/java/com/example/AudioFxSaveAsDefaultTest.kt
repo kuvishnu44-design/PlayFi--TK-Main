@@ -157,7 +157,7 @@ class AudioFxSaveAsDefaultTest {
         assertEquals(-15f, videoDefault.equalizer.gainDb, 0.01f)
         assertEquals(15f, videoDefault.equalizer.bandsDb[0], 0.01f)
         assertTrue(videoDefault.sub.enabled)
-        assertEquals(12f, videoDefault.sub.volumeDb, 0.01f)
+        assertEquals(8f, videoDefault.sub.volumeDb, 0.01f)
     }
 
     @Test

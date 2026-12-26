@@ -63,7 +63,7 @@ class NormalReverbPresetTest {
     @Test
     fun builtInPresetsContainOnlyNormalReverbWithExactSettings() {
         val presets = BuiltInPresets.list
-        assertEquals(12, presets.size)
+        assertEquals(15, presets.size)
 
         assertEquals("normal", presets[0].id)
         assertEquals("Normal", presets[0].name)

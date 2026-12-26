@@ -61,7 +61,7 @@ class StandardReverbSubPresetTest {
     @Test
     fun builtInPresetOrderAndExactStandardReverbSubSettings() {
         val list = BuiltInPresets.list
-        assertEquals(12, list.size)
+        assertEquals(15, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("Normal", list[0].name)
         assertEquals("normal_reverb", list[1].id)

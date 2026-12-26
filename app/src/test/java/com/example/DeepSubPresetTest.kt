@@ -61,7 +61,7 @@ class DeepSubPresetTest {
     @Test
     fun deepSubMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(12, list.size)
+        assertEquals(15, list.size)
         assertEquals("deep_sub", list[6].id)
         assertEquals("Deep Sub", list[6].name)
         assertEquals("deep_sub_reverb", list[7].id)
@@ -94,11 +94,11 @@ class DeepSubPresetTest {
         assertFalse(reverb.enabled)
         assertEquals(0f, reverb.volumePercent, 0.001f)
 
-        // 3. Sub Bass: ON, Volume +12 dB, 32 Hz +12 dB, 42 Hz +15 dB, 52 Hz +8 dB, Mono Sub ON
+        // 3. Sub Bass: ON, Volume +8 dB, 32 Hz +11 dB, 42 Hz +15 dB, 52 Hz +8 dB, Mono Sub ON
         val sub = preset.sub!!
         assertTrue(sub.enabled)
-        assertEquals(12f, sub.volumeDb, 0.001f)
-        assertEquals(12f, sub.gain32HzDb, 0.001f)
+        assertEquals(8f, sub.volumeDb, 0.001f)
+        assertEquals(11f, sub.gain32HzDb, 0.001f)
         assertEquals(15f, sub.gain42HzDb, 0.001f)
         assertEquals(8f, sub.gain52HzDb, 0.001f)
         assertTrue(sub.monoSubEnabled)
@@ -140,8 +140,8 @@ class DeepSubPresetTest {
 
         // Sub Bass & Treble
         assertTrue(audioCfg.sub.enabled)
-        assertEquals(12f, audioCfg.sub.volumeDb, 0.001f)
-        assertEquals(12f, audioCfg.sub.gain32HzDb, 0.001f)
+        assertEquals(8f, audioCfg.sub.volumeDb, 0.001f)
+        assertEquals(11f, audioCfg.sub.gain32HzDb, 0.001f)
         assertEquals(15f, audioCfg.sub.gain42HzDb, 0.001f)
         assertEquals(8f, audioCfg.sub.gain52HzDb, 0.001f)
         assertTrue(audioCfg.sub.monoSubEnabled)
@@ -167,8 +167,8 @@ class DeepSubPresetTest {
         assertEquals(listOf(15f, 4f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f), loadedAudio.equalizer.bandsDb)
         assertFalse(loadedAudio.reverb.enabled)
         assertEquals(0f, loadedAudio.reverb.volumePercent, 0.001f)
-        assertEquals(12f, loadedAudio.sub.volumeDb, 0.001f)
-        assertEquals(12f, loadedAudio.sub.gain32HzDb, 0.001f)
+        assertEquals(8f, loadedAudio.sub.volumeDb, 0.001f)
+        assertEquals(11f, loadedAudio.sub.gain32HzDb, 0.001f)
         assertEquals(15f, loadedAudio.sub.gain42HzDb, 0.001f)
         assertEquals(8f, loadedAudio.sub.gain52HzDb, 0.001f)
         assertTrue(loadedAudio.sub.monoSubEnabled)
@@ -318,13 +318,13 @@ class DeepSubPresetTest {
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOff()
         composeRule.onNodeWithText("0%").assertIsDisplayed()
 
-        // 3. Sub Bass: ON, +12 dB (Volume, 32 Hz), +15 dB (42 Hz), +8 dB (52 Hz), Mono Sub ON
+        // 3. Sub Bass: ON, +8 dB (Volume, 52 Hz), +11 dB (32 Hz), +15 dB (42 Hz), Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("sub_toggle_switch").assertIsOn()
-        composeRule.onAllNodesWithText("+12 dB").assertCountEquals(2)
+        composeRule.onAllNodesWithText("+8 dB").assertCountEquals(2)
+        composeRule.onNodeWithText("+11 dB").assertIsDisplayed()
         composeRule.onNodeWithText("+15 dB").assertIsDisplayed()
-        composeRule.onNodeWithText("+8 dB").assertIsDisplayed()
         composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOn()
 
         // 4. Treble: ON, +2 dB

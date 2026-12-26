@@ -64,7 +64,7 @@ class FlatPresetTest {
     @Test
     fun flatIsPlacedImmediatelyAfterNormalReverbAndIsDefaultAcrossAllDestinations() {
         val list = BuiltInPresets.list
-        assertEquals(12, list.size)
+        assertEquals(15, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("normal_reverb", list[1].id)
         assertEquals("flat", list[2].id)

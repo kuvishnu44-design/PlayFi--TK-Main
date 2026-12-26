@@ -159,7 +159,7 @@ class BackgroundPlaybackServiceTest {
         shadowOf(android.os.Looper.getMainLooper()).idle()
         assertEquals(
             nextTrack.title,
-            shadowService.lastForegroundNotification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+            shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
         )
 
         // Headphone disconnection (ACTION_AUDIO_BECOMING_NOISY) pauses playback cleanly
@@ -229,7 +229,7 @@ class BackgroundPlaybackServiceTest {
             Intent(app, PlayFiPlaybackService::class.java).setAction(PlayFiPlaybackService.ACTION_SYNC),
         ).create().startCommand(0, 1)
         val service = controller.get()
-        val shadowService = shadowOf(service)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         service.onStartCommand(
             Intent(app, PlayFiPlaybackService::class.java).setAction(PlayFiPlaybackService.ACTION_NEXT),
@@ -240,7 +240,7 @@ class BackgroundPlaybackServiceTest {
         assertEquals(customQueue[1].id, PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(
             customQueue[1].title,
-            shadowService.lastForegroundNotification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+            shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
         )
 
         service.onStartCommand(
@@ -252,7 +252,7 @@ class BackgroundPlaybackServiceTest {
         assertEquals(customQueue[0].id, PlayFiPlaybackController.state.value.currentAudioId)
         assertEquals(
             customQueue[0].title,
-            shadowService.lastForegroundNotification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+            shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
         )
         assertEquals(customQueueIds, PlayFiPlaybackController.state.value.queueIds)
 
@@ -573,7 +573,7 @@ class BackgroundPlaybackServiceTest {
         mainLooper.idle()
         val metaB = service.getMediaSessionMetadataForTesting()!!
         val stateB = service.getMediaSessionPlaybackStateForTesting()!!
-        val notifB = shadowOf(service).lastForegroundNotification
+        val notifB = shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID)
         assertEquals(songB.id, metaB.getString(android.media.MediaMetadata.METADATA_KEY_MEDIA_ID))
         assertEquals(songB.title, metaB.getString(android.media.MediaMetadata.METADATA_KEY_TITLE))
         assertEquals(songB.artistOrChannel, metaB.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST))
@@ -588,7 +588,7 @@ class BackgroundPlaybackServiceTest {
         mainLooper.idle()
         val metaC = service.getMediaSessionMetadataForTesting()!!
         val stateC = service.getMediaSessionPlaybackStateForTesting()!!
-        val notifC = shadowOf(service).lastForegroundNotification
+        val notifC = shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID)
         assertEquals(songC.id, metaC.getString(android.media.MediaMetadata.METADATA_KEY_MEDIA_ID))
         assertEquals(songC.title, metaC.getString(android.media.MediaMetadata.METADATA_KEY_TITLE))
         assertTrue("PlaybackState must be republished on song change even when both tracks start at 0s", stateC !== stateBRef)
@@ -626,7 +626,7 @@ class BackgroundPlaybackServiceTest {
         mainLooper.idle()
         assertEquals(songC.id, service.getMediaSessionMetadataForTesting()!!.getString(android.media.MediaMetadata.METADATA_KEY_MEDIA_ID))
         assertEquals(0L, service.getMediaSessionPlaybackStateForTesting()!!.position)
-        assertEquals(0, shadowOf(service).lastForegroundNotification.extras.getInt(Notification.EXTRA_PROGRESS))
+        assertEquals(0, shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getInt(Notification.EXTRA_PROGRESS))
 
         controller.destroy()
     }

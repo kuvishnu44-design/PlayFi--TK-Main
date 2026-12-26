@@ -515,7 +515,7 @@ class PlayFiPlaybackService : Service() {
             durationSec = durationSec,
         )
         if (forceForeground || snapshot.isPlaying) {
-            if (!isForegroundActive || contentChanged) {
+            if (!isForegroundActive) {
                 promoteToForeground(notification)
             } else {
                 try {

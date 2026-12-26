@@ -57,7 +57,7 @@ class NormalPresetTest {
     @Test
     fun normalAppearsFirstBeforeNormalPlusReverbAndMatchesExactParameters() {
         val list = BuiltInPresets.list
-        assertEquals(12, list.size)
+        assertEquals(15, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("Normal", list[0].name)
         assertEquals("normal_reverb", list[1].id)
@@ -81,7 +81,7 @@ class NormalPresetTest {
 
         // Video preset list includes Normal, Normal + Reverb, Flat, and Flat + Sub
         val videoList = BuiltInPresets.presetsFor(AudioFxDestination.VIDEO)
-        assertEquals(listOf("normal", "normal_reverb", "flat", "flat_sub", "movie"), videoList.map { it.id })
+        assertEquals(listOf("normal", "normal_reverb", "flat", "flat_sub", "movie", "movie_minimal_reverb"), videoList.map { it.id })
 
         val normal = BuiltInPresets.normalPreset
         assertFalse(normal.isCustom)

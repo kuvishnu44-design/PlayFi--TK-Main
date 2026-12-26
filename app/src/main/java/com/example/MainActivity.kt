@@ -251,6 +251,30 @@ private fun PlayFiRoot(
         }
     }
 
+    val onSearchClick = remember(viewModel) { { viewModel.setSearchVisible(true) } }
+    val onCastClick = remember(viewModel) { { viewModel.setCastSheetVisible(true) } }
+    val onAudioFxClick = remember(viewModel) { { viewModel.setAudioFxScreenVisible(true) } }
+    val onSleepTimerClick = remember(viewModel) { { viewModel.setSleepTimerDialogVisible(true) } }
+    val onSortClick = remember(viewModel) { { viewModel.setSortDialogVisible(true) } }
+    val onAboutClick = remember(viewModel) { { viewModel.setAboutDialogVisible(true) } }
+    val onTabSelected = remember(viewModel) { { tab: PlayFiTab -> viewModel.selectTab(tab) } }
+    val onTogglePlayPause = remember(viewModel) { { viewModel.togglePlayPause() } }
+    val onSeekTo = remember(viewModel) { { sec: Int -> viewModel.seekTo(sec) } }
+    val onPrevious = remember(viewModel) { { viewModel.previousTrack() } }
+    val onNext = remember(viewModel) { { viewModel.nextTrack() } }
+    val onToggleShuffle = remember(viewModel) { { viewModel.toggleShuffle() } }
+    val onCycleRepeat = remember(viewModel) { { viewModel.cycleRepeatMode() } }
+    val onToggleFavorite = remember(viewModel) { { id: String -> viewModel.toggleFavorite(id) } }
+    val onAddCurrentAudioToPlaylist = remember(viewModel) {
+        {
+            viewModel.uiState.value.currentAudio?.let { viewModel.openPlaylistPicker(it) }
+                ?: viewModel.setAddToPlaylistDialogVisible(true)
+        }
+    }
+    val onAddToQueue = remember(viewModel) { { item: MediaItem -> viewModel.addToQueue(item) } }
+    val onShowDetails = remember(viewModel) { { id: String -> viewModel.openDetails(id) } }
+    val onShareItem = remember(context) { { item: MediaItem -> shareMediaItem(context, item) } }
+
     val rootBackdropModifier = remember(isAudioTab) {
         if (isAudioTab) Modifier.playFiCobaltBackdrop() else Modifier.background(CharcoalBackground)
     }
@@ -268,12 +292,12 @@ private fun PlayFiRoot(
                     PlayFiTopBar(
                         isCastConnected = state.connectedCastDevice != null,
                         audioFxEnabled = state.audioFxConfig.masterEnabled,
-                        onSearchClick = { viewModel.setSearchVisible(true) },
-                        onCastClick = { viewModel.setCastSheetVisible(true) },
-                        onAudioFxClick = { viewModel.setAudioFxScreenVisible(true) },
-                        onSleepTimerClick = { viewModel.setSleepTimerDialogVisible(true) },
-                        onSortClick = { viewModel.setSortDialogVisible(true) },
-                        onAboutClick = { viewModel.setAboutDialogVisible(true) },
+                        onSearchClick = onSearchClick,
+                        onCastClick = onCastClick,
+                        onAudioFxClick = onAudioFxClick,
+                        onSleepTimerClick = onSleepTimerClick,
+                        onSortClick = onSortClick,
+                        onAboutClick = onAboutClick,
                         transparentBackground = isAudioTab,
                     )
                 }
@@ -282,7 +306,7 @@ private fun PlayFiRoot(
                 if (!showFullVideoOverlay && !state.isAudioFxScreenVisible && !state.isSearchVisible && !state.isVideoLibraryVisible) {
                     PlayFiBottomBar(
                         currentTab = state.currentTab,
-                        onTabSelected = { viewModel.selectTab(it) },
+                        onTabSelected = onTabSelected,
                         floatingDock = isAudioTab,
                     )
                 }
@@ -319,10 +343,10 @@ private fun PlayFiRoot(
                                 }
                             },
                             onMediaClick = { viewModel.openMedia(it) },
-                            onToggleFavorite = { viewModel.toggleFavorite(it) },
-                            onAddToQueue = { viewModel.addToQueue(it) },
-                            onShowDetails = { viewModel.openDetails(it) },
-                            onShare = { shareMediaItem(context, it) },
+                            onToggleFavorite = onToggleFavorite,
+                            onAddToQueue = onAddToQueue,
+                            onShowDetails = onShowDetails,
+                            onShare = onShareItem,
                             onAddToPlaylist = { viewModel.openPlaylistPicker(it) },
                             onRequestDelete = { viewModel.requestDeleteMedia(it) },
                             onSeeAllVideos = { viewModel.openSeeAllVideos() },
@@ -337,21 +361,18 @@ private fun PlayFiRoot(
                             positionSeconds = state.positionSeconds,
                             shuffleEnabled = state.shuffleEnabled,
                             repeatMode = state.repeatMode,
-                            onTogglePlayPause = { viewModel.togglePlayPause() },
-                            onSeekTo = { viewModel.seekTo(it) },
-                            onPrevious = { viewModel.previousTrack() },
-                            onNext = { viewModel.nextTrack() },
-                            onToggleShuffle = { viewModel.toggleShuffle() },
-                            onCycleRepeat = { viewModel.cycleRepeatMode() },
-                            onToggleFavorite = { viewModel.toggleFavorite(it) },
-                            onAddToPlaylist = {
-                                state.currentAudio?.let { viewModel.openPlaylistPicker(it) }
-                                    ?: viewModel.setAddToPlaylistDialogVisible(true)
-                            },
-                            onAddToQueue = { viewModel.addToQueue(it) },
-                            onShowDetails = { viewModel.openDetails(it) },
-                            onSleepTimerClick = { viewModel.setSleepTimerDialogVisible(true) },
-                            onShare = { shareMediaItem(context, it) },
+                            onTogglePlayPause = onTogglePlayPause,
+                            onSeekTo = onSeekTo,
+                            onPrevious = onPrevious,
+                            onNext = onNext,
+                            onToggleShuffle = onToggleShuffle,
+                            onCycleRepeat = onCycleRepeat,
+                            onToggleFavorite = onToggleFavorite,
+                            onAddToPlaylist = onAddCurrentAudioToPlaylist,
+                            onAddToQueue = onAddToQueue,
+                            onShowDetails = onShowDetails,
+                            onSleepTimerClick = onSleepTimerClick,
+                            onShare = onShareItem,
                         )
 
                         PlayFiTab.VIDEOS -> VideosScreen(

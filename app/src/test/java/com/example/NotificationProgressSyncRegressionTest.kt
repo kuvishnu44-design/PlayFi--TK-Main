@@ -112,7 +112,7 @@ class NotificationProgressSyncRegressionTest {
 
         val metaB = service.getMediaSessionMetadataForTesting()!!
         val stateB = service.getMediaSessionPlaybackStateForTesting()!!
-        val notifB = shadowOf(service).lastForegroundNotification
+        val notifB = shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID)
         assertEquals(songB.id, metaB.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
         assertEquals(songB.title, metaB.getString(MediaMetadata.METADATA_KEY_TITLE))
         assertEquals(songB.durationSeconds * 1000L, metaB.getLong(MediaMetadata.METADATA_KEY_DURATION))
@@ -258,6 +258,7 @@ class NotificationProgressSyncRegressionTest {
         ).create().startCommand(0, 1)
         try {
             val service = controller.get()
+            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val mainLooper = shadowOf(Looper.getMainLooper())
             val pm = app.getSystemService(Context.POWER_SERVICE) as PowerManager
             shadowOf(pm).setIsInteractive(false)
@@ -271,8 +272,8 @@ class NotificationProgressSyncRegressionTest {
             assertEquals(songs[1].id, service.getMediaSessionMetadataForTesting()!!.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
             assertEquals(songs[1].durationSeconds * 1000L, service.getMediaSessionMetadataForTesting()!!.getLong(MediaMetadata.METADATA_KEY_DURATION))
             assertEquals(0L, service.getMediaSessionPlaybackStateForTesting()!!.position)
-            assertEquals(0, shadowOf(service).lastForegroundNotification.extras.getInt(Notification.EXTRA_PROGRESS))
-            assertEquals(songs[1].durationSeconds, shadowOf(service).lastForegroundNotification.extras.getInt(Notification.EXTRA_PROGRESS_MAX))
+            assertEquals(0, shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getInt(Notification.EXTRA_PROGRESS))
+            assertEquals(songs[1].durationSeconds, shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getInt(Notification.EXTRA_PROGRESS_MAX))
 
             // Repeat ONE restarts Song B cleanly at 00:00
             PlayFiPlaybackController.cycleRepeatMode()
@@ -283,14 +284,14 @@ class NotificationProgressSyncRegressionTest {
             mainLooper.idle()
             assertEquals(songs[1].id, service.getMediaSessionMetadataForTesting()!!.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
             assertEquals(0L, service.getMediaSessionPlaybackStateForTesting()!!.position)
-            assertEquals(0, shadowOf(service).lastForegroundNotification.extras.getInt(Notification.EXTRA_PROGRESS))
+            assertEquals(0, shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getInt(Notification.EXTRA_PROGRESS))
 
             // Previous returns to Song A at 00:00
             service.mediaSessionCallbackForTesting!!.onSkipToPrevious()
             mainLooper.idle()
             assertEquals(songs[0].id, service.getMediaSessionMetadataForTesting()!!.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
             assertEquals(0L, service.getMediaSessionPlaybackStateForTesting()!!.position)
-            assertEquals(songs[0].durationSeconds, shadowOf(service).lastForegroundNotification.extras.getInt(Notification.EXTRA_PROGRESS_MAX))
+            assertEquals(songs[0].durationSeconds, shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getInt(Notification.EXTRA_PROGRESS_MAX))
 
             // Turn repeat OFF, jump to last song, complete -> stops cleanly at end of playlist
             PlayFiPlaybackController.cycleRepeatMode()
