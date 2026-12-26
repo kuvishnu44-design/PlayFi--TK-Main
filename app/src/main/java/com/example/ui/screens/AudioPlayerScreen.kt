@@ -53,7 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -87,36 +87,34 @@ import com.example.ui.theme.TextSecondary
  * Full-screen subtle black-to-deep-cobalt-blue gradient backdrop for the PlayFi Audio Player.
  * No scenery, waves, ribbons, glossy sheen, or excessive glow.
  */
-@Composable
-fun Modifier.playFiCobaltBackdrop(): Modifier = this.drawBehind {
-    drawRect(
-        brush = Brush.verticalGradient(
-            colors = listOf(DeepCobaltBlack, Color(0xFF040A16), DeepCobaltBlack),
-        ),
+fun Modifier.playFiCobaltBackdrop(): Modifier = this.drawWithCache {
+    val verticalBrush = Brush.verticalGradient(
+        colors = listOf(DeepCobaltBlack, Color(0xFF040A16), DeepCobaltBlack),
     )
     // Subtle deep cobalt illumination from top-center
-    drawRect(
-        brush = Brush.radialGradient(
-            colors = listOf(DeepCobaltGlow.copy(alpha = 0.42f), Color.Transparent),
-            center = Offset(size.width * 0.48f, size.height * 0.14f),
-            radius = size.width * 0.92f,
-        ),
+    val topGlowBrush = Brush.radialGradient(
+        colors = listOf(DeepCobaltGlow.copy(alpha = 0.42f), Color.Transparent),
+        center = Offset(size.width * 0.48f, size.height * 0.14f),
+        radius = (size.width * 0.92f).coerceAtLeast(1f),
     )
     // Subtle deep cobalt balance near lower-right and base
-    drawRect(
-        brush = Brush.radialGradient(
-            colors = listOf(DeepCobaltMid.copy(alpha = 0.58f), Color.Transparent),
-            center = Offset(size.width * 0.72f, size.height * 0.56f),
-            radius = size.width * 0.85f,
-        ),
+    val midGlowBrush = Brush.radialGradient(
+        colors = listOf(DeepCobaltMid.copy(alpha = 0.58f), Color.Transparent),
+        center = Offset(size.width * 0.72f, size.height * 0.56f),
+        radius = (size.width * 0.85f).coerceAtLeast(1f),
     )
-    drawRect(
-        brush = Brush.radialGradient(
-            colors = listOf(DeepCobaltGlow.copy(alpha = 0.28f), Color.Transparent),
-            center = Offset(size.width * 0.5f, size.height * 0.96f),
-            radius = size.width * 0.85f,
-        ),
+    val bottomGlowBrush = Brush.radialGradient(
+        colors = listOf(DeepCobaltGlow.copy(alpha = 0.28f), Color.Transparent),
+        center = Offset(size.width * 0.5f, size.height * 0.96f),
+        radius = (size.width * 0.85f).coerceAtLeast(1f),
     )
+    onDrawBehind {
+        drawRect(color = DeepCobaltBlack)
+        drawRect(brush = verticalBrush)
+        drawRect(brush = topGlowBrush)
+        drawRect(brush = midGlowBrush)
+        drawRect(brush = bottomGlowBrush)
+    }
 }
 
 /**
@@ -181,28 +179,28 @@ fun AudioPlayerScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .drawBehind {
-                            drawRect(
-                                brush = Brush.linearGradient(
-                                    colors = listOf(DeepCobaltBlack, Color(0xFF040812)),
-                                    start = Offset(size.width * 0.65f, 0f),
-                                    end = Offset(size.width * 0.2f, size.height),
-                                ),
+                        .drawWithCache {
+                            val baseBrush = Brush.linearGradient(
+                                colors = listOf(DeepCobaltBlack, Color(0xFF040812)),
+                                start = Offset(size.width * 0.65f, 0f),
+                                end = Offset(size.width * 0.2f, size.height),
                             )
-                            drawRect(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(DeepCobaltGlow.copy(alpha = 0.90f), Color.Transparent),
-                                    center = Offset(size.width * 0.16f, size.height * 0.08f),
-                                    radius = size.width * 0.72f,
-                                ),
+                            val topLeftGlow = Brush.radialGradient(
+                                colors = listOf(DeepCobaltGlow.copy(alpha = 0.90f), Color.Transparent),
+                                center = Offset(size.width * 0.16f, size.height * 0.08f),
+                                radius = (size.width * 0.72f).coerceAtLeast(1f),
                             )
-                            drawRect(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(DeepCobaltGlow.copy(alpha = 0.85f), Color.Transparent),
-                                    center = Offset(size.width * 0.92f, size.height * 0.88f),
-                                    radius = size.width * 0.68f,
-                                ),
+                            val bottomRightGlow = Brush.radialGradient(
+                                colors = listOf(DeepCobaltGlow.copy(alpha = 0.85f), Color.Transparent),
+                                center = Offset(size.width * 0.92f, size.height * 0.88f),
+                                radius = (size.width * 0.68f).coerceAtLeast(1f),
                             )
+                            onDrawBehind {
+                                drawRect(color = DeepCobaltBlack)
+                                drawRect(brush = baseBrush)
+                                drawRect(brush = topLeftGlow)
+                                drawRect(brush = bottomRightGlow)
+                            }
                         },
                     contentAlignment = Alignment.Center,
                 ) {

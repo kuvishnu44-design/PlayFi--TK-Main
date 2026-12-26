@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -82,6 +83,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setBackgroundDrawable(
+            ColorDrawable(ContextCompat.getColor(this, R.color.playfi_notif_bg_black)),
+        )
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -247,12 +251,14 @@ private fun PlayFiRoot(
         }
     }
 
+    val rootBackdropModifier = remember(isAudioTab) {
+        if (isAudioTab) Modifier.playFiCobaltBackdrop() else Modifier.background(CharcoalBackground)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .then(
-                if (isAudioTab) Modifier.playFiCobaltBackdrop() else Modifier.background(CharcoalBackground),
-            ),
+            .then(rootBackdropModifier),
     ) {
         Scaffold(
             containerColor = androidx.compose.ui.graphics.Color.Transparent,

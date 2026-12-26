@@ -1496,6 +1496,7 @@ object PlayFiPlaybackController {
     }
 
     fun ensureServiceStarted(action: String = PlayFiPlaybackService.ACTION_SYNC) {
+        if (isServiceRunning && action == PlayFiPlaybackService.ACTION_SYNC) return
         val ctx = appContext ?: return
         val intent = Intent(ctx, PlayFiPlaybackService::class.java).apply {
             this.action = action

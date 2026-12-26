@@ -72,6 +72,8 @@ class PlayFiPlaybackService : Service() {
     private var isForegroundActive = false
     private var lastArtworkResId: Int = 0
     private var cachedArtwork: Bitmap? = null
+    @Volatile
+    private var themedFallbackArtwork: Bitmap? = null
     private var artworkLoadJob: Job? = null
     private var lastRenderedKey: String? = null
     private var lastRenderedContentKey: String? = null
@@ -215,6 +217,7 @@ class PlayFiPlaybackService : Service() {
         artworkLoadJob?.cancel()
         artworkLoadJob = null
         cachedArtwork = null
+        themedFallbackArtwork = null
         lastArtworkKey = ""
         inFlightArtworkKey = ""
         lastMetadataKey = null
@@ -759,6 +762,17 @@ class PlayFiPlaybackService : Service() {
             resId != 0 && resId != R.drawable.ic_playfi_mark -> "res:$resId"
             else -> "themed_fallback"
         }
+        if (key == "themed_fallback") {
+            val fallback = themedFallbackArtwork?.takeUnless { it.isRecycled }
+            if (fallback != null) {
+                artworkLoadJob?.cancel()
+                inFlightArtworkKey = ""
+                lastArtworkKey = key
+                lastArtworkResId = resId
+                cachedArtwork = fallback
+                return fallback
+            }
+        }
         if (key == lastArtworkKey) {
             val existing = cachedArtwork
             if (existing != null && !existing.isRecycled) return existing
@@ -855,6 +869,7 @@ class PlayFiPlaybackService : Service() {
      * when a track lacks embedded cover art, minimizing RAM and Binder IPC on 1 GB RAM devices.
      */
     private fun renderThemedFallbackArtwork(): Bitmap? {
+        themedFallbackArtwork?.takeUnless { it.isRecycled }?.let { return it }
         var mark: Bitmap? = null
         return try {
             val size = 256
@@ -883,6 +898,7 @@ class PlayFiPlaybackService : Service() {
                 val dst = Rect(inset, inset, size - inset, size - inset)
                 canvas.drawBitmap(mark, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
             }
+            themedFallbackArtwork = bitmap
             bitmap
         } catch (_: Throwable) {
             null
@@ -904,6 +920,7 @@ class PlayFiPlaybackService : Service() {
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && !isForegroundActive) {
             cachedArtwork = null
+            themedFallbackArtwork = null
             lastArtworkKey = ""
         }
     }
@@ -916,6 +933,7 @@ class PlayFiPlaybackService : Service() {
         }
         if (!isForegroundActive) {
             cachedArtwork = null
+            themedFallbackArtwork = null
             lastArtworkKey = ""
         }
     }
