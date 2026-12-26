@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Modern rounded right-pointing play triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5.4,6.8 L5.4,17.2 C5.4,18.45 6.76,19.22 7.83,18.58 L14.35,13.38 C15.22,12.69 15.22,11.31 14.35,10.62 L7.83,5.42 C6.76,4.78 5.4,5.55 5.4,6.8 Z" />
+    <!-- Modern rounded skip-next pill bar -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M17.6,5.2 C18.37,5.2 19.0,5.83 19.0,6.6 L19.0,17.4 C19.0,18.17 18.37,18.8 17.6,18.8 C16.83,18.8 16.2,18.17 16.2,17.4 L16.2,6.6 C16.2,5.83 16.83,5.2 17.6,5.2 Z" />
+</vector>

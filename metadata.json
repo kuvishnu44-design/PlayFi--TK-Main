@@ -1,0 +1,6 @@
+{
+  "name": "PlayFi",
+  "description": "Android Jetpack Compose project scaffold for PlayFi, ready for imported source code or new features.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

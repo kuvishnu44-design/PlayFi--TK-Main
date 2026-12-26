@@ -1,0 +1,293 @@
+package com.example.audio
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Persists independent AudioFX configurations per output destination
+ * (For Audio, For Video, For Inbuilt Speaker) and custom saved equalizer presets.
+ */
+class AudioFxRepository(context: Context) {
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadActiveDestination(): AudioFxDestination {
+        val key = prefs.getString(KEY_ACTIVE_DESTINATION, AudioFxDestination.AUDIO.key)
+        return AudioFxDestination.entries.firstOrNull { it.key == key } ?: AudioFxDestination.AUDIO
+    }
+
+    fun saveActiveDestination(destination: AudioFxDestination) {
+        prefs.edit().putString(KEY_ACTIVE_DESTINATION, destination.key).apply()
+    }
+
+    fun loadConfig(destination: AudioFxDestination): AudioFxConfig {
+        val fallback = loadDefaultConfig(destination)
+        val raw = prefs.getString(KEY_DEST_PREFIX + destination.key, null)
+            ?: return fallback
+        return decodeValidatedConfig(raw, destination, fallback) {
+            saveConfig(destination, fallback)
+        }
+    }
+
+    fun saveConfig(destination: AudioFxDestination, config: AudioFxConfig) {
+        prefs.edit()
+            .putString(KEY_DEST_PREFIX + destination.key, encodeConfig(config).toString())
+            .apply()
+    }
+
+    fun loadDefaultConfig(destination: AudioFxDestination): AudioFxConfig {
+        val factoryDefault = BuiltInPresets.defaultConfigFor(destination)
+        val raw = prefs.getString(KEY_DEFAULT_PREFIX + destination.key, null)
+            ?: return factoryDefault
+        return decodeValidatedConfig(raw, destination, factoryDefault) {
+            clearDefaultConfig(destination)
+        }
+    }
+
+    fun saveDefaultConfig(destination: AudioFxDestination, config: AudioFxConfig) {
+        prefs.edit()
+            .putString(KEY_DEFAULT_PREFIX + destination.key, encodeConfig(config).toString())
+            .apply()
+    }
+
+    fun hasCustomDefault(destination: AudioFxDestination): Boolean =
+        prefs.contains(KEY_DEFAULT_PREFIX + destination.key)
+
+    fun clearDefaultConfig(destination: AudioFxDestination) {
+        prefs.edit().remove(KEY_DEFAULT_PREFIX + destination.key).apply()
+    }
+
+    fun loadCustomDefaultDestinations(): Set<AudioFxDestination> =
+        AudioFxDestination.entries.filterTo(mutableSetOf()) { hasCustomDefault(it) }
+
+    private fun decodeValidatedConfig(
+        raw: String,
+        destination: AudioFxDestination,
+        fallback: AudioFxConfig,
+        onInvalidId: () -> Unit,
+    ): AudioFxConfig = try {
+        val decoded = decodeConfig(JSONObject(raw), fallback)
+        val isBuiltInAllowed = decoded.selectedPresetId == BuiltInPresets.NORMAL_ID ||
+            decoded.selectedPresetId == BuiltInPresets.NORMAL_REVERB_ID ||
+            decoded.selectedPresetId == BuiltInPresets.FLAT_ID ||
+            (decoded.selectedPresetId == BuiltInPresets.FLAT_SUB_ID && destination != AudioFxDestination.SPEAKER) ||
+            (decoded.selectedPresetId == BuiltInPresets.MOVIE_ID && destination == AudioFxDestination.VIDEO) ||
+            ((decoded.selectedPresetId == BuiltInPresets.STANDARD_SUB_ID ||
+                decoded.selectedPresetId == BuiltInPresets.STANDARD_REVERB_SUB_ID ||
+                decoded.selectedPresetId == BuiltInPresets.DEEP_SUB_ID ||
+                decoded.selectedPresetId == BuiltInPresets.DEEP_SUB_REVERB_ID ||
+                decoded.selectedPresetId == BuiltInPresets.EXTREME_DEEP_SUB_ID ||
+                decoded.selectedPresetId == BuiltInPresets.EXTREME_DEEP_SUB_REVERB_ID ||
+                decoded.selectedPresetId == BuiltInPresets.DREAM_NIGHT_ID) && destination == AudioFxDestination.AUDIO)
+        val isKnownId = isBuiltInAllowed ||
+            decoded.selectedPresetId == "custom" ||
+            decoded.selectedPresetId.startsWith("custom_")
+        if (isKnownId) {
+            decoded
+        } else {
+            onInvalidId()
+            fallback
+        }
+    } catch (_: Throwable) {
+        fallback
+    }
+
+    fun loadCustomPresets(): List<AudioFxPreset> {
+        val raw = prefs.getString(KEY_CUSTOM_PRESETS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val bandsJson = obj.getJSONArray("bands")
+                    val bands = List(EqualizerState.BAND_COUNT) { idx ->
+                        bandsJson.optDouble(idx, 0.0).toFloat().coerceIn(-20f, 20f)
+                    }
+                    add(
+                        AudioFxPreset(
+                            id = obj.getString("id"),
+                            name = obj.getString("name"),
+                            gainDb = obj.optDouble("gainDb", 0.0).toFloat().coerceIn(-20f, 20f),
+                            bandsDb = bands,
+                            isCustom = true,
+                            audioOnly = obj.optBoolean("audioOnly", false),
+                            videoOnly = obj.optBoolean("videoOnly", false),
+                            reverb = obj.optJSONObject("reverb")?.let(::decodeReverb),
+                            sub = obj.optJSONObject("sub")?.let(::decodeSub),
+                            treble = obj.optJSONObject("treble")?.let(::decodeTreble),
+                            channel = obj.optJSONObject("channel")?.let(::decodeChannel),
+                            adjust = obj.optJSONObject("adjust")?.let(::decodeAdjust),
+                        ),
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun saveCustomPresets(presets: List<AudioFxPreset>) {
+        val arr = JSONArray()
+        presets.filter { it.isCustom }.forEach { preset ->
+            val obj = JSONObject()
+            obj.put("id", preset.id)
+            obj.put("name", preset.name)
+            obj.put("gainDb", preset.gainDb.toDouble())
+            val bandsJson = JSONArray()
+            preset.bandsDb.forEach { bandsJson.put(it.toDouble()) }
+            obj.put("bands", bandsJson)
+            if (preset.audioOnly) obj.put("audioOnly", true)
+            if (preset.videoOnly) obj.put("videoOnly", true)
+            preset.reverb?.let { obj.put("reverb", encodeReverb(it)) }
+            preset.sub?.let { obj.put("sub", encodeSub(it)) }
+            preset.treble?.let { obj.put("treble", encodeTreble(it)) }
+            preset.channel?.let { obj.put("channel", encodeChannel(it)) }
+            preset.adjust?.let { obj.put("adjust", encodeAdjust(it)) }
+            arr.put(obj)
+        }
+        prefs.edit().putString(KEY_CUSTOM_PRESETS, arr.toString()).apply()
+    }
+
+    private fun encodeConfig(config: AudioFxConfig): JSONObject {
+        val root = JSONObject()
+        root.put("masterEnabled", config.masterEnabled)
+        root.put("selectedPresetId", config.selectedPresetId)
+
+        val eq = JSONObject().apply {
+            put("enabled", config.equalizer.enabled)
+            put("gainDb", config.equalizer.gainDb.toDouble())
+            val bands = JSONArray()
+            config.equalizer.bandsDb.forEach { bands.put(it.toDouble()) }
+            put("bands", bands)
+        }
+        root.put("equalizer", eq)
+        root.put("reverb", encodeReverb(config.reverb))
+        root.put("sub", encodeSub(config.sub))
+        root.put("treble", encodeTreble(config.treble))
+        root.put("channel", encodeChannel(config.channel))
+        root.put("adjust", encodeAdjust(config.adjust))
+
+        return root
+    }
+
+    private fun decodeConfig(json: JSONObject, fallback: AudioFxConfig): AudioFxConfig {
+        val eqJson = json.optJSONObject("equalizer")
+        val eq = if (eqJson != null) {
+            val bandsJson = eqJson.optJSONArray("bands")
+            val bands = List(EqualizerState.BAND_COUNT) { idx ->
+                bandsJson?.optDouble(idx, 0.0)?.toFloat()?.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB)
+                    ?: fallback.equalizer.bandsDb[idx]
+            }
+            EqualizerState(
+                enabled = eqJson.optBoolean("enabled", true),
+                gainDb = eqJson.optDouble("gainDb", 0.0).toFloat().coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB),
+                bandsDb = bands,
+            )
+        } else {
+            fallback.equalizer
+        }
+
+        val sub = json.optJSONObject("sub")?.let(::decodeSub) ?: fallback.sub
+        val treble = json.optJSONObject("treble")?.let(::decodeTreble) ?: fallback.treble
+        val channel = json.optJSONObject("channel")?.let(::decodeChannel) ?: fallback.channel
+        val adjust = json.optJSONObject("adjust")?.let(::decodeAdjust) ?: fallback.adjust
+        val reverb = json.optJSONObject("reverb")?.let(::decodeReverb) ?: fallback.reverb
+
+        return AudioFxConfig(
+            masterEnabled = json.optBoolean("masterEnabled", true),
+            selectedPresetId = json.optString("selectedPresetId", fallback.selectedPresetId),
+            equalizer = eq,
+            reverb = reverb,
+            sub = sub,
+            treble = treble,
+            channel = channel,
+            adjust = adjust,
+        )
+    }
+
+    private fun encodeReverb(reverb: ReverbState): JSONObject = JSONObject().apply {
+        put("enabled", reverb.enabled)
+        put("volumePercent", reverb.volumePercent.toDouble())
+        put("distancePercent", reverb.distancePercent.toDouble())
+        put("spreadPercent", reverb.spreadPercent.toDouble())
+    }
+
+    private fun decodeReverb(reverbJson: JSONObject): ReverbState = ReverbState(
+        enabled = reverbJson.optBoolean("enabled", true),
+        volumePercent = reverbJson.optDouble("volumePercent", ReverbState.DEFAULT_VOLUME_PERCENT.toDouble())
+            .toFloat().coerceIn(ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT),
+        distancePercent = reverbJson.optDouble("distancePercent", ReverbState.DEFAULT_DISTANCE_PERCENT.toDouble())
+            .toFloat().coerceIn(ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT),
+        spreadPercent = reverbJson.optDouble("spreadPercent", ReverbState.DEFAULT_SPREAD_PERCENT.toDouble())
+            .toFloat().coerceIn(ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT),
+    )
+
+    private fun encodeSub(sub: SubState): JSONObject = JSONObject().apply {
+        put("enabled", sub.enabled)
+        put("volumeDb", sub.volumeDb.toDouble())
+        put("gain32HzDb", sub.gain32HzDb.toDouble())
+        put("gain42HzDb", sub.gain42HzDb.toDouble())
+        put("gain52HzDb", sub.gain52HzDb.toDouble())
+        put("monoSubEnabled", sub.monoSubEnabled)
+    }
+
+    private fun decodeSub(subJson: JSONObject): SubState = SubState(
+        enabled = subJson.optBoolean("enabled", false),
+        volumeDb = if (subJson.has("volumeDb")) {
+            subJson.optDouble("volumeDb", 0.0).toFloat().coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
+        } else {
+            0f
+        },
+        gain32HzDb = subJson.optDouble("gain32HzDb", 0.0).toFloat().coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB),
+        gain42HzDb = subJson.optDouble("gain42HzDb", 0.0).toFloat().coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB),
+        gain52HzDb = subJson.optDouble("gain52HzDb", 0.0).toFloat().coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB),
+        monoSubEnabled = subJson.optBoolean("monoSubEnabled", false),
+    )
+
+    private fun encodeTreble(treble: TrebleState): JSONObject = JSONObject().apply {
+        put("enabled", treble.enabled)
+        put("gainDb", treble.gainDb.toDouble())
+    }
+
+    private fun decodeTreble(trJson: JSONObject): TrebleState = TrebleState(
+        enabled = trJson.optBoolean("enabled", false),
+        gainDb = trJson.optDouble("gainDb", 0.0).toFloat().coerceIn(TrebleState.MIN_DB, TrebleState.MAX_DB),
+    )
+
+    private fun encodeChannel(channel: ChannelState): JSONObject = JSONObject().apply {
+        put("enabled", channel.enabled)
+        put("mode", channel.mode.name)
+    }
+
+    private fun decodeChannel(chJson: JSONObject): ChannelState {
+        val modeName = chJson.optString("mode", ChannelMode.STEREO.name)
+        val mode = ChannelMode.entries.firstOrNull { it.name == modeName } ?: ChannelMode.STEREO
+        return ChannelState(
+            enabled = chJson.optBoolean("enabled", true),
+            mode = mode,
+        )
+    }
+
+    private fun encodeAdjust(adjust: AdjustState): JSONObject = JSONObject().apply {
+        put("enabled", adjust.enabled)
+        put("position", adjust.position.name)
+    }
+
+    private fun decodeAdjust(adjustJson: JSONObject): AdjustState {
+        val posName = adjustJson.optString("position", AdjustPosition.CENTER.name)
+        val pos = AdjustPosition.entries.firstOrNull { it.name == posName } ?: AdjustPosition.CENTER
+        return AdjustState(
+            enabled = adjustJson.optBoolean("enabled", true),
+            position = pos,
+        )
+    }
+
+    companion object {
+        private const val PREFS_NAME = "playfi_audiofx_store"
+        private const val KEY_ACTIVE_DESTINATION = "active_destination"
+        private const val KEY_DEST_PREFIX = "config_"
+        private const val KEY_DEFAULT_PREFIX = "default_config_"
+        private const val KEY_CUSTOM_PRESETS = "custom_presets"
+    }
+}
