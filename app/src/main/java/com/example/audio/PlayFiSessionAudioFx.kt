@@ -292,10 +292,11 @@ class PlayFiSessionAudioFx {
                     lastDpPostTrebleDb != trebleDb
                 if (postEqChanged) {
                     val postEq = dp.getPostEqByChannelIndex(0)
-                    postEq.isEnabled = subActive || trebleActive
+                    val subModuleOn = config.sub.enabled
+                    postEq.isEnabled = subModuleOn || trebleActive
 
                     val b0 = postEq.getBand(0).apply {
-                        isEnabled = subActive
+                        isEnabled = subModuleOn
                         cutoffFrequency = 36f
                         gain = if (subActive) {
                             (subBaseDb + sub32Db * subVolNorm).coerceIn(0f, SubState.MAX_GAIN_DB)
@@ -304,7 +305,7 @@ class PlayFiSessionAudioFx {
                         }
                     }
                     val b1 = postEq.getBand(1).apply {
-                        isEnabled = subActive
+                        isEnabled = subModuleOn
                         cutoffFrequency = 46f
                         gain = if (subActive) {
                             (subBaseDb + sub42Db * subVolNorm).coerceIn(0f, SubState.MAX_GAIN_DB)
@@ -313,7 +314,7 @@ class PlayFiSessionAudioFx {
                         }
                     }
                     val b2 = postEq.getBand(2).apply {
-                        isEnabled = subActive
+                        isEnabled = subModuleOn
                         cutoffFrequency = 52f
                         gain = if (subActive) {
                             (subBaseDb + sub52Db * subVolNorm).coerceIn(0f, SubState.MAX_GAIN_DB)
@@ -322,14 +323,14 @@ class PlayFiSessionAudioFx {
                         }
                     }
                     val b3 = postEq.getBand(3).apply {
-                        isEnabled = trebleActive && trebleDb > 0.01f
+                        isEnabled = trebleActive
                         cutoffFrequency = 8500f
-                        gain = if (trebleActive) trebleDb * 0.85f else 0f
+                        gain = if (trebleActive && trebleDb > 0.01f) trebleDb * 0.85f else 0f
                     }
                     val b4 = postEq.getBand(4).apply {
-                        isEnabled = trebleActive && trebleDb > 0.01f
+                        isEnabled = trebleActive
                         cutoffFrequency = 20000f
-                        gain = if (trebleActive) trebleDb else 0f
+                        gain = if (trebleActive && trebleDb > 0.01f) trebleDb else 0f
                     }
                     postEq.setBand(0, b0)
                     postEq.setBand(1, b1)
@@ -350,10 +351,10 @@ class PlayFiSessionAudioFx {
                 if (!lastDpLimiterConfigured) {
                     val limiter = dp.getLimiterByChannelIndex(0).apply {
                         isEnabled = true
-                        threshold = -0.3f
-                        ratio = 8f
-                        attackTime = 0.75f
-                        releaseTime = 220f
+                        threshold = -0.5f
+                        ratio = 4f
+                        attackTime = 3.0f
+                        releaseTime = 320f
                         postGain = 0f
                     }
                     dp.setLimiterAllChannelsTo(limiter)

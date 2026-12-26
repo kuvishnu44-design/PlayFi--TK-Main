@@ -922,7 +922,66 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     // -------------------------------------------------------------------------
 
     fun setAudioFxScreenVisible(visible: Boolean) {
-        _uiState.update { it.copy(isAudioFxScreenVisible = visible) }
+        val current = _uiState.value
+        if (visible) {
+            val isInVideoContext = current.activeVideoOverlayId != null ||
+                current.isVideoLibraryVisible ||
+                current.currentTab == PlayFiTab.VIDEOS
+            val isInAudioContext = current.activeVideoOverlayId == null &&
+                !current.isVideoLibraryVisible &&
+                (current.currentTab == PlayFiTab.AUDIO_PLAYER || current.currentTab == PlayFiTab.LIBRARY)
+            when {
+                isInVideoContext && current.activeAudioFxDestination != AudioFxDestination.VIDEO -> {
+                    val videoCfg = current.destinationConfigs[AudioFxDestination.VIDEO]
+                        ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO)
+                    if (previousAudioFxDestination == null) {
+                        previousAudioFxDestination = current.activeAudioFxDestination
+                    }
+                    audioFxRepository.saveActiveDestination(AudioFxDestination.VIDEO)
+                    PlayFiPlaybackController.applyAudioFxConfig(videoCfg)
+                    _uiState.update {
+                        it.copy(
+                            activeAudioFxDestination = AudioFxDestination.VIDEO,
+                            isAudioFxScreenVisible = true,
+                        )
+                    }
+                }
+                isInAudioContext && current.activeAudioFxDestination == AudioFxDestination.VIDEO -> {
+                    val audioCfg = current.destinationConfigs[AudioFxDestination.AUDIO]
+                        ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
+                    previousAudioFxDestination = null
+                    audioFxRepository.saveActiveDestination(AudioFxDestination.AUDIO)
+                    PlayFiPlaybackController.applyAudioFxConfig(audioCfg)
+                    _uiState.update {
+                        it.copy(
+                            activeAudioFxDestination = AudioFxDestination.AUDIO,
+                            isAudioFxScreenVisible = true,
+                        )
+                    }
+                }
+                else -> _uiState.update { it.copy(isAudioFxScreenVisible = true) }
+            }
+        } else {
+            val restoreDest = previousAudioFxDestination
+            if (current.activeVideoOverlayId == null &&
+                restoreDest != null &&
+                current.activeAudioFxDestination == AudioFxDestination.VIDEO
+            ) {
+                previousAudioFxDestination = null
+                val restoreCfg = current.destinationConfigs[restoreDest]
+                    ?: BuiltInPresets.defaultConfigFor(restoreDest)
+                audioFxRepository.saveActiveDestination(restoreDest)
+                PlayFiPlaybackController.applyAudioFxConfig(restoreCfg)
+                _uiState.update {
+                    it.copy(
+                        activeAudioFxDestination = restoreDest,
+                        isAudioFxScreenVisible = false,
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isAudioFxScreenVisible = false) }
+            }
+        }
     }
 
     fun setAudioFxSaveDialogVisible(visible: Boolean) {

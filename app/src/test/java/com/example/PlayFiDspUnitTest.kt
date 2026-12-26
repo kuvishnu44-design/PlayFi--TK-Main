@@ -261,12 +261,44 @@ class PlayFiDspUnitTest {
         assertTrue("Sub at +24 dB must not bleed into 2kHz midrange ($midSubMax vs $midOff)", abs(midSubMax - midOff) < midOff * 0.05f)
 
         // Volume = 0 dB MUST completely turn off Subwoofer even with 32/42/52 Hz at +24 dB
+        // (measure exact integer-cycle steady-state magnitude since LR20 stays phase-warm to prevent comb-filtering on 0->1 dB drags)
         val subVol0MaxBands = base.copy(
             sub = com.example.audio.SubState(enabled = true, volumeDb = 0f, gain32HzDb = 24f, gain42HzDb = 24f, gain52HzDb = 24f),
         )
         for (f in listOf(32.0, 42.0, 52.0)) {
-            val dry = measureRmsAtFreq(f, base, amplitude = 0.05).first
-            val atZero = measureRmsAtFreq(f, subVol0MaxBands, amplitude = 0.05).first
+            val sr = 48_000.0
+            val pDry = PlayFiDspProcessor(sr.toFloat()).apply { applyConfig(base) }
+            val pZero = PlayFiDspProcessor(sr.toFloat()).apply { applyConfig(subVol0MaxBands) }
+            val dryBuf = FloatArray(512 * 2)
+            val zeroBuf = FloatArray(512 * 2)
+            var sqDry = 0.0
+            var sqZero = 0.0
+            var n = 0
+            var pos = 0
+            val warmup = 48_000
+            val total = 96_000
+            while (pos < total) {
+                val chunk = minOf(512, total - pos)
+                for (i in 0 until chunk) {
+                    val s = (0.05 * sin(2.0 * PI * f * (pos + i) / sr)).toFloat()
+                    dryBuf[i * 2] = s; dryBuf[i * 2 + 1] = s
+                    zeroBuf[i * 2] = s; zeroBuf[i * 2 + 1] = s
+                }
+                pDry.processBlock(dryBuf, chunk)
+                pZero.processBlock(zeroBuf, chunk)
+                if (pos >= warmup) {
+                    for (i in 0 until chunk) {
+                        val d = dryBuf[i * 2].toDouble()
+                        val z = zeroBuf[i * 2].toDouble()
+                        sqDry += d * d
+                        sqZero += z * z
+                        n++
+                    }
+                }
+                pos += chunk
+            }
+            val dry = kotlin.math.sqrt(sqDry / n).toFloat()
+            val atZero = kotlin.math.sqrt(sqZero / n).toFloat()
             assertTrue("Sub Volume=0dB must be completely OFF at ${f}Hz ($atZero vs $dry)", abs(atZero - dry) < dry * 0.002f)
         }
 

@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.example.audio.AudioFxConfig
 import com.example.audio.AudioFxDestination
@@ -68,7 +69,9 @@ data class PlaybackSnapshot(
     val pauseReason: PauseReason = PauseReason.STOPPED,
     val positionSeconds: Int = 0,
     val positionMs: Long = 0L,
+    val activeDurationMs: Long = 0L,
     val seekRequestSeq: Long = 0L,
+    val playbackAnchorSeq: Long = 0L,
     val queueIds: List<String> = emptyList(),
     val shuffledQueueIds: List<String> = emptyList(),
     val shuffleEnabled: Boolean = false,
@@ -333,6 +336,7 @@ object PlayFiPlaybackController {
                     pauseReason = restoredPauseReason,
                     positionSeconds = restoredPosSec,
                     positionMs = restoredPosMs,
+                    activeDurationMs = (resolvedItem?.durationSeconds?.coerceAtLeast(0) ?: 0).toLong() * 1000L,
                     queueIds = resolvedQueue,
                     shuffledQueueIds = resolvedShuffledQueue,
                     shuffleEnabled = persisted.shuffleEnabled,
@@ -723,6 +727,7 @@ object PlayFiPlaybackController {
                         currentItem = item,
                         positionSeconds = clampedSec,
                         positionMs = clampedMs,
+                        activeDurationMs = maxDurMs,
                         isPlaying = canStartNow,
                         isSessionStopped = false,
                         pauseReason = holdReason,
@@ -767,7 +772,9 @@ object PlayFiPlaybackController {
                         playbackDirection = nextDirection,
                         positionSeconds = clampedSec,
                         positionMs = clampedMs,
+                        activeDurationMs = maxDurMs,
                         seekRequestSeq = s.seekRequestSeq + 1L,
+                        playbackAnchorSeq = s.playbackAnchorSeq + 1L,
                         isPlaying = canStartNow,
                         isSessionStopped = false,
                         pauseReason = holdReason,
@@ -1113,6 +1120,8 @@ object PlayFiPlaybackController {
                     currentItem = audioItem,
                     positionMs = restoredAudioPosMs,
                     positionSeconds = restoredAudioPosSec,
+                    activeDurationMs = (audioItem?.durationSeconds?.coerceAtLeast(0) ?: 0).toLong() * 1000L,
+                    seekRequestSeq = s.seekRequestSeq + 1L,
                     isPlaying = false,
                     isSessionStopped = s.currentAudioId.isBlank(),
                     pauseReason = if (s.currentAudioId.isNotBlank()) PauseReason.USER_PAUSE else PauseReason.STOPPED,
@@ -1131,7 +1140,7 @@ object PlayFiPlaybackController {
         synchronized(playbackLock) {
             val s = _state.value
             val item = s.activeMediaItem ?: return
-            val maxDurMs = item.durationSeconds.coerceAtLeast(0).toLong() * 1000L
+            val maxDurMs = effectiveDurationMsLocked(s, item)
             val clampedMs = if (maxDurMs > 0L) positionMs.coerceIn(0L, maxDurMs) else positionMs.coerceAtLeast(0L)
             val clampedSec = (clampedMs / 1000L).toInt()
             if (item.type == MediaType.AUDIO) {
@@ -1464,6 +1473,12 @@ object PlayFiPlaybackController {
                     activeVideoOverlayId = nextVideoId,
                     currentAudioId = nextAudioId,
                     currentItem = nextItem,
+                    activeDurationMs = if (shouldStopAudio || shouldStopVideo) {
+                        (nextItem?.durationSeconds?.coerceAtLeast(0) ?: 0).toLong() * 1000L
+                    } else {
+                        s.activeDurationMs
+                    },
+                    seekRequestSeq = if (shouldStopAudio || shouldStopVideo) s.seekRequestSeq + 1L else s.seekRequestSeq,
                     isPlaying = if (shouldStopVideo || shouldStopAudio) false else s.isPlaying,
                     positionSeconds = if (shouldStopAudio || shouldStopVideo) 0 else s.positionSeconds,
                     positionMs = if (shouldStopAudio || shouldStopVideo) 0L else s.positionMs,
@@ -1499,17 +1514,52 @@ object PlayFiPlaybackController {
         }
     }
 
+    private fun effectiveDurationMsLocked(snapshot: PlaybackSnapshot, item: MediaItem): Long {
+        return if (snapshot.activeDurationMs > 0L && snapshot.activeMediaItem?.id == item.id) {
+            snapshot.activeDurationMs
+        } else {
+            item.durationSeconds.coerceAtLeast(0).toLong() * 1000L
+        }
+    }
+
+    internal fun handleRealPlayerPlaybackStarted(itemId: String, uriString: String?, actualPosMs: Long) {
+        synchronized(playbackLock) {
+            val s = _state.value
+            val active = s.activeMediaItem ?: return
+            if (!s.isPlaying || s.activeVideoOverlayId != null || active.id != itemId) return
+            if (uriString != null && active.storageUri != uriString) return
+            val maxDurMs = effectiveDurationMsLocked(s, active)
+            val clampedMs = if (maxDurMs > 0L) actualPosMs.coerceIn(0L, maxDurMs) else actualPosMs.coerceAtLeast(0L)
+            val clampedSec = (clampedMs / 1000L).toInt()
+            savedAudioPositionMs = clampedMs
+            _state.update {
+                it.copy(
+                    positionMs = clampedMs,
+                    positionSeconds = clampedSec,
+                    playbackAnchorSeq = it.playbackAnchorSeq + 1L,
+                )
+            }
+        }
+    }
+
     private fun captureLiveAudioPositionLocked() {
         val s = _state.value
         val active = s.activeMediaItem ?: return
         if (active.type != MediaType.AUDIO || active.storageUri.isNullOrBlank()) return
+        val activePcm = pcmAudioPlayer
         val liveMs = when {
-            pcmAudioPlayer != null && pcmAudioPlayer?.isPrepared == true -> pcmAudioPlayer?.currentPositionMs?.toLong()
-            mediaPlayerPrepared -> runCatching { mediaPlayer?.currentPosition?.toLong() }.getOrNull()
+            activePcm != null &&
+                pcmAudioUri == active.storageUri &&
+                activePcm.isPrepared &&
+                !activePcm.isReleased &&
+                !activePcm.isErrored &&
+                !activePcm.isCompleted -> activePcm.currentPositionMs.toLong()
+            mediaPlayerPrepared && mediaPlayerUri == active.storageUri ->
+                runCatching { mediaPlayer?.currentPosition?.toLong() }.getOrNull()
             else -> null
         } ?: return
         if (liveMs >= 0L) {
-            val maxDurMs = active.durationSeconds.coerceAtLeast(0).toLong() * 1000L
+            val maxDurMs = effectiveDurationMsLocked(s, active)
             val clampedMs = if (maxDurMs > 0L) liveMs.coerceIn(0L, maxDurMs) else liveMs
             val clampedSec = (clampedMs / 1000L).toInt()
             savedAudioPositionMs = clampedMs
@@ -1565,6 +1615,9 @@ object PlayFiPlaybackController {
                     }
                 }
             },
+            onPlaybackStarted = { startedPosMs ->
+                handleRealPlayerPlaybackStarted(item.id, uriString, startedPosMs)
+            },
         )
         pcmAudioPlayer = pcmPlayer
         pcmPlayer.setHeadphonesConnected(_headphonesConnected.value)
@@ -1604,6 +1657,9 @@ object PlayFiPlaybackController {
                             initialTransportScale = 0f,
                         )
                         val dur = runCatching { player.duration }.getOrDefault(0)
+                        if (dur > 0) {
+                            updateAudioDurationFromPlayer(item.id, dur)
+                        }
                         if (pendingSeekMs > 0 && (dur <= 0 || pendingSeekMs < dur)) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 runCatching { player.seekTo(pendingSeekMs.toLong(), MediaPlayer.SEEK_CLOSEST) }
@@ -1622,13 +1678,37 @@ object PlayFiPlaybackController {
                         if (_state.value.isPlaying && _state.value.activeVideoOverlayId == null) {
                             val gen = ++fallbackRampGeneration
                             runCatching { player.start() }
-                                .onSuccess { startFallbackFadeIn(player, 0f, gen) }
+                                .onSuccess {
+                                    startFallbackFadeIn(player, 0f, gen)
+                                    val startedPos = runCatching { player.currentPosition.toLong() }
+                                        .getOrDefault(_state.value.positionMs)
+                                    handleRealPlayerPlaybackStarted(item.id, uriString, startedPos)
+                                }
                                 .onFailure {
                                     _state.update { it.copy(isPlaying = false, pauseReason = PauseReason.USER_PAUSE) }
                                     stopEngineAndTicker(keepWarm = true)
                                 }
                         } else if (runCatching { player.isPlaying }.getOrDefault(false)) {
                             runCatching { player.pause() }
+                        }
+                    }
+                }
+                setOnSeekCompleteListener { player ->
+                    synchronized(playbackLock) {
+                        if (mediaPlayer !== player) return@synchronized
+                        val landedMs = runCatching { player.currentPosition.toLong() }.getOrDefault(-1L)
+                        if (landedMs < 0L) return@synchronized
+                        if (_state.value.isPlaying) {
+                            handleRealPlayerPlaybackStarted(item.id, uriString, landedMs)
+                        } else {
+                            val s = _state.value
+                            val active = s.activeMediaItem ?: return@synchronized
+                            if (active.id != item.id || s.activeVideoOverlayId != null) return@synchronized
+                            val maxDurMs = effectiveDurationMsLocked(s, active)
+                            val clampedMs = if (maxDurMs > 0L) landedMs.coerceIn(0L, maxDurMs) else landedMs
+                            val clampedSec = (clampedMs / 1000L).toInt()
+                            savedAudioPositionMs = clampedMs
+                            _state.update { it.copy(positionMs = clampedMs, positionSeconds = clampedSec) }
                         }
                     }
                 }
@@ -1772,8 +1852,13 @@ object PlayFiPlaybackController {
     }
 
     private fun stopAtPlaylistBoundaryLocked(active: MediaItem?, currentSnapshot: PlaybackSnapshot) {
-        val durSec = (active?.durationSeconds ?: currentSnapshot.positionSeconds).coerceAtLeast(0)
-        val durMs = durSec.toLong() * 1000L
+        val durMs = active?.let { effectiveDurationMsLocked(currentSnapshot, it) }
+            ?: (currentSnapshot.positionSeconds.coerceAtLeast(0).toLong() * 1000L)
+        val durSec = if (durMs > 0L) {
+            ((durMs + 500L) / 1000L).toInt().coerceAtLeast(1)
+        } else {
+            (active?.durationSeconds ?: currentSnapshot.positionSeconds).coerceAtLeast(0)
+        }
         if (currentSnapshot.activeVideoOverlayId == null) {
             savedAudioPositionMs = durMs
         }
@@ -1787,6 +1872,7 @@ object PlayFiPlaybackController {
                 isDucked = false,
                 positionSeconds = durSec,
                 positionMs = durMs,
+                activeDurationMs = durMs,
             )
         }
         fallbackRampGeneration++
@@ -1825,20 +1911,39 @@ object PlayFiPlaybackController {
     }
 
     private fun updateAudioDurationFromPlayer(itemId: String, durationMs: Int) {
-        val durSec = (durationMs / 1000L).toInt()
-        if (durSec <= 0) return
+        if (durationMs <= 0) return
+        val durMsLong = durationMs.toLong()
+        val durSec = ((durMsLong + 500L) / 1000L).toInt().coerceAtLeast(1)
         synchronized(playbackLock) {
             val s = _state.value
             val target = s.catalog.firstOrNull { it.id == itemId && it.type == MediaType.AUDIO }
                 ?: s.currentItem?.takeIf { it.id == itemId && it.type == MediaType.AUDIO }
                 ?: return
-            if (target.durationSeconds > 0 && kotlin.math.abs(target.durationSeconds - durSec) <= 2) return
-            val formatted = com.example.model.formatDurationSeconds(durSec)
-            val updated = target.copy(durationSeconds = durSec, duration = formatted)
+            val isActive = s.activeVideoOverlayId == null && s.currentAudioId == itemId
+            val needsCatalogUpdate = target.durationSeconds <= 0 || target.durationSeconds != durSec
+            val needsActiveDurUpdate = isActive && s.activeDurationMs != durMsLong
+            if (!needsCatalogUpdate && !needsActiveDurUpdate) return
+            val updated = if (needsCatalogUpdate) {
+                target.copy(
+                    durationSeconds = durSec,
+                    duration = com.example.model.formatDurationSeconds(durSec),
+                )
+            } else {
+                target
+            }
             _state.update { state ->
                 state.copy(
-                    currentItem = if (state.currentItem?.id == itemId) updated else state.currentItem,
-                    catalog = state.catalog.map { if (it.id == itemId) updated else it },
+                    activeDurationMs = if (state.activeVideoOverlayId == null && state.currentAudioId == itemId) {
+                        durMsLong
+                    } else {
+                        state.activeDurationMs
+                    },
+                    currentItem = if (needsCatalogUpdate && state.currentItem?.id == itemId) updated else state.currentItem,
+                    catalog = if (needsCatalogUpdate) {
+                        state.catalog.map { if (it.id == itemId) updated else it }
+                    } else {
+                        state.catalog
+                    },
                 )
             }
         }
@@ -1847,18 +1952,25 @@ object PlayFiPlaybackController {
     private fun startTicker() {
         if (tickerJob?.isActive == true) return
         tickerJob = scope.launch {
+            var lastSampleTickElapsedMs = SystemClock.elapsedRealtime()
+            var lastSampleTrackId = ""
+            var lastSampleSeekSeq = -1L
             while (true) {
                 val speed = _state.value.playbackSpeed.coerceIn(0.25f, 3.0f)
-                val stepMs = (500f / speed).toLong().coerceIn(200L, 500L)
+                val stepMs = 250L
                 delay(stepMs)
+                val nowElapsedMs = SystemClock.elapsedRealtime()
                 val s = _state.value
                 if (!s.isPlaying) break
                 val active = s.activeMediaItem ?: break
 
                 // Real audio player (PCM DSP primary or MediaPlayer fallback) drives authoritative elapsed position
                 if (active.type == MediaType.AUDIO && !active.storageUri.isNullOrBlank()) {
-                    var activePcm = pcmAudioPlayer
-                    var mp = mediaPlayer
+                    lastSampleTrackId = ""
+                    lastSampleSeekSeq = -1L
+                    lastSampleTickElapsedMs = nowElapsedMs
+                    var activePcm = pcmAudioPlayer?.takeIf { pcmAudioUri == active.storageUri }
+                    var mp = mediaPlayer?.takeIf { mediaPlayerUri == active.storageUri }
                     if ((activePcm == null && mp == null) ||
                         (activePcm != null && !activePcm.isAlive && !activePcm.isReleased &&
                             !activePcm.isCompleted && !activePcm.isErrored && mp == null)
@@ -1876,45 +1988,101 @@ object PlayFiPlaybackController {
                             ) {
                                 prepareAndPlayRealAudio(latestActive, latest.positionMs, startPaused = false)
                             }
-                            activePcm = pcmAudioPlayer
-                            mp = mediaPlayer
+                            activePcm = pcmAudioPlayer?.takeIf { pcmAudioUri == active.storageUri }
+                            mp = mediaPlayer?.takeIf { mediaPlayerUri == active.storageUri }
                         }
                     }
-                    val posMs = when {
-                        activePcm != null && activePcm.isPrepared -> activePcm.currentPositionMs.toLong()
-                        mediaPlayerPrepared -> try {
-                            (mp?.currentPosition ?: 0).toLong()
+                    val rawPosMs = when {
+                        activePcm != null &&
+                            activePcm.isPrepared &&
+                            !activePcm.isReleased &&
+                            !activePcm.isErrored &&
+                            !activePcm.isCompleted -> activePcm.currentPositionMs.toLong()
+                        mediaPlayerPrepared && mp != null -> try {
+                            mp.currentPosition.toLong()
                         } catch (_: Throwable) {
-                            s.positionMs
+                            null
                         }
-                        else -> s.positionMs
+                        else -> null
+                    } ?: continue
+                    val maxDurMs = if (s.activeDurationMs > 0L && s.activeMediaItem?.id == active.id) {
+                        s.activeDurationMs
+                    } else {
+                        active.durationSeconds.coerceAtLeast(0).toLong() * 1000L
                     }
+                    val posMs = if (maxDurMs > 0L) rawPosMs.coerceIn(0L, maxDurMs) else rawPosMs.coerceAtLeast(0L)
                     val posSec = (posMs / 1000L).toInt()
-                    savedAudioPositionMs = posMs
-                    if (posSec != s.positionSeconds || kotlin.math.abs(posMs - s.positionMs) >= 1_000L) {
-                        _state.update { it.copy(positionMs = posMs, positionSeconds = posSec) }
-                        if (kotlin.math.abs(posSec - lastPersistPositionSeconds) >= 5) {
-                            persistSession(synchronous = false)
+                    var shouldPersist = false
+                    synchronized(playbackLock) {
+                        val latest = _state.value
+                        if (!latest.isPlaying ||
+                            latest.activeVideoOverlayId != s.activeVideoOverlayId ||
+                            latest.currentAudioId != s.currentAudioId ||
+                            latest.seekRequestSeq != s.seekRequestSeq
+                        ) {
+                            return@synchronized
                         }
+                        savedAudioPositionMs = posMs
+                        if (posSec != latest.positionSeconds || kotlin.math.abs(posMs - latest.positionMs) >= 1_000L) {
+                            _state.update { it.copy(positionMs = posMs, positionSeconds = posSec) }
+                            if (kotlin.math.abs(posSec - lastPersistPositionSeconds) >= 30) {
+                                shouldPersist = true
+                            }
+                        }
+                    }
+                    if (shouldPersist) {
+                        persistSession(synchronous = false)
                     }
                     continue
                 }
 
                 // Real video files report progress via VideoPlayerScreen callback
                 if (active.type == MediaType.VIDEO && !active.storageUri.isNullOrBlank()) {
+                    lastSampleTrackId = ""
+                    lastSampleSeekSeq = -1L
+                    lastSampleTickElapsedMs = nowElapsedMs
                     continue
                 }
 
-                val duration = active.durationSeconds
-                if (duration <= 0) continue
-                if (s.positionSeconds + 1 < duration) {
-                    val nextPos = s.positionSeconds + 1
-                    val nextPosMs = nextPos.toLong() * 1000L
-                    if (s.activeVideoOverlayId == null) {
-                        savedAudioPositionMs = nextPosMs
+                val durationSec = active.durationSeconds
+                if (durationSec <= 0) {
+                    lastSampleTickElapsedMs = nowElapsedMs
+                    continue
+                }
+                val durationMs = durationSec.toLong() * 1000L
+                val isFreshAnchor = active.id != lastSampleTrackId || s.seekRequestSeq != lastSampleSeekSeq
+                if (isFreshAnchor) {
+                    lastSampleTrackId = active.id
+                    lastSampleSeekSeq = s.seekRequestSeq
+                    lastSampleTickElapsedMs = nowElapsedMs
+                    continue
+                }
+                val elapsedDeltaMs = (nowElapsedMs - lastSampleTickElapsedMs).coerceIn(0L, 2_000L)
+                lastSampleTickElapsedMs = nowElapsedMs
+                val advancedMs = (elapsedDeltaMs * s.playbackSpeed.coerceIn(0.25f, 3.0f)).toLong()
+                if (advancedMs <= 0L) continue
+                val nextPosMs = (s.positionMs + advancedMs).coerceAtMost(durationMs)
+                if (nextPosMs < durationMs) {
+                    val nextPosSec = (nextPosMs / 1000L).toInt()
+                    var shouldPersist = false
+                    synchronized(playbackLock) {
+                        val latest = _state.value
+                        if (!latest.isPlaying ||
+                            latest.activeVideoOverlayId != s.activeVideoOverlayId ||
+                            latest.currentAudioId != s.currentAudioId ||
+                            latest.seekRequestSeq != s.seekRequestSeq
+                        ) {
+                            return@synchronized
+                        }
+                        if (latest.activeVideoOverlayId == null) {
+                            savedAudioPositionMs = nextPosMs
+                        }
+                        _state.update { it.copy(positionSeconds = nextPosSec, positionMs = nextPosMs) }
+                        if (kotlin.math.abs(nextPosSec - lastPersistPositionSeconds) >= 30) {
+                            shouldPersist = true
+                        }
                     }
-                    _state.update { it.copy(positionSeconds = nextPos, positionMs = nextPosMs) }
-                    if (kotlin.math.abs(nextPos - lastPersistPositionSeconds) >= 5) {
+                    if (shouldPersist) {
                         persistSession(synchronous = false)
                     }
                 } else if (s.activeVideoOverlayId != null) {

@@ -40,6 +40,7 @@ class PlayFiPcmAudioPlayer(
     private val onNoAudioTrack: () -> Unit = {},
     private val onCompletion: () -> Unit = {},
     private val onError: (Throwable) -> Unit = {},
+    private val onPlaybackStarted: (positionMs: Long) -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Object()
@@ -429,13 +430,18 @@ class PlayFiPcmAudioPlayer(
                     runCatching { track.setVolume(vol) }
                 },
                 onComplete = {
-                    synchronized(lock) {
+                    val shouldPause = synchronized(lock) {
                         if (gen == volumeRampGeneration && paused && !released && audioTrackRef === track) {
                             currentTrackVolume = 0f
-                            runCatching {
-                                track.setVolume(0f)
-                                track.pause()
-                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldPause) {
+                        runCatching {
+                            track.setVolume(0f)
+                            track.pause()
                         }
                     }
                 },
@@ -482,6 +488,7 @@ class PlayFiPcmAudioPlayer(
             }
             if (startResult.isSuccess) {
                 startTrackFadeIn(track, startVol, gen)
+                notifyPlaybackStarted(currentPosMsInternal)
             } else {
                 synchronized(lock) {
                     if (!released && !errored && !completed) {
@@ -524,6 +531,16 @@ class PlayFiPcmAudioPlayer(
                     toJoin.join(120L)
                 } catch (_: InterruptedException) {
                 }
+            }
+        }
+    }
+
+    private fun notifyPlaybackStarted(positionMs: Long) {
+        if (released || paused) return
+        val pos = positionMs.coerceAtLeast(0L)
+        mainHandler.post {
+            if (!released && !paused) {
+                onPlaybackStarted(pos)
             }
         }
     }
@@ -763,10 +780,8 @@ class PlayFiPcmAudioPlayer(
                     if (landedUs < 0L || (seekUs - landedUs) > MAX_TRIM_SECONDS * 1_000_000L) {
                         extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     }
-                    if (videoSyncMode) {
-                        trimBeforeUs = seekUs
-                        totalTrimmedFrames = 0L
-                    }
+                    trimBeforeUs = seekUs
+                    totalTrimmedFrames = 0L
                 }
             }
 
@@ -788,6 +803,7 @@ class PlayFiPcmAudioPlayer(
             var cachedDuckSr = -1
             var cachedDuckAlpha = 0.004f
             var lastHeadQueryNs = 0L
+            var lastUnderrunQueryNs = 0L
             var lastCachedHeadFrames = 0L
             var headOffsetFrames = 0L
             var lastUnderrunCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -860,6 +876,7 @@ class PlayFiPcmAudioPlayer(
                         }
                         if (startGen != null) {
                             startTrackFadeIn(activeTrack, 0f, startGen)
+                            notifyPlaybackStarted(currentPosMsInternal)
                         }
                     }
 
@@ -1017,7 +1034,7 @@ class PlayFiPcmAudioPlayer(
                     }
                     basePtsMsAtFlush = seekTargetMs.toLong()
                     hasCapturedFirstPtsAfterFlush = false
-                    trimBeforeUs = if (videoSyncMode && seekTargetMs > 0) seekUs else 0L
+                    trimBeforeUs = if (seekTargetMs > 0) seekUs else 0L
                     totalTrimmedFrames = 0L
                     inputEos = false
                     outputEos = false
@@ -1449,28 +1466,40 @@ class PlayFiPcmAudioPlayer(
                                             if (!trackStartedFlag && !paused && !awaitingSyncedStart &&
                                                 (prefillBytes > 0 || framesWrittenSinceFlush > 0L)
                                             ) {
-                                                val startGen = synchronized(lock) {
-                                                    if (paused || released || awaitingSyncedStart) null else {
-                                                        currentTrackVolume = 0f
-                                                        val playOk = runCatching {
-                                                            if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
-                                                                throw IllegalStateException("AudioTrack uninitialized")
+                                                val canStart = synchronized(lock) {
+                                                    !paused && !released && !awaitingSyncedStart && track === curTrack
+                                                }
+                                                var startGen: Long? = null
+                                                if (canStart) {
+                                                    val playOk = runCatching {
+                                                        if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
+                                                            throw IllegalStateException("AudioTrack uninitialized")
+                                                        }
+                                                        curTrack.setVolume(0f)
+                                                        curTrack.play()
+                                                        applyTrackPlaybackSpeed(curTrack, targetSpeed)
+                                                        true
+                                                    }.getOrDefault(false)
+                                                    if (playOk) {
+                                                        var rollbackPause = false
+                                                        startGen = synchronized(lock) {
+                                                            if (paused || released || awaitingSyncedStart || track !== curTrack) {
+                                                                rollbackPause = true
+                                                                null
+                                                            } else {
+                                                                currentTrackVolume = 0f
+                                                                trackStartedFlag = true
+                                                                ++volumeRampGeneration
                                                             }
-                                                            curTrack.setVolume(0f)
-                                                            curTrack.play()
-                                                            applyTrackPlaybackSpeed(curTrack, targetSpeed)
-                                                            true
-                                                        }.getOrDefault(false)
-                                                        if (playOk) {
-                                                            trackStartedFlag = true
-                                                            ++volumeRampGeneration
-                                                        } else {
-                                                            null
+                                                        }
+                                                        if (rollbackPause) {
+                                                            runCatching { curTrack.pause() }
                                                         }
                                                     }
                                                 }
                                                 if (startGen != null) {
                                                     startTrackFadeIn(curTrack, 0f, startGen)
+                                                    notifyPlaybackStarted(currentPosMsInternal)
                                                     zeroWriteStreak = 0
                                                     continue
                                                 } else if (!paused && !released && !awaitingSyncedStart && deadRetries < 3) {
@@ -1510,16 +1539,31 @@ class PlayFiPcmAudioPlayer(
                                                             continue
                                                         }
                                                     } else if (playState != AudioTrack.PLAYSTATE_PLAYING) {
-                                                        val recoveredGen = synchronized(lock) {
-                                                            if (paused || released || awaitingSyncedStart) null else {
-                                                                currentTrackVolume = 0f
-                                                                val ok = runCatching {
-                                                                    curTrack.setVolume(0f)
-                                                                    curTrack.play()
-                                                                    applyTrackPlaybackSpeed(curTrack, targetSpeed)
-                                                                    true
-                                                                }.getOrDefault(false)
-                                                                if (ok) ++volumeRampGeneration else null
+                                                        val canRecover = synchronized(lock) {
+                                                            !paused && !released && !awaitingSyncedStart && track === curTrack
+                                                        }
+                                                        var recoveredGen: Long? = null
+                                                        if (canRecover) {
+                                                            val ok = runCatching {
+                                                                curTrack.setVolume(0f)
+                                                                curTrack.play()
+                                                                applyTrackPlaybackSpeed(curTrack, targetSpeed)
+                                                                true
+                                                            }.getOrDefault(false)
+                                                            if (ok) {
+                                                                var rollbackPause = false
+                                                                recoveredGen = synchronized(lock) {
+                                                                    if (paused || released || awaitingSyncedStart || track !== curTrack) {
+                                                                        rollbackPause = true
+                                                                        null
+                                                                    } else {
+                                                                        currentTrackVolume = 0f
+                                                                        ++volumeRampGeneration
+                                                                    }
+                                                                }
+                                                                if (rollbackPause) {
+                                                                    runCatching { curTrack.pause() }
+                                                                }
                                                             }
                                                         }
                                                         if (recoveredGen != null) {
@@ -1581,28 +1625,40 @@ class PlayFiPcmAudioPlayer(
                                                     notifySeekPrefillReadyIfNeeded()
                                                     if (paused) break
                                                 } else if (!paused) {
-                                                    val startGen = synchronized(lock) {
-                                                        if (paused || released || awaitingSyncedStart) null else {
-                                                            currentTrackVolume = 0f
-                                                            val playOk = runCatching {
-                                                                if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
-                                                                    throw IllegalStateException("AudioTrack uninitialized")
+                                                    val canStart = synchronized(lock) {
+                                                        !paused && !released && !awaitingSyncedStart && track === curTrack
+                                                    }
+                                                    var startGen: Long? = null
+                                                    if (canStart) {
+                                                        val playOk = runCatching {
+                                                            if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
+                                                                throw IllegalStateException("AudioTrack uninitialized")
+                                                            }
+                                                            curTrack.setVolume(0f)
+                                                            curTrack.play()
+                                                            applyTrackPlaybackSpeed(curTrack, targetSpeed)
+                                                            true
+                                                        }.getOrDefault(false)
+                                                        if (playOk) {
+                                                            var rollbackPause = false
+                                                            startGen = synchronized(lock) {
+                                                                if (paused || released || awaitingSyncedStart || track !== curTrack) {
+                                                                    rollbackPause = true
+                                                                    null
+                                                                } else {
+                                                                    currentTrackVolume = 0f
+                                                                    trackStartedFlag = true
+                                                                    ++volumeRampGeneration
                                                                 }
-                                                                curTrack.setVolume(0f)
-                                                                curTrack.play()
-                                                                applyTrackPlaybackSpeed(curTrack, targetSpeed)
-                                                                true
-                                                            }.getOrDefault(false)
-                                                            if (playOk) {
-                                                                trackStartedFlag = true
-                                                                ++volumeRampGeneration
-                                                            } else {
-                                                                null
+                                                            }
+                                                            if (rollbackPause) {
+                                                                runCatching { curTrack.pause() }
                                                             }
                                                         }
                                                     }
                                                     if (startGen != null) {
                                                         startTrackFadeIn(curTrack, 0f, startGen)
+                                                        notifyPlaybackStarted(currentPosMsInternal)
                                                     }
                                                 }
                                             }
@@ -1612,7 +1668,8 @@ class PlayFiPcmAudioPlayer(
                                     val activeTrackForPos = track
                                     val headFrames = if (trackStartedFlag && activeTrackForPos != null && !hasPendingSeek) {
                                         val nowNs = System.nanoTime()
-                                        if (nowNs - lastHeadQueryNs >= HEAD_QUERY_INTERVAL_NS) {
+                                        val headIntervalNs = if (videoSyncMode) HEAD_QUERY_INTERVAL_NS else HEAD_QUERY_INTERVAL_AUDIO_NS
+                                        if (nowNs - lastHeadQueryNs >= headIntervalNs) {
                                             lastHeadQueryNs = nowNs
                                             val rawHead = runCatching {
                                                 activeTrackForPos.playbackHeadPosition.toLong() and 0xFFFFFFFFL
@@ -1624,9 +1681,10 @@ class PlayFiPcmAudioPlayer(
                                                 headOffsetFrames = 0L
                                             }
                                             val halConsumedFrames = (rawHead - headOffsetFrames).coerceAtLeast(0L)
-                                            // Prefer hardware sink AudioTimestamp when valid so Bluetooth/speaker pipeline latency is reflected accurately.
-                                            // Clamp monotonically within [lastCachedHeadFrames, halConsumedFrames] to prevent jittery backward jumps.
-                                            val sinkPresentedFrames = if (runCatching { activeTrackForPos.getTimestamp(audioTimestamp) }.getOrDefault(false)) {
+                                            // Only query expensive AudioTimestamp HAL IPC in video sync mode where tight A/V lip-sync matters.
+                                            val sinkPresentedFrames = if (videoSyncMode &&
+                                                runCatching { activeTrackForPos.getTimestamp(audioTimestamp) }.getOrDefault(false)
+                                            ) {
                                                 val tsAgeNs = nowNs - audioTimestamp.nanoTime
                                                 val relTsFrame = audioTimestamp.framePosition - headOffsetFrames
                                                 if (tsAgeNs in 0L..250_000_000L && relTsFrame in 0L..framesWrittenSinceFlush) {
@@ -1641,7 +1699,10 @@ class PlayFiPcmAudioPlayer(
                                                 maxOf(lastCachedHeadFrames.coerceAtMost(halConsumedFrames), halConsumedFrames)
                                             }
                                             lastCachedHeadFrames = sinkPresentedFrames
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                                                nowNs - lastUnderrunQueryNs >= UNDERRUN_QUERY_INTERVAL_NS
+                                            ) {
+                                                lastUnderrunQueryNs = nowNs
                                                 val underruns = runCatching { activeTrackForPos.underrunCount }.getOrDefault(lastUnderrunCount)
                                                 if (underruns > lastUnderrunCount) {
                                                     val delta = underruns - lastUnderrunCount
@@ -1665,19 +1726,25 @@ class PlayFiPcmAudioPlayer(
                                                                 isPlayingState = isPlayingState,
                                                             )
                                                         ) {
-                                                            synchronized(lock) {
+                                                            val didTransition = synchronized(lock) {
                                                                 if (!paused && !released && track === activeTrackForPos) {
                                                                     ++volumeRampGeneration
                                                                     currentTrackVolume = 0f
-                                                                    inputEnvelope.resetSilent()
-                                                                    runCatching {
-                                                                        activeTrackForPos.setVolume(0f)
-                                                                        activeTrackForPos.pause()
-                                                                    }
                                                                     trackStartedFlag = false
                                                                     prefillBytes = (queuedFrames * 4L)
                                                                         .coerceIn(0L, (trackBufferBytes / 2).toLong())
                                                                         .toInt()
+                                                                    true
+                                                                } else {
+                                                                    false
+                                                                }
+                                                            }
+                                                            // Binder IPC outside lock so pause/resume/seek/release never stall on HAL
+                                                            if (didTransition) {
+                                                                inputEnvelope.resetSilent()
+                                                                runCatching {
+                                                                    activeTrackForPos.setVolume(0f)
+                                                                    activeTrackForPos.pause()
                                                                 }
                                                             }
                                                         } else {
@@ -1708,7 +1775,7 @@ class PlayFiPcmAudioPlayer(
                                     } else {
                                         -1L
                                     }
-                                    if (chunkEndPtsMs >= 0L && !hasPendingSeek) {
+                                    if (chunkEndPtsMs >= 0L && !hasPendingSeek && trackStartedFlag) {
                                         val audibleMs = PlayFiVideoAudioSync.computeAudiblePositionMs(
                                             chunkPtsMs = chunkEndPtsMs,
                                             framesWrittenSinceFlush = framesWrittenSinceFlush,
@@ -1807,6 +1874,8 @@ class PlayFiPcmAudioPlayer(
         private const val VIDEO_PREFILL_MS = 220L
         private const val REBUFFER_MIN_SAFE_MS = 160L
         private const val HEAD_QUERY_INTERVAL_NS = 50_000_000L
+        private const val HEAD_QUERY_INTERVAL_AUDIO_NS = 120_000_000L
+        private const val UNDERRUN_QUERY_INTERVAL_NS = 250_000_000L
         private const val PLAYBACK_PARAMS_MIN_INTERVAL_NS = 450_000_000L
         private const val DRIFT_UPDATE_MIN_DELTA = 0.005f
         private const val MAX_TRIM_SECONDS = 15L

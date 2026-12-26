@@ -79,6 +79,7 @@ class PlayFiPlaybackService : Service() {
     private var lastPlaybackStateKey: String? = null
     private var lastPublishedTrackId: String? = null
     private var lastPublishedSeekSeq: Long = -1L
+    private var lastPublishedAnchorSeq: Long = -1L
     private var lastPublishedPlaybackState: PlaybackState? = null
     private var lastPublishedMetadata: MediaMetadata? = null
 
@@ -222,6 +223,7 @@ class PlayFiPlaybackService : Service() {
         lastRenderedContentKey = null
         lastPublishedTrackId = null
         lastPublishedSeekSeq = -1L
+        lastPublishedAnchorSeq = -1L
         lastPublishedPlaybackState = null
         lastPublishedMetadata = null
         super.onDestroy()
@@ -284,6 +286,7 @@ class PlayFiPlaybackService : Service() {
 
             override fun onSeekTo(pos: Long) {
                 if (isServiceDestroyed) return
+                PlayFiPlaybackController.ensureInitialized(applicationContext)
                 PlayFiPlaybackController.seekToMs(pos)
                 val current = PlayFiPlaybackController.state.value
                 if (!current.isSessionStopped) {
@@ -342,8 +345,16 @@ class PlayFiPlaybackService : Service() {
             mediaSession
         } ?: return
 
-        val durationSec = item.durationSeconds.coerceAtLeast(0)
-        val durationMs = durationSec.toLong() * 1000L
+        val durationMs = if (snapshot.activeDurationMs > 0L && snapshot.activeMediaItem?.id == item.id) {
+            snapshot.activeDurationMs
+        } else {
+            item.durationSeconds.coerceAtLeast(0).toLong() * 1000L
+        }
+        val durationSec = if (durationMs > 0L) {
+            ((durationMs + 500L) / 1000L).toInt().coerceAtLeast(1)
+        } else {
+            item.durationSeconds.coerceAtLeast(0)
+        }
         val clampedPosMs = if (durationMs > 0L) {
             snapshot.positionMs.coerceIn(0L, durationMs)
         } else {
@@ -357,6 +368,7 @@ class PlayFiPlaybackService : Service() {
 
         val trackChanged = lastPublishedTrackId != item.id
         val seekChanged = lastPublishedSeekSeq != snapshot.seekRequestSeq
+        val anchorChanged = lastPublishedAnchorSeq != snapshot.playbackAnchorSeq
         val artwork = resolveArtwork(
             itemId = item.id,
             resId = item.thumbnailRes,
@@ -395,21 +407,53 @@ class PlayFiPlaybackService : Service() {
             session.setMetadata(metadata)
         }
 
+        val isScreenInteractive = try {
+            getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        } catch (_: Throwable) {
+            true
+        }
+
         // 2. Publish PlaybackState with explicit SystemClock.elapsedRealtime() anchor whenever:
         //    - song changes (even if both tracks start at 0s!),
-        //    - seek occurs (even within the same second!),
-        //    - playing/paused state, speed, duration, or pause reason changes,
-        //    - elapsed second ticks during playback.
+        //    - manual seek occurs (even within the same second!),
+        //    - real audio engine finishes preparing/prefilling/seeking and begins audible output,
+        //    - actual playback position drifts from MediaSession's extrapolated position,
+        //    - playing/paused state, speed, duration, or pause reason changes.
+        //    When steady-state playback tracks extrapolated time within tolerance, we skip
+        //    redundant per-second Binder IPC to keep 1 GB RAM devices & Reverb stutter-free.
         val stateCode = when {
             snapshot.isSessionStopped -> PlaybackState.STATE_STOPPED
             snapshot.isPlaying -> PlaybackState.STATE_PLAYING
             else -> PlaybackState.STATE_PAUSED
         }
-        val playbackStateKey = "${item.id}|$stateCode|$progressSec|$durationSec|${snapshot.playbackSpeed}|${snapshot.pauseReason}|${snapshot.seekRequestSeq}"
-        if (trackChanged || seekChanged || playbackStateKey != lastPlaybackStateKey) {
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val prevState = lastPublishedPlaybackState
+        val extrapolatedPosMs = when {
+            prevState == null -> -1L
+            prevState.state == PlaybackState.STATE_PLAYING && prevState.playbackSpeed > 0f -> {
+                val dtMs = (nowElapsedMs - prevState.lastPositionUpdateTime).coerceAtLeast(0L)
+                (prevState.position + (dtMs * prevState.playbackSpeed).toLong()).coerceAtLeast(0L)
+            }
+            else -> prevState.position
+        }
+        val positionDriftMs = if (extrapolatedPosMs >= 0L) {
+            kotlin.math.abs(clampedPosMs - extrapolatedPosMs)
+        } else {
+            Long.MAX_VALUE
+        }
+        val driftThresholdMs = if (snapshot.isPlaying) {
+            PLAYBACK_STATE_PLAYING_DRIFT_RESYNC_MS
+        } else {
+            PLAYBACK_STATE_PAUSED_DRIFT_RESYNC_MS
+        }
+        val positionDrifted = positionDriftMs >= driftThresholdMs
+
+        val playbackStateKey = "${item.id}|$stateCode|$durationMs|${snapshot.playbackSpeed}|${snapshot.pauseReason}|${snapshot.seekRequestSeq}"
+        if (trackChanged || seekChanged || anchorChanged || positionDrifted || playbackStateKey != lastPlaybackStateKey) {
             lastPlaybackStateKey = playbackStateKey
             lastPublishedTrackId = item.id
             lastPublishedSeekSeq = snapshot.seekRequestSeq
+            lastPublishedAnchorSeq = snapshot.playbackAnchorSeq
             val closeCustomAction = PlaybackState.CustomAction.Builder(
                 CUSTOM_ACTION_CLOSE,
                 getString(R.string.notif_action_stop),
@@ -432,7 +476,7 @@ class PlayFiPlaybackService : Service() {
                     stateCode,
                     clampedPosMs,
                     effectiveSpeed,
-                    SystemClock.elapsedRealtime(),
+                    nowElapsedMs,
                 )
                 .build()
             lastPublishedPlaybackState = playbackState
@@ -447,11 +491,16 @@ class PlayFiPlaybackService : Service() {
         }
 
         // 3. Post/refresh notification immediately on song change, artwork update, play/pause toggle,
-        //    duration update, seek, foreground promotion, and every elapsed second while playing.
+        //    duration update, seek, and foreground promotion. Suppress progress-only notification
+        //    rebuilds while the screen is off to eliminate background Binder IPC and GC churn.
         val contentKey = "${item.id}|${item.title}|${item.artistOrChannel}|$durationSec|${item.thumbnailRes}|${item.storageUri.orEmpty()}|${snapshot.isPlaying}|${snapshot.pauseReason}|$currentArtworkTag"
         val renderKey = "$contentKey|$progressSec|${snapshot.seekRequestSeq}"
         val contentChanged = contentKey != lastRenderedContentKey
-        val shouldPost = renderKey != lastRenderedKey || (forceForeground && !isForegroundActive)
+        val shouldPost = trackChanged ||
+            contentChanged ||
+            seekChanged ||
+            (forceForeground && !isForegroundActive) ||
+            (isScreenInteractive && renderKey != lastRenderedKey)
         if (!shouldPost) return
         lastRenderedContentKey = contentKey
         lastRenderedKey = renderKey
@@ -619,6 +668,7 @@ class PlayFiPlaybackService : Service() {
         lastPlaybackStateKey = null
         lastPublishedTrackId = null
         lastPublishedSeekSeq = -1L
+        lastPublishedAnchorSeq = -1L
         lastPublishedMetadata = null
         try {
             val stoppedState = PlaybackState.Builder()
@@ -937,5 +987,7 @@ class PlayFiPlaybackService : Service() {
         private const val REQUEST_NEXT = 104
         private const val REQUEST_STOP = 105
         private const val REQUEST_DELETE = 106
+        private const val PLAYBACK_STATE_PLAYING_DRIFT_RESYNC_MS = 1_000L
+        private const val PLAYBACK_STATE_PAUSED_DRIFT_RESYNC_MS = 250L
     }
 }

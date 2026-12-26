@@ -39,10 +39,10 @@ data class ReverbInternalParams(
  *  - Gentle 72 Hz 1st-order bilinear HPF on reverb send only (prevents sub-bass mud while keeping 150 Hz warm)
  *  - Smoothly interpolated stereo pre-delay (0..100 ms) with zero slapback split into the FDN
  *  - Continuous 4-stage modulated cross-coupled Early Bloom all-pass cloud (stage-wise, cache-friendly)
- *  - Deep 8-stage modulated cross-coupled stereo all-pass diffusion network (stage-wise, cache-friendly)
+ *  - Deep 6-stage modulated cross-coupled stereo all-pass diffusion network (stage-wise, cache-friendly)
  *  - Size-scalable (0..100%) 16-channel modulated FDN with mutually coprime prime delays (0.2..8.0 s RT60)
  *  - Orthogonal signed-permuted 16x16 Walsh-Hadamard feedback matrix (zero axial/metallic ringing)
- *  - Per-channel delay-normalized frequency-dependent loop damping (uniform silky HF roll-off + 48 Hz LF guard)
+ *  - Per-channel delay-normalized frequency-dependent loop damping (uniform silky HF roll-off + 60 Hz LF guard)
  *  - 4-stage modulated post-FDN stereo decorrelation + atmospheric distance air-absorption filter
  *  - Mono-compatible Mid/Side stereo width & diffusion mixer (0..200% width / 0..100% Spread)
  *  - Smooth C1 algebraic headroom limiter above 0.95 (zero clipping, zero transcendental math)
@@ -1006,78 +1006,81 @@ class PlayFiSmoothReverbProcessor(
         val maxPreStep = 0.08f * CONTROL_STRIDE.toFloat()
         val maxSizeStep = 0.0006f
 
-        for (i in 0 until frameCount) {
-            if ((i and CONTROL_MASK) == 0) {
-                val ctrlIdx = i shr CONTROL_SHIFT
-                val preStep = ((tgtPre - locPre) * pA16).coerceIn(-maxPreStep, maxPreStep)
-                locPre = sanitizeClamp(locPre + preStep, 1f, maxPreDelayFloat)
-                locDiff = sanitizeClamp(locDiff + (tgtDiff - locDiff) * pA16, 0f, 0.75f)
-                val sizeStep = ((tgtSize - locSize) * pA16).coerceIn(-maxSizeStep, maxSizeStep)
-                locSize = sanitizeClamp(locSize + sizeStep, 0.4f, 1.32f)
-                locAir = sanitizeClamp(locAir + (tgtAir - locAir) * pA16, 0.04f, 0.98f)
-                locModDepth = sanitizeClamp(locModDepth + (tgtModDepth - locModDepth) * pA16, 0f, 0.02f)
-                locModRate = sanitizeClamp(locModRate + (tgtModRate - locModRate) * pA16, MOD_RATE_MIN_HZ, MOD_RATE_MAX_HZ)
+        var off = 0
+        while (off < frameCount) {
+            val end = min(frameCount, off + CONTROL_STRIDE)
+            val ctrlIdx = off shr CONTROL_SHIFT
+            val preStep = ((tgtPre - locPre) * pA16).coerceIn(-maxPreStep, maxPreStep)
+            locPre = sanitizeClamp(locPre + preStep, 1f, maxPreDelayFloat)
+            locDiff = sanitizeClamp(locDiff + (tgtDiff - locDiff) * pA16, 0f, 0.75f)
+            val sizeStep = ((tgtSize - locSize) * pA16).coerceIn(-maxSizeStep, maxSizeStep)
+            locSize = sanitizeClamp(locSize + sizeStep, 0.4f, 1.32f)
+            locAir = sanitizeClamp(locAir + (tgtAir - locAir) * pA16, 0.04f, 0.98f)
+            locModDepth = sanitizeClamp(locModDepth + (tgtModDepth - locModDepth) * pA16, 0f, 0.02f)
+            locModRate = sanitizeClamp(locModRate + (tgtModRate - locModRate) * pA16, MOD_RATE_MIN_HZ, MOD_RATE_MAX_HZ)
 
-                sizeArr[ctrlIdx] = locSize
-                gDiffArr[ctrlIdx] = locDiff
-                gBloomArr[ctrlIdx] = max(0.62f, locDiff * 0.96f)
-                airArr[ctrlIdx] = locAir
-                modDepthArr[ctrlIdx] = locModDepth
-                modRateArr[ctrlIdx] = locModRate
+            sizeArr[ctrlIdx] = locSize
+            gDiffArr[ctrlIdx] = locDiff
+            gBloomArr[ctrlIdx] = max(0.62f, locDiff * 0.96f)
+            airArr[ctrlIdx] = locAir
+            modDepthArr[ctrlIdx] = locModDepth
+            modRateArr[ctrlIdx] = locModRate
 
-                val cPreL = locPre.coerceIn(1f, preMaxTapLFloat)
-                preDInt = cPreL.toInt().coerceIn(1, preMaxTapL)
-                preDFrac = (cPreL - preDInt.toFloat()).coerceIn(0f, 1f)
-                val cBridge = max(1f, cPreL * 0.44f).coerceAtMost(preMaxTapRFloat)
-                bridgeDInt = cBridge.toInt().coerceIn(1, preMaxTapR)
-                bridgeDFrac = (cBridge - bridgeDInt.toFloat()).coerceIn(0f, 1f)
+            val cPreL = locPre.coerceIn(1f, preMaxTapLFloat)
+            preDInt = cPreL.toInt().coerceIn(1, preMaxTapL)
+            preDFrac = (cPreL - preDInt.toFloat()).coerceIn(0f, 1f)
+            val cBridge = max(1f, cPreL * 0.44f).coerceAtMost(preMaxTapRFloat)
+            bridgeDInt = cBridge.toInt().coerceIn(1, preMaxTapR)
+            bridgeDFrac = (cBridge - bridgeDInt.toFloat()).coerceIn(0f, 1f)
+
+            for (i in off until end) {
+                locMechMix += (tgtMechMix - locMechMix) * fA
+                outMech[i] = locMechMix
+
+                val rawL = interleavedStereo[srcIdx]
+                val rawR = interleavedStereo[srcIdx + 1]
+                val dryL = if (rawL.isFinite()) rawL else 0f
+                val dryR = if (rawR.isFinite()) rawR else 0f
+                srcIdx += 2
+
+                val sendRawL = dryL * locMechMix
+                val sendRawR = dryR * locMechMix
+                val hpL = flushDenormalFast(hpA * hpStL + hpG * (sendRawL - prevInL))
+                val hpR = flushDenormalFast(hpA * hpStR + hpG * (sendRawR - prevInR))
+                prevInL = sendRawL
+                prevInR = sendRawR
+                hpStL = hpL
+                hpStR = hpR
+                // Silky wet-only send LPF tames harsh consonants & EQ-boosted HF before the diffusion cloud
+                lpStL = flushDenormalFast(lpStL + sLpC * (hpL - lpStL))
+                lpStR = flushDenormalFast(lpStR + sLpC * (hpR - lpStR))
+
+                preLBuf[preLW] = lpStL; preLW = (preLW + 1) and preLMask
+                preRBuf[preRW] = lpStR; preRW = (preRW + 1) and preRMask
+
+                val preIdxL = (preLW - preDInt) and preLMask
+                val preS0L = preLBuf[preIdxL]
+                outLateL[i] = preS0L + (preLBuf[(preIdxL - 1) and preLMask] - preS0L) * preDFrac
+
+                val preIdxR = (preRW - preDInt) and preRMask
+                val preS0R = preRBuf[preIdxR]
+                outLateR[i] = preS0R + (preRBuf[(preIdxR - 1) and preRMask] - preS0R) * preDFrac
+
+                val brIdxL = (preLW - bridgeDInt) and preLMask
+                val brS0L = preLBuf[brIdxL]
+                val erFeedL = brS0L + (preLBuf[(brIdxL - 1) and preLMask] - brS0L) * bridgeDFrac
+
+                val brIdxR = (preRW - bridgeDInt) and preRMask
+                val brS0R = preRBuf[brIdxR]
+                val erFeedR = brS0R + (preRBuf[(brIdxR - 1) and preRMask] - brS0R) * bridgeDFrac
+
+                // Gentle LPF softens transient edges entering the Early Bloom cloud
+                locErSoftL = flushDenormalFast(locErSoftL + erLpC * (erFeedL - locErSoftL))
+                locErSoftR = flushDenormalFast(locErSoftR + erLpC * (erFeedR - locErSoftR))
+                outErL[i] = locErSoftL
+                outErR[i] = locErSoftR
             }
-
-            locMechMix += (tgtMechMix - locMechMix) * fA
-            outMech[i] = locMechMix
-
-            val rawL = interleavedStereo[srcIdx]
-            val rawR = interleavedStereo[srcIdx + 1]
-            val dryL = if (rawL.isFinite()) rawL else 0f
-            val dryR = if (rawR.isFinite()) rawR else 0f
-            srcIdx += 2
-
-            val sendRawL = dryL * locMechMix
-            val sendRawR = dryR * locMechMix
-            val hpL = flushDenormalFast(hpA * hpStL + hpG * (sendRawL - prevInL))
-            val hpR = flushDenormalFast(hpA * hpStR + hpG * (sendRawR - prevInR))
-            prevInL = sendRawL
-            prevInR = sendRawR
-            hpStL = hpL
-            hpStR = hpR
-            // Silky wet-only send LPF tames harsh consonants & EQ-boosted HF before the diffusion cloud
-            lpStL = flushDenormalFast(lpStL + sLpC * (hpL - lpStL))
-            lpStR = flushDenormalFast(lpStR + sLpC * (hpR - lpStR))
-
-            preLBuf[preLW] = lpStL; preLW = (preLW + 1) and preLMask
-            preRBuf[preRW] = lpStR; preRW = (preRW + 1) and preRMask
-
-            val preIdxL = (preLW - preDInt) and preLMask
-            val preS0L = preLBuf[preIdxL]
-            outLateL[i] = preS0L + (preLBuf[(preIdxL - 1) and preLMask] - preS0L) * preDFrac
-
-            val preIdxR = (preRW - preDInt) and preRMask
-            val preS0R = preRBuf[preIdxR]
-            outLateR[i] = preS0R + (preRBuf[(preIdxR - 1) and preRMask] - preS0R) * preDFrac
-
-            val brIdxL = (preLW - bridgeDInt) and preLMask
-            val brS0L = preLBuf[brIdxL]
-            val erFeedL = brS0L + (preLBuf[(brIdxL - 1) and preLMask] - brS0L) * bridgeDFrac
-
-            val brIdxR = (preRW - bridgeDInt) and preRMask
-            val brS0R = preRBuf[brIdxR]
-            val erFeedR = brS0R + (preRBuf[(brIdxR - 1) and preRMask] - brS0R) * bridgeDFrac
-
-            // Gentle LPF softens transient edges entering the Early Bloom cloud
-            locErSoftL = flushDenormalFast(locErSoftL + erLpC * (erFeedL - locErSoftL))
-            locErSoftR = flushDenormalFast(locErSoftR + erLpC * (erFeedR - locErSoftR))
-            outErL[i] = locErSoftL
-            outErR[i] = locErSoftR
+            off = end
         }
 
         smoothMechanismMix = locMechMix
@@ -1125,21 +1128,23 @@ class PlayFiSmoothReverbProcessor(
             if (evenStage) {
                 val baseIntL = erBaseIntL[s]
                 val baseIntR = erBaseIntR[s]
-                var gBloom = gBloomArr[0]
-                for (i in 0 until frameCount) {
-                    if ((i and CONTROL_MASK) == 0) {
-                        gBloom = gBloomArr[i shr CONTROL_SHIFT]
+                var off = 0
+                while (off < frameCount) {
+                    val end = min(frameCount, off + CONTROL_STRIDE)
+                    val gBloom = gBloomArr[off shr CONTROL_SHIFT]
+                    for (i in off until end) {
+                        val tapL = bL[(wL - baseIntL) and mL]
+                        val tapR = bR[(wR - baseIntR) and mR]
+                        val vL = flushDenormalFast(ioErL[i] - gBloom * tapL)
+                        val vR = flushDenormalFast(ioErR[i] - gBloom * tapR)
+                        bL[wL] = vL; wL = (wL + 1) and mL
+                        bR[wR] = vR; wR = (wR + 1) and mR
+                        val yL = tapL + gBloom * vL
+                        val yR = tapR + gBloom * vR
+                        ioErL[i] = yL * rotCos + yR * rotSin
+                        ioErR[i] = yR * rotCos - yL * rotSin
                     }
-                    val tapL = bL[(wL - baseIntL) and mL]
-                    val tapR = bR[(wR - baseIntR) and mR]
-                    val vL = flushDenormalFast(ioErL[i] - gBloom * tapL)
-                    val vR = flushDenormalFast(ioErR[i] - gBloom * tapR)
-                    bL[wL] = vL; wL = (wL + 1) and mL
-                    bR[wR] = vR; wR = (wR + 1) and mR
-                    val yL = tapL + gBloom * vL
-                    val yR = tapR + gBloom * vR
-                    ioErL[i] = yL * rotCos + yR * rotSin
-                    ioErR[i] = yR * rotCos - yL * rotSin
+                    off = end
                 }
             } else {
                 val baseL = erBloomBaseL[s]
@@ -1148,35 +1153,35 @@ class PlayFiSmoothReverbProcessor(
                 val ratioR = ER_BLOOM_LFO_RATIOS_R[s]
                 val maxTapL = (mL - 3).toFloat()
                 val maxTapR = (mR - 3).toFloat()
-                var gBloom = gBloomArr[0]
-                var dIntL = 2; var dFracL = 0f
-                var dIntR = 2; var dFracR = 0f
-                for (i in 0 until frameCount) {
-                    if ((i and CONTROL_MASK) == 0) {
-                        val cIdx = i shr CONTROL_SHIFT
-                        gBloom = gBloomArr[cIdx]
-                        val rateStep = stepRate * modRateArr[cIdx]
-                        val diffModAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(diffModMaxSamples)
-                        val sL = sanitizeClamp(baseL + diffModAmp * advanceAndSin(erBloomLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
-                        dIntL = sL.toInt(); dFracL = sL - dIntL.toFloat()
-                        val sR = sanitizeClamp(baseR + diffModAmp * advanceAndSin(erBloomLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
-                        dIntR = sR.toInt(); dFracR = sR - dIntR.toFloat()
-                    }
-                    val idxL0 = (wL - dIntL) and mL
-                    val x0 = bL[idxL0]
-                    val tapL = x0 + (bL[(idxL0 - 1) and mL] - x0) * dFracL
-                    val idxR0 = (wR - dIntR) and mR
-                    val y0 = bR[idxR0]
-                    val tapR = y0 + (bR[(idxR0 - 1) and mR] - y0) * dFracR
+                var off = 0
+                while (off < frameCount) {
+                    val end = min(frameCount, off + CONTROL_STRIDE)
+                    val cIdx = off shr CONTROL_SHIFT
+                    val gBloom = gBloomArr[cIdx]
+                    val rateStep = stepRate * modRateArr[cIdx]
+                    val diffModAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(diffModMaxSamples)
+                    val sL = sanitizeClamp(baseL + diffModAmp * advanceAndSin(erBloomLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
+                    val dIntL = sL.toInt(); val dFracL = sL - dIntL.toFloat()
+                    val sR = sanitizeClamp(baseR + diffModAmp * advanceAndSin(erBloomLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
+                    val dIntR = sR.toInt(); val dFracR = sR - dIntR.toFloat()
+                    for (i in off until end) {
+                        val idxL0 = (wL - dIntL) and mL
+                        val x0 = bL[idxL0]
+                        val tapL = x0 + (bL[(idxL0 - 1) and mL] - x0) * dFracL
+                        val idxR0 = (wR - dIntR) and mR
+                        val y0 = bR[idxR0]
+                        val tapR = y0 + (bR[(idxR0 - 1) and mR] - y0) * dFracR
 
-                    val vL = flushDenormalFast(ioErL[i] - gBloom * tapL)
-                    val vR = flushDenormalFast(ioErR[i] - gBloom * tapR)
-                    bL[wL] = vL; wL = (wL + 1) and mL
-                    bR[wR] = vR; wR = (wR + 1) and mR
-                    val yL = tapL + gBloom * vL
-                    val yR = tapR + gBloom * vR
-                    ioErL[i] = yL * rotCos + yR * rotSin
-                    ioErR[i] = yR * rotCos - yL * rotSin
+                        val vL = flushDenormalFast(ioErL[i] - gBloom * tapL)
+                        val vR = flushDenormalFast(ioErR[i] - gBloom * tapR)
+                        bL[wL] = vL; wL = (wL + 1) and mL
+                        bR[wR] = vR; wR = (wR + 1) and mR
+                        val yL = tapL + gBloom * vL
+                        val yR = tapR + gBloom * vR
+                        ioErL[i] = yL * rotCos + yR * rotSin
+                        ioErR[i] = yR * rotCos - yL * rotSin
+                    }
+                    off = end
                 }
             }
 
@@ -1193,19 +1198,21 @@ class PlayFiSmoothReverbProcessor(
             if (evenStage) {
                 val baseIntL = diffBaseIntL[s]
                 val baseIntR = diffBaseIntR[s]
-                var gDiff = gDiffArr[0]
-                for (i in 0 until frameCount) {
-                    if ((i and CONTROL_MASK) == 0) {
-                        gDiff = gDiffArr[i shr CONTROL_SHIFT]
+                var off = 0
+                while (off < frameCount) {
+                    val end = min(frameCount, off + CONTROL_STRIDE)
+                    val gDiff = gDiffArr[off shr CONTROL_SHIFT]
+                    for (i in off until end) {
+                        val tapL = bL[(wL - baseIntL) and mL]
+                        val tapR = bR[(wR - baseIntR) and mR]
+                        val vL = flushDenormalFast(ioLateL[i] - gDiff * tapL)
+                        val vR = flushDenormalFast(ioLateR[i] - gDiff * tapR)
+                        bL[wL] = vL; wL = (wL + 1) and mL
+                        bR[wR] = vR; wR = (wR + 1) and mR
+                        ioLateL[i] = tapL + gDiff * vL
+                        ioLateR[i] = tapR + gDiff * vR
                     }
-                    val tapL = bL[(wL - baseIntL) and mL]
-                    val tapR = bR[(wR - baseIntR) and mR]
-                    val vL = flushDenormalFast(ioLateL[i] - gDiff * tapL)
-                    val vR = flushDenormalFast(ioLateR[i] - gDiff * tapR)
-                    bL[wL] = vL; wL = (wL + 1) and mL
-                    bR[wR] = vR; wR = (wR + 1) and mR
-                    ioLateL[i] = tapL + gDiff * vL
-                    ioLateR[i] = tapR + gDiff * vR
+                    off = end
                 }
             } else {
                 val baseL = diffBaseL[s]
@@ -1218,62 +1225,65 @@ class PlayFiSmoothReverbProcessor(
                 val doRotate = (s == 1 || s == 3)
                 val rotCos = CROSS_COS_16
                 val rotSin = if (s == 1) CROSS_SIN_16 else -CROSS_SIN_16
-                var gDiff = gDiffArr[0]
-                var dIntL = 2; var dFracL = 0f
-                var dIntR = 2; var dFracR = 0f
                 if (doRotate) {
-                    for (i in 0 until frameCount) {
-                        if ((i and CONTROL_MASK) == 0) {
-                            val cIdx = i shr CONTROL_SHIFT
-                            gDiff = gDiffArr[cIdx]
-                            val rateStep = stepRate * modRateArr[cIdx]
-                            val diffModAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(diffModMaxSamples)
-                            val sL = sanitizeClamp(baseL + diffModAmp * advanceAndSin(diffLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
-                            dIntL = sL.toInt(); dFracL = sL - dIntL.toFloat()
-                            val sR = sanitizeClamp(baseR + diffModAmp * advanceAndSin(diffLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
-                            dIntR = sR.toInt(); dFracR = sR - dIntR.toFloat()
-                        }
-                        val idxL0 = (wL - dIntL) and mL
-                        val x0 = bL[idxL0]
-                        val tapL = x0 + (bL[(idxL0 - 1) and mL] - x0) * dFracL
-                        val idxR0 = (wR - dIntR) and mR
-                        val y0 = bR[idxR0]
-                        val tapR = y0 + (bR[(idxR0 - 1) and mR] - y0) * dFracR
+                    var off = 0
+                    while (off < frameCount) {
+                        val end = min(frameCount, off + CONTROL_STRIDE)
+                        val cIdx = off shr CONTROL_SHIFT
+                        val gDiff = gDiffArr[cIdx]
+                        val rateStep = stepRate * modRateArr[cIdx]
+                        val diffModAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(diffModMaxSamples)
+                        val sL = sanitizeClamp(baseL + diffModAmp * advanceAndSin(diffLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
+                        val dIntL = sL.toInt(); val dFracL = sL - dIntL.toFloat()
+                        val sR = sanitizeClamp(baseR + diffModAmp * advanceAndSin(diffLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
+                        val dIntR = sR.toInt(); val dFracR = sR - dIntR.toFloat()
+                        for (i in off until end) {
+                            val idxL0 = (wL - dIntL) and mL
+                            val x0 = bL[idxL0]
+                            val tapL = x0 + (bL[(idxL0 - 1) and mL] - x0) * dFracL
+                            val idxR0 = (wR - dIntR) and mR
+                            val y0 = bR[idxR0]
+                            val tapR = y0 + (bR[(idxR0 - 1) and mR] - y0) * dFracR
 
-                        val vL = flushDenormalFast(ioLateL[i] - gDiff * tapL)
-                        val vR = flushDenormalFast(ioLateR[i] - gDiff * tapR)
-                        bL[wL] = vL; wL = (wL + 1) and mL
-                        bR[wR] = vR; wR = (wR + 1) and mR
-                        val yL = tapL + gDiff * vL
-                        val yR = tapR + gDiff * vR
-                        ioLateL[i] = yL * rotCos + yR * rotSin
-                        ioLateR[i] = yR * rotCos - yL * rotSin
+                            val vL = flushDenormalFast(ioLateL[i] - gDiff * tapL)
+                            val vR = flushDenormalFast(ioLateR[i] - gDiff * tapR)
+                            bL[wL] = vL; wL = (wL + 1) and mL
+                            bR[wR] = vR; wR = (wR + 1) and mR
+                            val yL = tapL + gDiff * vL
+                            val yR = tapR + gDiff * vR
+                            ioLateL[i] = yL * rotCos + yR * rotSin
+                            ioLateR[i] = yR * rotCos - yL * rotSin
+                        }
+                        off = end
                     }
                 } else {
-                    for (i in 0 until frameCount) {
-                        if ((i and CONTROL_MASK) == 0) {
-                            val cIdx = i shr CONTROL_SHIFT
-                            gDiff = gDiffArr[cIdx]
-                            val rateStep = stepRate * modRateArr[cIdx]
-                            val diffModAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(diffModMaxSamples)
-                            val sL = sanitizeClamp(baseL + diffModAmp * advanceAndSin(diffLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
-                            dIntL = sL.toInt(); dFracL = sL - dIntL.toFloat()
-                            val sR = sanitizeClamp(baseR + diffModAmp * advanceAndSin(diffLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
-                            dIntR = sR.toInt(); dFracR = sR - dIntR.toFloat()
-                        }
-                        val idxL0 = (wL - dIntL) and mL
-                        val x0 = bL[idxL0]
-                        val tapL = x0 + (bL[(idxL0 - 1) and mL] - x0) * dFracL
-                        val idxR0 = (wR - dIntR) and mR
-                        val y0 = bR[idxR0]
-                        val tapR = y0 + (bR[(idxR0 - 1) and mR] - y0) * dFracR
+                    var off = 0
+                    while (off < frameCount) {
+                        val end = min(frameCount, off + CONTROL_STRIDE)
+                        val cIdx = off shr CONTROL_SHIFT
+                        val gDiff = gDiffArr[cIdx]
+                        val rateStep = stepRate * modRateArr[cIdx]
+                        val diffModAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(diffModMaxSamples)
+                        val sL = sanitizeClamp(baseL + diffModAmp * advanceAndSin(diffLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
+                        val dIntL = sL.toInt(); val dFracL = sL - dIntL.toFloat()
+                        val sR = sanitizeClamp(baseR + diffModAmp * advanceAndSin(diffLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
+                        val dIntR = sR.toInt(); val dFracR = sR - dIntR.toFloat()
+                        for (i in off until end) {
+                            val idxL0 = (wL - dIntL) and mL
+                            val x0 = bL[idxL0]
+                            val tapL = x0 + (bL[(idxL0 - 1) and mL] - x0) * dFracL
+                            val idxR0 = (wR - dIntR) and mR
+                            val y0 = bR[idxR0]
+                            val tapR = y0 + (bR[(idxR0 - 1) and mR] - y0) * dFracR
 
-                        val vL = flushDenormalFast(ioLateL[i] - gDiff * tapL)
-                        val vR = flushDenormalFast(ioLateR[i] - gDiff * tapR)
-                        bL[wL] = vL; wL = (wL + 1) and mL
-                        bR[wR] = vR; wR = (wR + 1) and mR
-                        ioLateL[i] = tapL + gDiff * vL
-                        ioLateR[i] = tapR + gDiff * vR
+                            val vL = flushDenormalFast(ioLateL[i] - gDiff * tapL)
+                            val vR = flushDenormalFast(ioLateR[i] - gDiff * tapR)
+                            bL[wL] = vL; wL = (wL + 1) and mL
+                            bR[wR] = vR; wR = (wR + 1) and mR
+                            ioLateL[i] = tapL + gDiff * vL
+                            ioLateR[i] = tapR + gDiff * vR
+                        }
+                        off = end
                     }
                 }
             }
@@ -1345,14 +1355,7 @@ class PlayFiSmoothReverbProcessor(
             fdnReadAndExtractBlock(blockOff, subLen)
             fdnWht8InPlace(0, subLen)
             fdnWht8InPlace(8, subLen)
-            fdnCouplePairInPlace(0, 9, subLen)
-            fdnCouplePairInPlace(1, 10, subLen)
-            fdnCouplePairInPlace(2, 11, subLen)
-            fdnCouplePairInPlace(3, 12, subLen)
-            fdnCouplePairInPlace(4, 13, subLen)
-            fdnCouplePairInPlace(5, 14, subLen)
-            fdnCouplePairInPlace(6, 15, subLen)
-            fdnCouplePairInPlace(7, 8, subLen)
+            fdnCoupleAllInPlace(subLen)
             fdnFilterAndWriteBlock(blockOff, subLen)
 
             blockOff += subLen
@@ -1445,14 +1448,25 @@ class PlayFiSmoothReverbProcessor(
         }
     }
 
-    private fun fdnCouplePairInPlace(idxA: Int, idxB: Int, subLen: Int) {
-        val a = fdnSubTap[idxA]
-        val b = fdnSubTap[idxB]
+    /**
+     * Fuses all 8 orthogonal inter-bank coupling butterflies into a single loop
+     * to avoid 7 redundant method calls and loop setups per 32-sample micro-block.
+     */
+    private fun fdnCoupleAllInPlace(subLen: Int) {
+        val tapAll = fdnSubTap
+        val t0 = tapAll[0]; val t1 = tapAll[1]; val t2 = tapAll[2]; val t3 = tapAll[3]
+        val t4 = tapAll[4]; val t5 = tapAll[5]; val t6 = tapAll[6]; val t7 = tapAll[7]
+        val t8 = tapAll[8]; val t9 = tapAll[9]; val t10 = tapAll[10]; val t11 = tapAll[11]
+        val t12 = tapAll[12]; val t13 = tapAll[13]; val t14 = tapAll[14]; val t15 = tapAll[15]
         for (j in 0 until subLen) {
-            val ua = a[j]
-            val ub = b[j]
-            a[j] = ua + ub
-            b[j] = ub - ua
+            var ua = t0[j]; var ub = t9[j]; t0[j] = ua + ub; t9[j] = ub - ua
+            ua = t1[j]; ub = t10[j]; t1[j] = ua + ub; t10[j] = ub - ua
+            ua = t2[j]; ub = t11[j]; t2[j] = ua + ub; t11[j] = ub - ua
+            ua = t3[j]; ub = t12[j]; t3[j] = ua + ub; t12[j] = ub - ua
+            ua = t4[j]; ub = t13[j]; t4[j] = ua + ub; t13[j] = ub - ua
+            ua = t5[j]; ub = t14[j]; t5[j] = ua + ub; t14[j] = ub - ua
+            ua = t6[j]; ub = t15[j]; t6[j] = ua + ub; t15[j] = ub - ua
+            ua = t7[j]; ub = t8[j]; t7[j] = ua + ub; t8[j] = ub - ua
         }
     }
 
@@ -1527,31 +1541,32 @@ class PlayFiSmoothReverbProcessor(
                 val ratioR = POST_DECOR_LFO_RATIOS_R[s]
                 val maxTapL = (mL - 3).toFloat()
                 val maxTapR = (mR - 3).toFloat()
-                var pIntL = 2; var pFracL = 0f
-                var pIntR = 2; var pFracR = 0f
-                for (i in 0 until frameCount) {
-                    if ((i and CONTROL_MASK) == 0) {
-                        val cIdx = i shr CONTROL_SHIFT
-                        val rateStep = stepRate * modRateArr[cIdx]
-                        val postAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(postModMaxSamples)
-                        val sL = sanitizeClamp(baseL + postAmp * advanceAndSin(postLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
-                        pIntL = sL.toInt(); pFracL = sL - pIntL.toFloat()
-                        val sR = sanitizeClamp(baseR + postAmp * advanceAndSin(postLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
-                        pIntR = sR.toInt(); pFracR = sR - pIntR.toFloat()
-                    }
-                    val idxL0 = (wL - pIntL) and mL
-                    val x0 = bL[idxL0]
-                    val tL = x0 + (bL[(idxL0 - 1) and mL] - x0) * pFracL
-                    val idxR0 = (wR - pIntR) and mR
-                    val y0 = bR[idxR0]
-                    val tR = y0 + (bR[(idxR0 - 1) and mR] - y0) * pFracR
+                var off = 0
+                while (off < frameCount) {
+                    val end = min(frameCount, off + CONTROL_STRIDE)
+                    val cIdx = off shr CONTROL_SHIFT
+                    val rateStep = stepRate * modRateArr[cIdx]
+                    val postAmp = (12f * modDepthArr[cIdx] * 100f).coerceAtMost(postModMaxSamples)
+                    val sL = sanitizeClamp(baseL + postAmp * advanceAndSin(postLfoPhaseL, s, rateStep * ratioL), 2f, maxTapL)
+                    val pIntL = sL.toInt(); val pFracL = sL - pIntL.toFloat()
+                    val sR = sanitizeClamp(baseR + postAmp * advanceAndSin(postLfoPhaseR, s, rateStep * ratioR), 2f, maxTapR)
+                    val pIntR = sR.toInt(); val pFracR = sR - pIntR.toFloat()
+                    for (i in off until end) {
+                        val idxL0 = (wL - pIntL) and mL
+                        val x0 = bL[idxL0]
+                        val tL = x0 + (bL[(idxL0 - 1) and mL] - x0) * pFracL
+                        val idxR0 = (wR - pIntR) and mR
+                        val y0 = bR[idxR0]
+                        val tR = y0 + (bR[(idxR0 - 1) and mR] - y0) * pFracR
 
-                    val vL = flushDenormalFast(outPostL[i] - POST_DECOR_G * tL)
-                    val vR = flushDenormalFast(outPostR[i] - POST_DECOR_G * tR)
-                    bL[wL] = vL; wL = (wL + 1) and mL
-                    bR[wR] = vR; wR = (wR + 1) and mR
-                    outPostL[i] = tL + POST_DECOR_G * vL
-                    outPostR[i] = tR + POST_DECOR_G * vR
+                        val vL = flushDenormalFast(outPostL[i] - POST_DECOR_G * tL)
+                        val vR = flushDenormalFast(outPostR[i] - POST_DECOR_G * tR)
+                        bL[wL] = vL; wL = (wL + 1) and mL
+                        bR[wR] = vR; wR = (wR + 1) and mR
+                        outPostL[i] = tL + POST_DECOR_G * vL
+                        outPostR[i] = tR + POST_DECOR_G * vR
+                    }
+                    off = end
                 }
             }
 
@@ -1598,58 +1613,61 @@ class PlayFiSmoothReverbProcessor(
         var widthNormFactor = cachedWidthNorm
         var srcIdx = sampleOffset
 
-        for (i in 0 until frameCount) {
-            if ((i and CONTROL_MASK) == 0) {
-                airC = airArr[i shr CONTROL_SHIFT]
-                locWidth = sanitizeClamp(locWidth + (tgtWidth - locWidth) * pA16, 0f, 2f)
-                locErMix = sanitizeClamp(locErMix + (tgtErMix - locErMix) * pA16, 0f, 2f)
-                locLateMix = sanitizeClamp(locLateMix + (tgtLateMix - locLateMix) * pA16, 0f, 2f)
-                if (abs(locWidth - cachedWidthValue) > 0.0005f) {
-                    updateSpreadCache(locWidth)
-                    midGain = cachedMidGain
-                    sideGain = cachedSideGain
-                    widthNormFactor = cachedWidthNorm
+        var off = 0
+        while (off < frameCount) {
+            val end = min(frameCount, off + CONTROL_STRIDE)
+            airC = airArr[off shr CONTROL_SHIFT]
+            locWidth = sanitizeClamp(locWidth + (tgtWidth - locWidth) * pA16, 0f, 2f)
+            locErMix = sanitizeClamp(locErMix + (tgtErMix - locErMix) * pA16, 0f, 2f)
+            locLateMix = sanitizeClamp(locLateMix + (tgtLateMix - locLateMix) * pA16, 0f, 2f)
+            if (abs(locWidth - cachedWidthValue) > 0.0005f) {
+                updateSpreadCache(locWidth)
+                midGain = cachedMidGain
+                sideGain = cachedSideGain
+                widthNormFactor = cachedWidthNorm
+            }
+
+            for (i in off until end) {
+                locWetGain += (tgtWetGain - locWetGain) * fA
+                locDryGain += (tgtDryGain - locDryGain) * fA
+
+                val earlyL = 0.46f * inEarlyL[i] + 0.80f * inDiffL[i]
+                val earlyR = 0.46f * inEarlyR[i] + 0.80f * inDiffR[i]
+                locOutAirL = flushDenormalFast(locOutAirL + airC * ((locErMix * earlyL + locLateMix * outPostL[i]) - locOutAirL))
+                locOutAirR = flushDenormalFast(locOutAirR + airC * ((locErMix * earlyR + locLateMix * outPostR[i]) - locOutAirR))
+                locOutDcL = flushDenormalFast(outDcC * locOutDcL + outDcOneMinusC * locOutAirL)
+                locOutDcR = flushDenormalFast(outDcC * locOutDcR + outDcOneMinusC * locOutAirR)
+                val cleanWetL = locOutAirL - locOutDcL
+                val cleanWetR = locOutAirR - locOutDcR
+
+                val wetMid = 0.5f * (cleanWetL + cleanWetR)
+                val wetSide = 0.5f * (cleanWetL - cleanWetR)
+                val midScaled = wetMid * midGain
+                val sideScaled = wetSide * sideGain
+                val mech = inMech[i]
+                val wetAmp = locWetGain * mech
+                val effDryGain = 1f + (locDryGain - 1f) * mech
+
+                val rawDryL = interleavedStereo[srcIdx]
+                val rawDryR = interleavedStereo[srcIdx + 1]
+                val dryL = if (rawDryL.isFinite()) rawDryL else 0f
+                val dryR = if (rawDryR.isFinite()) rawDryR else 0f
+
+                val outL = dryL * effDryGain + (midScaled + sideScaled) * widthNormFactor * wetAmp
+                val outR = dryR * effDryGain + (midScaled - sideScaled) * widthNormFactor * wetAmp
+                if (!outL.isFinite() || !outR.isFinite()) {
+                    return false
                 }
+                if (applyOutputCeiling) {
+                    interleavedStereo[srcIdx] = softLimitCeiling(outL)
+                    interleavedStereo[srcIdx + 1] = softLimitCeiling(outR)
+                } else {
+                    interleavedStereo[srcIdx] = outL
+                    interleavedStereo[srcIdx + 1] = outR
+                }
+                srcIdx += 2
             }
-
-            locWetGain += (tgtWetGain - locWetGain) * fA
-            locDryGain += (tgtDryGain - locDryGain) * fA
-
-            val earlyL = 0.46f * inEarlyL[i] + 0.80f * inDiffL[i]
-            val earlyR = 0.46f * inEarlyR[i] + 0.80f * inDiffR[i]
-            locOutAirL = flushDenormalFast(locOutAirL + airC * ((locErMix * earlyL + locLateMix * outPostL[i]) - locOutAirL))
-            locOutAirR = flushDenormalFast(locOutAirR + airC * ((locErMix * earlyR + locLateMix * outPostR[i]) - locOutAirR))
-            locOutDcL = flushDenormalFast(outDcC * locOutDcL + outDcOneMinusC * locOutAirL)
-            locOutDcR = flushDenormalFast(outDcC * locOutDcR + outDcOneMinusC * locOutAirR)
-            val cleanWetL = locOutAirL - locOutDcL
-            val cleanWetR = locOutAirR - locOutDcR
-
-            val wetMid = 0.5f * (cleanWetL + cleanWetR)
-            val wetSide = 0.5f * (cleanWetL - cleanWetR)
-            val midScaled = wetMid * midGain
-            val sideScaled = wetSide * sideGain
-            val mech = inMech[i]
-            val wetAmp = locWetGain * mech
-            val effDryGain = 1f + (locDryGain - 1f) * mech
-
-            val rawDryL = interleavedStereo[srcIdx]
-            val rawDryR = interleavedStereo[srcIdx + 1]
-            val dryL = if (rawDryL.isFinite()) rawDryL else 0f
-            val dryR = if (rawDryR.isFinite()) rawDryR else 0f
-
-            val outL = dryL * effDryGain + (midScaled + sideScaled) * widthNormFactor * wetAmp
-            val outR = dryR * effDryGain + (midScaled - sideScaled) * widthNormFactor * wetAmp
-            if (!outL.isFinite() || !outR.isFinite()) {
-                return false
-            }
-            if (applyOutputCeiling) {
-                interleavedStereo[srcIdx] = softLimitCeiling(outL)
-                interleavedStereo[srcIdx + 1] = softLimitCeiling(outR)
-            } else {
-                interleavedStereo[srcIdx] = outL
-                interleavedStereo[srcIdx + 1] = outR
-            }
-            srcIdx += 2
+            off = end
         }
 
         if (!locOutAirL.isFinite() || !locOutAirR.isFinite() ||

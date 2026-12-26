@@ -53,23 +53,29 @@ class PlayFiDspVerificationTest {
         proc.applyConfig(cfg)
         val frames = 512
         val buf = FloatArray(frames * 2)
+        val warmupFrames = measureFromBlock * frames
+        val measureFrames = (sr.toInt()).coerceAtLeast((totalBlocks - measureFromBlock) * frames)
+        val totalFrames = warmupFrames + measureFrames
         var sumSq = 0.0
         var n = 0
-        for (b in 0 until totalBlocks) {
-            for (i in 0 until frames) {
-                val t = (b * frames + i) / sr
+        var pos = 0
+        while (pos < totalFrames) {
+            val chunk = minOf(frames, totalFrames - pos)
+            for (i in 0 until chunk) {
+                val t = (pos + i) / sr
                 val s = (amp * sin(2.0 * PI * freqHz * t)).toFloat()
                 buf[i * 2] = s
                 buf[i * 2 + 1] = s
             }
-            proc.processBlock(buf, frames)
-            if (b >= measureFromBlock) {
-                for (i in 0 until frames) {
+            proc.processBlock(buf, chunk)
+            if (pos >= warmupFrames) {
+                for (i in 0 until chunk) {
                     val y = buf[i * 2].toDouble()
                     sumSq += y * y
                     n++
                 }
             }
+            pos += chunk
         }
         return sqrt(sumSq / n)
     }

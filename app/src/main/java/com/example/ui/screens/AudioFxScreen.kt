@@ -70,6 +70,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -173,6 +174,14 @@ fun AudioFxScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var presetMenuTargetId by remember { mutableStateOf<String?>(null) }
     var renameTarget by remember { mutableStateOf<AudioFxPreset?>(null) }
+
+    LaunchedEffect(config.selectedPresetId, activeDestination, presets) {
+        if (config.selectedPresetId == BuiltInPresets.FLAT_ID) return@LaunchedEffect
+        val selectedIndex = presets.indexOfFirst { it.id == config.selectedPresetId }
+        if (selectedIndex >= 0) {
+            presetListState.scrollToItem(selectedIndex)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -373,14 +382,14 @@ fun AudioFxScreen(
                                             Modifier.clickable { onSelectPreset(preset) }
                                         },
                                     )
-                                    .padding(horizontal = 15.dp)
+                                    .padding(horizontal = 12.dp)
                                     .testTag("preset_${preset.id}"),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 if (preset.showCompatibilityIcons) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
                                     ) {
                                         Text(
                                             text = preset.name,
@@ -485,8 +494,10 @@ fun AudioFxScreen(
                     .size(34.dp)
                     .clip(CircleShape)
                     .clickable {
-                        val target = (presetListState.firstVisibleItemIndex + 2).coerceAtMost(presets.lastIndex)
-                        scope.launch { presetListState.animateScrollToItem(target) }
+                        if (presets.isNotEmpty()) {
+                            val target = (presetListState.firstVisibleItemIndex + 2).coerceAtMost(presets.lastIndex)
+                            scope.launch { presetListState.animateScrollToItem(target) }
+                        }
                     },
                 contentAlignment = Alignment.Center,
             ) {

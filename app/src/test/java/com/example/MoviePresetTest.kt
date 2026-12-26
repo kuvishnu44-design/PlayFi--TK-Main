@@ -321,4 +321,102 @@ class MoviePresetTest {
         composeRule.onNodeWithTag("treble_toggle_switch").assertIsOn()
         composeRule.onNodeWithText("+3 dB").performScrollTo().assertIsDisplayed()
     }
+
+    @Test
+    fun moviePresetAppearsFromVideosTabAndStaysHiddenInAudioModeAfterRestart() {
+        val vm = PlayFiViewModel(app)
+
+        // Open AudioFX while browsing the Videos tab (without actively playing a video yet)
+        vm.selectTab(com.example.model.PlayFiTab.VIDEOS)
+        vm.setAudioFxScreenVisible(true)
+        assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.activeAudioFxDestination)
+        assertTrue(vm.uiState.value.visiblePresets.any { it.id == BuiltInPresets.MOVIE_ID })
+
+        // Select Movie -> saved permanently for Video with Reverb OFF
+        vm.selectPreset(BuiltInPresets.moviePreset)
+        val videoCfg = vm.uiState.value.audioFxConfig
+        assertEquals(BuiltInPresets.MOVIE_ID, videoCfg.selectedPresetId)
+        assertFalse(videoCfg.reverb.enabled)
+
+        // Closing AudioFX restores Audio destination where Movie is hidden
+        vm.setAudioFxScreenVisible(false)
+        assertEquals(AudioFxDestination.AUDIO, vm.uiState.value.activeAudioFxDestination)
+        assertFalse(vm.uiState.value.visiblePresets.any { it.id == BuiltInPresets.MOVIE_ID })
+
+        // Simulate app restart with active destination persisted as VIDEO
+        app.getSharedPreferences("playfi_audiofx_store", Context.MODE_PRIVATE)
+            .edit()
+            .putString("active_destination", AudioFxDestination.VIDEO.key)
+            .commit()
+        val restarted = PlayFiViewModel(app)
+        assertEquals(BuiltInPresets.MOVIE_ID, restarted.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+
+        // Opening AudioFX from Audio tab never exposes Movie even if VIDEO was last persisted
+        restarted.selectTab(com.example.model.PlayFiTab.AUDIO_PLAYER)
+        restarted.setAudioFxScreenVisible(true)
+        assertEquals(AudioFxDestination.AUDIO, restarted.uiState.value.activeAudioFxDestination)
+        assertFalse(restarted.uiState.value.visiblePresets.any { it.id == BuiltInPresets.MOVIE_ID })
+        restarted.setAudioFxScreenVisible(false)
+
+        // Opening AudioFX from Videos tab restores Movie immediately
+        restarted.selectTab(com.example.model.PlayFiTab.VIDEOS)
+        restarted.setAudioFxScreenVisible(true)
+        assertEquals(AudioFxDestination.VIDEO, restarted.uiState.value.activeAudioFxDestination)
+        assertEquals(BuiltInPresets.MOVIE_ID, restarted.uiState.value.audioFxConfig.selectedPresetId)
+        assertTrue(restarted.uiState.value.visiblePresets.any { it.id == BuiltInPresets.MOVIE_ID })
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h891dp")
+    fun audioFxScreenAutoScrollsSelectedMoviePresetIntoView() {
+        val vm = PlayFiViewModel(app)
+        vm.selectTab(com.example.model.PlayFiTab.VIDEOS)
+        vm.setAudioFxScreenVisible(true)
+        vm.selectPreset(BuiltInPresets.moviePreset)
+
+        composeRule.setContent {
+            PlayFiTheme {
+                AudioFxScreen(
+                    config = vm.uiState.value.audioFxConfig,
+                    presets = vm.uiState.value.visiblePresets,
+                    activeElement = AudioFxElement.REVERB,
+                    activeDestination = AudioFxDestination.VIDEO,
+                    onBack = {},
+                    onToggleMaster = {},
+                    onSelectPreset = {},
+                    onUpdateCustomPreset = {},
+                    onRenameCustomPreset = { _, _ -> true },
+                    onUpdateEqGain = {},
+                    onUpdateEqBand = { _, _ -> },
+                    onSelectElement = {},
+                    onToggleReverb = {},
+                    onUpdateReverbVolume = {},
+                    onUpdateReverbDistance = {},
+                    onUpdateReverbSpread = {},
+                    onToggleSub = {},
+                    onToggleMonoSub = {},
+                    onUpdateSubVolume = {},
+                    onUpdateSub32Hz = {},
+                    onUpdateSub42Hz = {},
+                    onUpdateSub52Hz = {},
+                    onToggleTreble = {},
+                    onUpdateTrebleGain = {},
+                    onToggleChannel = {},
+                    onSelectChannelMode = {},
+                    onToggleAdjust = {},
+                    onSelectAdjustPosition = {},
+                    onOpenSaveDialog = {},
+                    onResetAudioFx = {},
+                    onOpenAbout = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Movie must already be scrolled into view with its Video icon visible
+        composeRule.onNodeWithTag("preset_movie").assertIsDisplayed()
+        composeRule.onNodeWithTag("preset_movie_video_icon", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("preset_movie_audio_icon", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOff()
+    }
 }
