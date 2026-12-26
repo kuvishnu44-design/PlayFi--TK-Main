@@ -62,7 +62,7 @@ class FlatSubPresetTest {
     @Test
     fun flatSubIsPlacedImmediatelyAfterFlatWithExactSettingsAndCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("normal_reverb", list[1].id)
         assertEquals("flat", list[2].id)
@@ -164,18 +164,18 @@ class FlatSubPresetTest {
         assertFalse(videoCfg.reverb.enabled)
         assertFalse(videoCfg.treble.enabled)
         assertEquals(ChannelMode.STEREO, videoCfg.channel.mode)
-        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
 
         // Repository rejects Flat + Sub under Inbuilt Speaker
         val repo = AudioFxRepository(app)
         repo.saveConfig(AudioFxDestination.SPEAKER, audioCfg)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
 
         // Restart persistence check
         val restarted = PlayFiViewModel(app)
         assertEquals(BuiltInPresets.FLAT_SUB_ID, restarted.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_SUB_ID, restarted.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, restarted.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, restarted.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_SUB_ID, repo.loadConfig(AudioFxDestination.AUDIO).selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_SUB_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
         assertEquals(12f, repo.loadConfig(AudioFxDestination.AUDIO).sub.volumeDb, 0.001f)

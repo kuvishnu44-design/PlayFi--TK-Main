@@ -64,7 +64,7 @@ class MovieMinimalReverbPresetTest {
     @Test
     fun movieMinimalReverbPresetMatchesExactParametersAndVideoOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("movie_minimal_reverb", list[12].id)
         assertEquals("Movie - Minimal Reverb", list[12].name)
 
@@ -160,7 +160,7 @@ class MovieMinimalReverbPresetTest {
 
         // Audio and Speaker remain unaffected
         assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
 
         // Repository preserves Movie - Minimal Reverb only for Video and rejects it for Audio and Speaker
         val repo = AudioFxRepository(app)
@@ -169,7 +169,7 @@ class MovieMinimalReverbPresetTest {
         repo.saveConfig(AudioFxDestination.SPEAKER, videoCfg)
         assertEquals(BuiltInPresets.MOVIE_MINIMAL_REVERB_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.AUDIO).selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
     }
 
     @Test

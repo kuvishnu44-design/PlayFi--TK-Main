@@ -236,8 +236,8 @@ data class PlayFiUiState(
 
     val visiblePresets: List<AudioFxPreset> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         when (activeAudioFxDestination) {
-            AudioFxDestination.VIDEO -> allPresets.filterNot { it.audioOnly }
-            AudioFxDestination.AUDIO -> allPresets.filterNot { it.videoOnly }
+            AudioFxDestination.VIDEO -> allPresets.filterNot { it.audioOnly || it.speakerOnly }
+            AudioFxDestination.AUDIO -> allPresets.filterNot { it.videoOnly || it.speakerOnly }
             AudioFxDestination.SPEAKER -> allPresets.filterNot { it.videoOnly }
         }
     }

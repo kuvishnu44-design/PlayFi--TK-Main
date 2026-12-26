@@ -220,6 +220,8 @@ object PlayFiPlaybackController {
 
     private val _headphonesConnected = MutableStateFlow(false)
     val headphonesConnected: StateFlow<Boolean> = _headphonesConnected.asStateFlow()
+    private val _inbuiltSpeakerActive = MutableStateFlow(false)
+    val inbuiltSpeakerActive: StateFlow<Boolean> = _inbuiltSpeakerActive.asStateFlow()
     private var audioDeviceCallbackRegistered = false
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -257,8 +259,13 @@ object PlayFiPlaybackController {
                 isInitialized = true
                 runCatching {
                     val repo = AudioFxRepository(ctx)
-                    val dest = repo.loadActiveDestination()
-                    val savedFx = repo.loadConfig(dest)
+                    val persistedDest = repo.loadActiveDestination()
+                    val effectiveDest = if (persistedDest == AudioFxDestination.AUDIO && _inbuiltSpeakerActive.value) {
+                        AudioFxDestination.SPEAKER
+                    } else {
+                        persistedDest
+                    }
+                    val savedFx = repo.loadConfig(effectiveDest)
                     _audioFxConfig.value = savedFx
                     audioEngine.applyConfig(savedFx)
                     fallbackSessionFx.applyConfig(savedFx)
@@ -443,18 +450,44 @@ object PlayFiPlaybackController {
 
     internal fun refreshHeadphonesConnected() {
         val connected = detectHeadphonesConnected(audioManager)
-        setHeadphonesConnectedInternal(connected)
+        val speakerActive = detectInbuiltSpeakerActive(audioManager)
+        setHeadphonesConnectedInternal(connected = connected, inbuiltSpeakerActive = speakerActive)
     }
 
-    internal fun setHeadphonesConnectedInternal(connected: Boolean) {
-        if (_headphonesConnected.value == connected) {
+    internal fun setHeadphonesConnectedInternal(
+        connected: Boolean,
+        inbuiltSpeakerActive: Boolean = !connected,
+    ) {
+        val prevHeadphonesConnected = _headphonesConnected.value
+        val prevSpeakerActive = _inbuiltSpeakerActive.value
+        if (prevHeadphonesConnected == connected && prevSpeakerActive == inbuiltSpeakerActive) {
             audioEngine.setHeadphonesConnected(connected)
             pcmAudioPlayer?.setHeadphonesConnected(connected)
             return
         }
         _headphonesConnected.value = connected
+        _inbuiltSpeakerActive.value = inbuiltSpeakerActive
         audioEngine.setHeadphonesConnected(connected)
         pcmAudioPlayer?.setHeadphonesConnected(connected)
+        val ctx = appContext
+        if (ctx != null && _state.value.activeVideoOverlayId == null) {
+            when {
+                inbuiltSpeakerActive && !prevSpeakerActive -> {
+                    applyDestinationConfigFromRepo(ctx, AudioFxDestination.SPEAKER)
+                }
+                connected && prevSpeakerActive -> {
+                    applyDestinationConfigFromRepo(ctx, AudioFxDestination.AUDIO)
+                }
+            }
+        }
+    }
+
+    private fun applyDestinationConfigFromRepo(ctx: Context, destination: AudioFxDestination) {
+        runCatching {
+            val repo = AudioFxRepository(ctx)
+            val cfg = repo.loadConfig(destination)
+            applyAudioFxConfig(cfg)
+        }
     }
 
     private fun detectHeadphonesConnected(am: AudioManager?): Boolean {
@@ -474,6 +507,37 @@ object PlayFiPlaybackController {
             }
         }
         return false
+    }
+
+    private fun detectInbuiltSpeakerActive(am: AudioManager?): Boolean {
+        if (am == null) return false
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
+            ?: return false
+        if (outputs.isEmpty()) return false
+        var hasBuiltinSpeaker = false
+        for (device in outputs) {
+            val type = device.type
+            if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                type == AudioDeviceInfo.TYPE_HDMI ||
+                type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
+                type == AudioDeviceInfo.TYPE_LINE_DIGITAL ||
+                type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            ) {
+                return false
+            }
+            if (type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            ) {
+                hasBuiltinSpeaker = true
+            }
+        }
+        return hasBuiltinSpeaker
     }
 
     fun setDucking(ducked: Boolean) {
@@ -2457,6 +2521,7 @@ object PlayFiPlaybackController {
             _state.value = PlaybackSnapshot()
             _audioFxConfig.value = BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
             _headphonesConnected.value = false
+            _inbuiltSpeakerActive.value = false
             audioEngine.setHeadphonesConnected(false)
             audioEngine.setDucking(false)
         }

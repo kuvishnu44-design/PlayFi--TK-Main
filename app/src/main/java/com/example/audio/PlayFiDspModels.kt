@@ -109,9 +109,10 @@ data class AudioFxPreset(
     val isCustom: Boolean = false,
     val audioOnly: Boolean = false,
     val videoOnly: Boolean = false,
-    val supportsAudio: Boolean = !videoOnly,
-    val supportsVideo: Boolean = !audioOnly,
-    val supportsSpeaker: Boolean = false,
+    val speakerOnly: Boolean = false,
+    val supportsAudio: Boolean = !videoOnly && !speakerOnly,
+    val supportsVideo: Boolean = !audioOnly && !speakerOnly,
+    val supportsSpeaker: Boolean = speakerOnly,
     val saveForAudioAndVideo: Boolean = false,
     val saveForAllDestinations: Boolean = false,
     val saveAsDefaultForAllDestinations: Boolean = false,
@@ -124,14 +125,77 @@ data class AudioFxPreset(
 )
 
 /**
- * Independent Smooth Ambient Stereo Reverb module state.
- * Defaults: Mechanism ON, Volume 30%, Distance 50%, Spread 65%.
+ * Original PlayFi-7 reverb algorithm presets restored verbatim from vis112/PlayFi-7.
+ */
+enum class PlayFiReverbAlgorithm(
+    val id: Int,
+    val displayName: String,
+    val roomSizePercent: Float,
+    val decaySeconds: Float,
+    val dampingPercent: Float,
+) {
+    INTIMATE_STUDIO(
+        id = 0,
+        displayName = "Intimate Studio",
+        roomSizePercent = 36f,
+        decaySeconds = 0.85f,
+        dampingPercent = 50f,
+    ),
+    ACOUSTIC_WOOD(
+        id = 1,
+        displayName = "Acoustic Wood",
+        roomSizePercent = 54f,
+        decaySeconds = 1.40f,
+        dampingPercent = 54f,
+    ),
+    CONCERT_STAGE(
+        id = 2,
+        displayName = "Concert Stage",
+        roomSizePercent = 72f,
+        decaySeconds = 2.10f,
+        dampingPercent = 40f,
+    ),
+    CATHEDRAL_AIR(
+        id = 3,
+        displayName = "Cathedral Air",
+        roomSizePercent = 88f,
+        decaySeconds = 3.10f,
+        dampingPercent = 28f,
+    ),
+    CINEMATIC_HORIZON(
+        id = 4,
+        displayName = "Cinematic Horizon",
+        roomSizePercent = 92f,
+        decaySeconds = 3.85f,
+        dampingPercent = 32f,
+    ),
+    VELVET_BLOOM(
+        id = 5,
+        displayName = "Velvet Bloom",
+        roomSizePercent = 76f,
+        decaySeconds = 2.75f,
+        dampingPercent = 34f,
+    ),
+    ;
+
+    companion object {
+        const val DEFAULT_ID = 2
+
+        fun fromId(id: Int): PlayFiReverbAlgorithm =
+            entries.getOrElse(id.coerceIn(0, entries.lastIndex)) { CONCERT_STAGE }
+    }
+}
+
+/**
+ * Independent PlayFi-7 8-channel modulated FDN stereo reverb module state.
+ * Defaults: Mechanism ON, Volume 30%, Distance 50%, Spread 65%, Algorithm 2 (Concert Stage).
  */
 data class ReverbState(
     val enabled: Boolean = true,
     val volumePercent: Float = DEFAULT_VOLUME_PERCENT,
     val distancePercent: Float = DEFAULT_DISTANCE_PERCENT,
     val spreadPercent: Float = DEFAULT_SPREAD_PERCENT,
+    val algorithmId: Int = DEFAULT_ALGORITHM_ID,
 ) {
     companion object {
         const val MIN_PERCENT = 0f
@@ -139,6 +203,7 @@ data class ReverbState(
         const val DEFAULT_VOLUME_PERCENT = 30f
         const val DEFAULT_DISTANCE_PERCENT = 50f
         const val DEFAULT_SPREAD_PERCENT = 65f
+        const val DEFAULT_ALGORITHM_ID = PlayFiReverbAlgorithm.DEFAULT_ID
     }
 }
 
@@ -201,6 +266,9 @@ object BuiltInPresets {
 
     const val DEVOTIONAL_REVERB_ID = "devotional_reverb"
     const val DEVOTIONAL_REVERB_NAME = "Devotional Reverb"
+
+    const val MONO_SPEAKER_ID = "mono_speaker"
+    const val MONO_SPEAKER_NAME = "Mono Speaker"
 
     fun defaultNormalReverbEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
@@ -580,6 +648,38 @@ object BuiltInPresets {
         monoSubEnabled = true,
     )
 
+    fun defaultMonoSpeakerEqualizer(): EqualizerState = EqualizerState(
+        enabled = true,
+        gainDb = 0f,
+        bandsDb = listOf(8f, 5f, 2f, 2f, 1f, 1f, 1f, 1f, 4f, 7f),
+    )
+
+    fun defaultMonoSpeakerReverb(): ReverbState = ReverbState(
+        enabled = false,
+        volumePercent = 0f,
+        distancePercent = ReverbState.DEFAULT_DISTANCE_PERCENT,
+        spreadPercent = ReverbState.DEFAULT_SPREAD_PERCENT,
+    )
+
+    fun defaultMonoSpeakerSub(): SubState = SubState(
+        enabled = false,
+        volumeDb = 0f,
+        gain32HzDb = 0f,
+        gain42HzDb = 0f,
+        gain52HzDb = 0f,
+        monoSubEnabled = false,
+    )
+
+    fun defaultMonoSpeakerTreble(): TrebleState = TrebleState(
+        enabled = false,
+        gainDb = 0f,
+    )
+
+    fun defaultMonoSpeakerChannel(): ChannelState = ChannelState(
+        enabled = true,
+        mode = ChannelMode.MONO,
+    )
+
     val normalPreset: AudioFxPreset = AudioFxPreset(
         id = NORMAL_ID,
         name = NORMAL_NAME,
@@ -884,6 +984,29 @@ object BuiltInPresets {
         adjust = null,
     )
 
+    val monoSpeakerPreset: AudioFxPreset = AudioFxPreset(
+        id = MONO_SPEAKER_ID,
+        name = MONO_SPEAKER_NAME,
+        gainDb = 0f,
+        bandsDb = listOf(8f, 5f, 2f, 2f, 1f, 1f, 1f, 1f, 4f, 7f),
+        isCustom = false,
+        audioOnly = false,
+        videoOnly = false,
+        speakerOnly = true,
+        supportsAudio = false,
+        supportsVideo = false,
+        supportsSpeaker = true,
+        saveForAudioAndVideo = false,
+        saveForAllDestinations = false,
+        saveAsDefaultForAllDestinations = false,
+        showCompatibilityIcons = true,
+        reverb = defaultMonoSpeakerReverb(),
+        sub = defaultMonoSpeakerSub(),
+        treble = defaultMonoSpeakerTreble(),
+        channel = defaultMonoSpeakerChannel(),
+        adjust = null,
+    )
+
     val list: List<AudioFxPreset> = listOf(
         normalPreset,
         normalReverbPreset,
@@ -900,23 +1023,36 @@ object BuiltInPresets {
         movieMinimalReverbPreset,
         devotionalPreset,
         devotionalReverbPreset,
+        monoSpeakerPreset,
     )
 
     fun presetsFor(destination: AudioFxDestination): List<AudioFxPreset> =
         when (destination) {
-            AudioFxDestination.VIDEO -> list.filterNot { it.audioOnly }
-            AudioFxDestination.AUDIO -> list.filterNot { it.videoOnly }
+            AudioFxDestination.VIDEO -> list.filterNot { it.audioOnly || it.speakerOnly }
+            AudioFxDestination.AUDIO -> list.filterNot { it.videoOnly || it.speakerOnly }
             AudioFxDestination.SPEAKER -> list.filterNot { it.videoOnly }
         }
 
-    fun defaultConfigFor(destination: AudioFxDestination): AudioFxConfig = AudioFxConfig(
-        masterEnabled = true,
-        selectedPresetId = FLAT_ID,
-        equalizer = defaultFlatEqualizer(),
-        reverb = defaultFlatReverb(),
-        sub = defaultFlatSub(),
-        treble = defaultFlatTreble(),
-        channel = defaultFlatChannel(),
-        adjust = AdjustState(enabled = true, position = AdjustPosition.CENTER),
-    )
+    fun defaultConfigFor(destination: AudioFxDestination): AudioFxConfig = when (destination) {
+        AudioFxDestination.SPEAKER -> AudioFxConfig(
+            masterEnabled = true,
+            selectedPresetId = MONO_SPEAKER_ID,
+            equalizer = defaultMonoSpeakerEqualizer(),
+            reverb = defaultMonoSpeakerReverb(),
+            sub = defaultMonoSpeakerSub(),
+            treble = defaultMonoSpeakerTreble(),
+            channel = defaultMonoSpeakerChannel(),
+            adjust = AdjustState(enabled = true, position = AdjustPosition.CENTER),
+        )
+        else -> AudioFxConfig(
+            masterEnabled = true,
+            selectedPresetId = FLAT_ID,
+            equalizer = defaultFlatEqualizer(),
+            reverb = defaultFlatReverb(),
+            sub = defaultFlatSub(),
+            treble = defaultFlatTreble(),
+            channel = defaultFlatChannel(),
+            adjust = AdjustState(enabled = true, position = AdjustPosition.CENTER),
+        )
+    }
 }

@@ -64,7 +64,7 @@ class StandardSubPresetTest {
     @Test
     fun builtInPresetOrderAndExactStandardSubSettings() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("normal_reverb", list[1].id)
         assertEquals("flat", list[2].id)
@@ -205,7 +205,7 @@ class StandardSubPresetTest {
 
         vm.selectPreset(BuiltInPresets.standardSubPreset)
         assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
 
         // Repository preserves Standard + Sub only for Audio and rejects it for Video and Speaker
         val repo = AudioFxRepository(app)
@@ -214,7 +214,7 @@ class StandardSubPresetTest {
         repo.saveConfig(AudioFxDestination.SPEAKER, audioCfg)
         assertEquals(BuiltInPresets.STANDARD_SUB_ID, repo.loadConfig(AudioFxDestination.AUDIO).selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
     }
 
     @Test

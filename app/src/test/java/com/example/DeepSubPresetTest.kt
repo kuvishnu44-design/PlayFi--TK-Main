@@ -61,7 +61,7 @@ class DeepSubPresetTest {
     @Test
     fun deepSubMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("deep_sub", list[6].id)
         assertEquals("Deep Sub", list[6].name)
         assertEquals("deep_sub_reverb", list[7].id)
@@ -155,7 +155,7 @@ class DeepSubPresetTest {
         assertFalse(vm.uiState.value.visiblePresets.any { it.id == BuiltInPresets.DEEP_SUB_ID })
         vm.selectPreset(BuiltInPresets.deepSubPreset)
         assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
 
         // Restart persistence check
         val restarted = PlayFiViewModel(app)
@@ -176,7 +176,7 @@ class DeepSubPresetTest {
         assertEquals(2f, loadedAudio.treble.gainDb, 0.001f)
         assertEquals(ChannelMode.MONO, loadedAudio.channel.mode)
         assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
     }
 
     @Test

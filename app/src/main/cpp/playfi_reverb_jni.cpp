@@ -29,6 +29,18 @@ Java_com_example_audio_PlayFiNativeReverbBridge_nativeReset(JNIEnv*, jclass, jlo
 }
 
 JNIEXPORT void JNICALL
+Java_com_example_audio_PlayFiNativeReverbBridge_nativeSetAlgorithm(
+    JNIEnv*,
+    jclass,
+    jlong handle,
+    jint algorithmId) {
+    auto* engine = reinterpret_cast<playfi::dsp::PlayFiReverbDsp*>(handle);
+    if (engine != nullptr) {
+        engine->setAlgorithm(static_cast<int>(algorithmId));
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_example_audio_PlayFiNativeReverbBridge_nativeSetParams(
     JNIEnv*,
     jclass,
@@ -39,11 +51,33 @@ Java_com_example_audio_PlayFiNativeReverbBridge_nativeSetParams(
     jfloat spreadPercent) {
     auto* engine = reinterpret_cast<playfi::dsp::PlayFiReverbDsp*>(handle);
     if (engine != nullptr) {
+        playfi::dsp::ReverbUserParams p = engine->getUserParams();
+        p.mechanismEnabled = (enabled == JNI_TRUE);
+        p.volumePercent = volumePercent;
+        p.distancePercent = distancePercent;
+        p.spreadPercent = spreadPercent;
+        engine->setUserParams(p);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_audio_PlayFiNativeReverbBridge_nativeSetParamsWithAlgorithm(
+    JNIEnv*,
+    jclass,
+    jlong handle,
+    jboolean enabled,
+    jfloat volumePercent,
+    jfloat distancePercent,
+    jfloat spreadPercent,
+    jint algorithmId) {
+    auto* engine = reinterpret_cast<playfi::dsp::PlayFiReverbDsp*>(handle);
+    if (engine != nullptr) {
         playfi::dsp::ReverbUserParams p;
         p.mechanismEnabled = (enabled == JNI_TRUE);
         p.volumePercent = volumePercent;
         p.distancePercent = distancePercent;
         p.spreadPercent = spreadPercent;
+        p.algorithmId = static_cast<int>(algorithmId);
         engine->setUserParams(p);
     }
 }

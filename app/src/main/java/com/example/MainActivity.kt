@@ -515,6 +515,7 @@ private fun PlayFiRoot(
                 onUpdateEqBand = { idx, db -> viewModel.updateEqBand(idx, db) },
                 onSelectElement = { viewModel.selectAudioFxElement(it) },
                 onToggleReverb = { viewModel.toggleReverbEnabled() },
+                onSelectReverbAlgorithm = { viewModel.selectReverbAlgorithm(it) },
                 onUpdateReverbVolume = { viewModel.updateReverbVolume(it) },
                 onUpdateReverbDistance = { viewModel.updateReverbDistance(it) },
                 onUpdateReverbSpread = { viewModel.updateReverbSpread(it) },

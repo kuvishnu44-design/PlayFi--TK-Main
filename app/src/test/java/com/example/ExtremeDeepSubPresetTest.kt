@@ -64,7 +64,7 @@ class ExtremeDeepSubPresetTest {
     @Test
     fun extremeDeepSubMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("deep_sub_reverb", list[7].id)
         assertEquals("extreme_deep_sub", list[8].id)
         assertEquals("Extreme Deep Sub", list[8].name)
@@ -157,14 +157,14 @@ class ExtremeDeepSubPresetTest {
         assertFalse(vm.uiState.value.visiblePresets.any { it.id == BuiltInPresets.EXTREME_DEEP_SUB_ID })
         vm.selectPreset(BuiltInPresets.extremeDeepSubPreset)
         assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
 
         // Repository also rejects audio-only ID if manually persisted under Video or Speaker
         val repo = AudioFxRepository(app)
         repo.saveConfig(AudioFxDestination.VIDEO, audioCfg)
         repo.saveConfig(AudioFxDestination.SPEAKER, audioCfg)
         assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
 
         // Restart persistence check for Audio
         val restarted = PlayFiViewModel(app)

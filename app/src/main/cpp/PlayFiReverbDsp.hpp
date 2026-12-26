@@ -3,13 +3,24 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <vector>
+#include <cstdint>
+#include <cmath>
+#include <cstring>
 
 namespace playfi::dsp {
 
 /**
- * Parameter ranges and defaults for the PlayFi Full-Range Lush Ambient Stereo Reverb DSP engine.
+ * Exact original PlayFi-7 reverb algorithms restored from vis112/PlayFi-7.
  */
+enum class ReverbAlgorithm : int {
+    IntimateStudio = 0,   // StudioChamber: Room 36%, Decay 0.85 s, Damping 50%
+    AcousticWood = 1,     // AcousticWood: Room 54%, Decay 1.40 s, Damping 54%
+    ConcertStage = 2,     // ConcertSanctuary: Room 72%, Decay 2.10 s, Damping 40%
+    CathedralAir = 3,     // CathedralAir: Room 88%, Decay 3.10 s, Damping 28%
+    CinematicHorizon = 4, // CinematicHorizon: Room 92%, Decay 3.85 s, Damping 32%
+    VelvetBloom = 5       // VelvetBloom: Room 76%, Decay 2.75 s, Damping 34%
+};
+
 struct ReverbSpec {
     static constexpr float kVolumeMin = 0.0f;
     static constexpr float kVolumeMax = 100.0f;
@@ -23,45 +34,52 @@ struct ReverbSpec {
     static constexpr float kSpreadMax = 100.0f;
     static constexpr float kSpreadDefault = 65.0f;
 
-    static constexpr float kDecayTimeMinSec = 0.2f;
-    static constexpr float kDecayTimeMaxSec = 8.0f;
-    static constexpr float kDecayTimeDefaultSec = 2.7f;
+    static constexpr int kAlgorithmDefault = static_cast<int>(ReverbAlgorithm::ConcertStage);
+
+    static constexpr float kDecayTimeMinSec = 0.1f;
+    static constexpr float kDecayTimeMaxSec = 6.0f;
+    static constexpr float kDecayTimeDefaultSec = 2.10f;
 
     static constexpr float kPreDelayMinMs = 0.0f;
     static constexpr float kPreDelayMaxMs = 100.0f;
-    static constexpr float kPreDelayDefaultMs = 25.5f;
+    static constexpr float kPreDelayDefaultMs = 22.0f;
 
     static constexpr float kDiffusionMinPct = 0.0f;
     static constexpr float kDiffusionMaxPct = 100.0f;
-    static constexpr float kDiffusionDefaultPct = 84.7f;
+    static constexpr float kDiffusionDefaultPct = 80.0f;
 
     static constexpr float kSizeMinPct = 0.0f;
     static constexpr float kSizeMaxPct = 100.0f;
-    static constexpr float kSizeDefaultPct = 66.2f;
+    static constexpr float kSizeDefaultPct = 72.0f;
 
     static constexpr float kDampingMinPct = 0.0f;
     static constexpr float kDampingMaxPct = 100.0f;
-    static constexpr float kDampingDefaultPct = 44.8f;
+    static constexpr float kDampingDefaultPct = 40.0f;
 
     static constexpr float kStereoWidthMinPct = 0.0f;
     static constexpr float kStereoWidthMaxPct = 200.0f;
     static constexpr float kStereoWidthDefaultPct = 130.0f;
 
     static constexpr float kModDepthMinPct = 0.0f;
-    static constexpr float kModDepthMaxPct = 2.0f;
-    static constexpr float kModDepthDefaultPct = 0.5f;
+    static constexpr float kModDepthMaxPct = 100.0f;
+    static constexpr float kModDepthDefaultPct = 40.0f;
 
-    static constexpr float kModRateMinHz = 0.05f;
-    static constexpr float kModRateMaxHz = 0.5f;
-    static constexpr float kModRateDefaultHz = 0.15f;
+    static constexpr float kModRateMinHz = 0.1f;
+    static constexpr float kModRateMaxHz = 2.0f;
+    static constexpr float kModRateDefaultHz = 0.67f;
 
-    static constexpr float kWetDryMinPct = 0.0f;
-    static constexpr float kWetDryMaxPct = 100.0f;
-
-    static constexpr std::size_t kEarlyBloomStages = 4;
-    static constexpr std::size_t kDiffuserStages = 8;
-    static constexpr std::size_t kFdnChannels = 16;
-    static constexpr std::size_t kPostDecorStages = 4;
+    static constexpr std::size_t kFdnOrder = 8;
+    static constexpr std::size_t kFdnCapacity = 4096;
+    static constexpr std::size_t kFdnMask = kFdnCapacity - 1;
+    static constexpr std::size_t kNumInputDiffusers = 4;
+    static constexpr std::size_t kNumEarlyDiffusers = 2;
+    static constexpr std::size_t kNumBloomDiffusers = 2;
+    static constexpr std::size_t kDiffuserCapacity = 512;
+    static constexpr std::size_t kEarlyDiffuserCapacity = 256;
+    static constexpr std::size_t kTankDiffuserCapacity = 512;
+    static constexpr std::size_t kEarlyCapacity = 8192;
+    static constexpr std::size_t kEarlyMask = kEarlyCapacity - 1;
+    static constexpr std::size_t kNumEarlyTaps = 8;
 };
 
 struct ReverbUserParams {
@@ -69,9 +87,11 @@ struct ReverbUserParams {
     float volumePercent = ReverbSpec::kVolumeDefault;
     float distancePercent = ReverbSpec::kDistanceDefault;
     float spreadPercent = ReverbSpec::kSpreadDefault;
+    int algorithmId = ReverbSpec::kAlgorithmDefault;
 };
 
 struct ReverbInternalParams {
+    int algorithmId = ReverbSpec::kAlgorithmDefault;
     float decayTimeSeconds = ReverbSpec::kDecayTimeDefaultSec;
     float preDelayMs = ReverbSpec::kPreDelayDefaultMs;
     float diffusionPercent = ReverbSpec::kDiffusionDefaultPct;
@@ -84,27 +104,13 @@ struct ReverbInternalParams {
 };
 
 /**
- * Real-time-safe full-range lush ambient stereo reverb DSP engine in C++17.
- *
- * Architecture:
- *  - Full-range reverb processing (150 Hz - 20 kHz, zero fixed crossover restriction)
- *  - Original dry stereo signal preserved cleanly with distance-controlled Direct-to-Reverberant balance
- *  - Gentle 72 Hz 1st-order bilinear HPF on reverb send only (prevents sub-bass mud while keeping 150 Hz warm)
- *  - Fractional-interpolated stereo pre-delay (0..100 ms) with zero slapback split into the FDN
- *  - Continuous 4-stage modulated cross-coupled Early Bloom all-pass cloud (ZERO discrete clap-clap taps)
- *  - Deep 8-stage modulated cross-coupled stereo all-pass diffusion network (dissolves transients into silk)
- *  - Size-scalable (0..100%) 16-channel modulated FDN with mutually coprime prime delays (0.2..8.0 s RT60)
- *  - Orthogonal signed-permuted 16x16 Walsh-Hadamard feedback matrix (zero axial/metallic ringing)
- *  - Per-channel delay-normalized frequency-dependent loop damping (uniform silky HF roll-off + 48 Hz LF guard)
- *  - 4-stage modulated post-FDN stereo decorrelation + atmospheric distance air-absorption filter
- *  - Mono-compatible Mid/Side stereo width & diffusion mixer (0..200% width / 0..100% Spread)
- *  - Smooth transparent soft-knee headroom guard above 0.94 (zero clipping)
- *  - Per-sample parameter smoothing, denormal flushing, zero audio-thread allocations
+ * Exact C++17 restoration of the original PlayFi-7 8-channel modulated FDN reverb
+ * (`vis112/PlayFi-7`: AudiaDSP/include/Reverb.h & AudiaDSP/src/Reverb.cpp).
  */
 class PlayFiReverbDsp {
 public:
-    PlayFiReverbDsp();
-    explicit PlayFiReverbDsp(double sampleRate);
+    PlayFiReverbDsp() noexcept;
+    explicit PlayFiReverbDsp(double sampleRate) noexcept;
     ~PlayFiReverbDsp() = default;
 
     PlayFiReverbDsp(const PlayFiReverbDsp&) = delete;
@@ -112,7 +118,7 @@ public:
     PlayFiReverbDsp(PlayFiReverbDsp&&) noexcept = default;
     PlayFiReverbDsp& operator=(PlayFiReverbDsp&&) noexcept = default;
 
-    void prepare(double sampleRate);
+    void prepare(double sampleRate) noexcept;
     void reset() noexcept;
     void cleanup() noexcept;
 
@@ -120,6 +126,10 @@ public:
     [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
 
     void setUserParams(const ReverbUserParams& params) noexcept;
+    void setAlgorithm(int algorithmId) noexcept;
+    void setAlgorithm(ReverbAlgorithm algorithm) noexcept;
+    [[nodiscard]] int getAlgorithmId() const noexcept { return userParams_.algorithmId; }
+
     void setMechanismEnabled(bool enabled) noexcept;
     void setVolumePercent(float volumePercent) noexcept;
     void setDistancePercent(float distancePercent) noexcept;
@@ -146,174 +156,175 @@ public:
                        std::size_t frameCount) noexcept;
 
 private:
-    struct DelayLine {
-        std::vector<float> buffer;
-        std::size_t mask = 0;
-        std::size_t writeIndex = 0;
-        std::size_t baseDelaySamples = 1;
-
-        void allocate(std::size_t maxSamples) {
-            std::size_t cap = 64;
-            while (cap < maxSamples + 8) {
-                cap <<= 1;
-            }
-            buffer.assign(cap, 0.0f);
-            mask = cap - 1;
-            writeIndex = 0;
-        }
+    template <std::size_t Capacity>
+    struct AllPassDiffuser {
+        std::array<float, Capacity> buffer{};
+        std::size_t delaySamples = 64;
+        std::size_t index = 0;
 
         void clear() noexcept {
-            std::fill(buffer.begin(), buffer.end(), 0.0f);
-            writeIndex = 0;
+            buffer.fill(0.0f);
+            index = 0;
         }
 
-        void release() noexcept {
-            std::vector<float>().swap(buffer);
-            mask = 0;
-            writeIndex = 0;
-            baseDelaySamples = 1;
+        void setDelay(std::size_t newDelay) noexcept {
+            delaySamples = (newDelay < 4) ? 4 : ((newDelay >= Capacity - 2) ? (Capacity - 2) : newDelay);
+            if (index >= delaySamples) {
+                index = 0;
+            }
         }
 
-        inline void write(float sample) noexcept {
-            buffer[writeIndex] = sample;
-            writeIndex = (writeIndex + 1) & mask;
-        }
-
-        [[nodiscard]] inline float readLinear(float delaySamples) const noexcept {
-            const float clamped = delaySamples < 1.0f ? 1.0f : delaySamples;
-            const std::size_t dInt = static_cast<std::size_t>(clamped);
-            const float frac = clamped - static_cast<float>(dInt);
-            const std::size_t idx0 = (writeIndex - dInt) & mask;
-            const std::size_t idx1 = (idx0 - 1) & mask;
-            const float s0 = buffer[idx0];
-            const float s1 = buffer[idx1];
-            return s0 + (s1 - s0) * frac;
-        }
-
-        [[nodiscard]] inline float readCubicHermite(float delaySamples) const noexcept {
-            const float clamped = delaySamples < 2.0f ? 2.0f : delaySamples;
-            const std::size_t dInt = static_cast<std::size_t>(clamped);
-            const float t = clamped - static_cast<float>(dInt);
-            const std::size_t i0 = (writeIndex - dInt + 1) & mask;
-            const std::size_t i1 = (writeIndex - dInt) & mask;
-            const std::size_t i2 = (writeIndex - dInt - 1) & mask;
-            const std::size_t i3 = (writeIndex - dInt - 2) & mask;
-
-            const float xm1 = buffer[i0];
-            const float x0 = buffer[i1];
-            const float x1 = buffer[i2];
-            const float x2 = buffer[i3];
-
-            const float c0 = x0;
-            const float c1 = 0.5f * (x1 - xm1);
-            const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
-            const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-            return ((c3 * t + c2) * t + c1) * t + c0;
-        }
+        float process(float input, float coeff) noexcept;
     };
 
-    void updateMappedInternalFromDistance() noexcept;
-    void updateTargets() noexcept;
-    void updateLoopDecayAndDamping() noexcept;
-    void snapSmoothingToTargets() noexcept;
-    void flushDenormals() noexcept;
+    struct WetSendHighPass {
+        double b0 = 1.0;
+        double b1 = 0.0;
+        double b2 = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        std::array<double, 2> z1{};
+        std::array<double, 2> z2{};
 
-    double sampleRate_ = 48000.0;
+        void configure(double sampleRate, float freqHz, float q) noexcept;
+        void reset() noexcept;
+        float processSample(float input, int channel) noexcept;
+    };
+
+    struct BandPassTap {
+        double b0 = 0.0;
+        double b2 = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        std::array<double, 2> z1{};
+        std::array<double, 2> z2{};
+
+        void configure(double sampleRate, float centerHz, float q) noexcept;
+        void reset() noexcept;
+        float processSample(float input, int channel) noexcept;
+    };
+
+    void updateAlgorithmGeometry() noexcept;
+    void computeFdnFeedbacks() noexcept;
+    void resetDelayStates() noexcept;
+    void renormLfoOscillators() noexcept;
+    void applyPendingParams() noexcept;
+    float readEarlyLinear(const std::array<float, ReverbSpec::kEarlyCapacity>& buffer, float delaySamples) const noexcept;
+    void processSingleFrame(float dryL, float dryR, float& outL, float& outR) noexcept;
+
     bool prepared_ = false;
-    bool hasProcessedAnyBlock_ = false;
+    double sampleRate_ = 48000.0;
+    float fs_ = 48000.0f;
+    float smoothCoeff_ = 0.001f;
+    float preDelaySmoothCoeff_ = 0.0005f;
+    float swapRampStep_ = 0.002f;
+    float tankDampAlpha_ = 0.6f;
 
     ReverbUserParams userParams_{};
     ReverbInternalParams internalParams_{};
+    float depthPercentRaw_ = -1.0f;
+    float diffusionPercentRaw_ = -1.0f;
+    float overridePreDelayMs_ = -1.0f;
+    bool paramsDirty_ = true;
 
-    float paramSmoothAlpha_ = 0.001f;
-    float fastSmoothAlpha_ = 0.002f;
+    int activeAlgorithm_ = ReverbSpec::kAlgorithmDefault;
+    int pendingAlgorithm_ = ReverbSpec::kAlgorithmDefault;
+    float roomSize_ = 0.72f;
+    float pendingRoomSize_ = 0.72f;
+    float decaySeconds_ = 2.10f;
+    bool wasActive_ = false;
+    bool pendingGeometrySwap_ = false;
+    float geometrySwapGain_ = 1.0f;
+    std::size_t lfoRenormCounter_ = 0;
 
-    float targetMechanismMix_ = 1.0f;
-    float smoothMechanismMix_ = 1.0f;
-    float targetWetGain_ = 0.45f;
-    float smoothWetGain_ = 0.45f;
-    float targetDryGain_ = 0.95f;
-    float smoothDryGain_ = 0.95f;
-    float targetWidthNorm_ = 1.30f;
-    float smoothWidthNorm_ = 1.30f;
-    float targetPreDelaySamples_ = 1224.0f;
-    float smoothPreDelaySamples_ = 1224.0f;
-    float targetDiffusionCoeff_ = 0.65f;
-    float smoothDiffusionCoeff_ = 0.65f;
-    float targetSizeScale_ = 1.05f;
-    float smoothSizeScale_ = 1.05f;
-    float targetDampingNorm_ = 0.448f;
-    float smoothDampingNorm_ = 0.448f;
-    float targetAirLpCoeff_ = 0.45f;
-    float smoothAirLpCoeff_ = 0.45f;
-    float targetErMix_ = 0.38f;
-    float smoothErMix_ = 0.38f;
-    float targetLateMix_ = 0.85f;
-    float smoothLateMix_ = 0.85f;
-    float targetDecayTimeSec_ = ReverbSpec::kDecayTimeDefaultSec;
-    float smoothDecayTimeSec_ = ReverbSpec::kDecayTimeDefaultSec;
-    float targetModDepthNorm_ = 0.005f;
-    float smoothModDepthNorm_ = 0.005f;
-    float targetModRateHz_ = ReverbSpec::kModRateDefaultHz;
-    float smoothModRateHz_ = ReverbSpec::kModRateDefaultHz;
+    WetSendHighPass inputHpf_{};
+    BandPassTap vocalPresenceTap_{};
+    std::array<float, 2> inputLpState_{};
 
-    // Gentle 72 Hz 1st-order bilinear HPF on reverb send only (150 Hz - 20 kHz passes cleanly)
-    float sendHpCoeffA_ = 0.99f;
-    float sendHpGainNorm_ = 0.995f;
-    float sendHpPrevInL_ = 0.0f;
-    float sendHpPrevInR_ = 0.0f;
-    float sendHpStateL_ = 0.0f;
-    float sendHpStateR_ = 0.0f;
+    std::array<float, ReverbSpec::kEarlyCapacity> earlyBufferL_{};
+    std::array<float, ReverbSpec::kEarlyCapacity> earlyBufferR_{};
+    std::size_t earlyWriteIdx_ = 0;
 
-    // Smooth pre-delay stereo lines (0..100 ms)
-    DelayLine preDelayL_;
-    DelayLine preDelayR_;
+    std::array<AllPassDiffuser<ReverbSpec::kEarlyDiffuserCapacity>, ReverbSpec::kNumEarlyDiffusers> earlyDiffusersL_{};
+    std::array<AllPassDiffuser<ReverbSpec::kEarlyDiffuserCapacity>, ReverbSpec::kNumEarlyDiffusers> earlyDiffusersR_{};
+    std::array<AllPassDiffuser<ReverbSpec::kDiffuserCapacity>, ReverbSpec::kNumInputDiffusers> inputDiffusersL_{};
+    std::array<AllPassDiffuser<ReverbSpec::kDiffuserCapacity>, ReverbSpec::kNumInputDiffusers> inputDiffusersR_{};
+    std::array<AllPassDiffuser<ReverbSpec::kDiffuserCapacity>, ReverbSpec::kNumBloomDiffusers> bloomDiffusersL_{};
+    std::array<AllPassDiffuser<ReverbSpec::kDiffuserCapacity>, ReverbSpec::kNumBloomDiffusers> bloomDiffusersR_{};
+    std::array<AllPassDiffuser<ReverbSpec::kTankDiffuserCapacity>, ReverbSpec::kFdnOrder> tankDiffusers_{};
 
-    // Continuous 4-stage Early Bloom all-pass cloud (no discrete reflection points)
-    std::array<DelayLine, ReverbSpec::kEarlyBloomStages> erBloomL_{};
-    std::array<DelayLine, ReverbSpec::kEarlyBloomStages> erBloomR_{};
-    std::array<float, ReverbSpec::kEarlyBloomStages> erBloomLfoPhaseL_{};
-    std::array<float, ReverbSpec::kEarlyBloomStages> erBloomLfoPhaseR_{};
-    float erSoftLpCoeff_ = 0.30f;
-    float erSoftLpStateL_ = 0.0f;
-    float erSoftLpStateR_ = 0.0f;
+    float bloomStateL_ = 0.0f;
+    float bloomStateR_ = 0.0f;
 
-    // Deep 8-stage modulated cross-coupled stereo all-pass diffusion network
-    std::array<DelayLine, ReverbSpec::kDiffuserStages> diffL_{};
-    std::array<DelayLine, ReverbSpec::kDiffuserStages> diffR_{};
-    std::array<float, ReverbSpec::kDiffuserStages> diffLfoPhaseL_{};
-    std::array<float, ReverbSpec::kDiffuserStages> diffLfoPhaseR_{};
+    std::array<std::array<float, ReverbSpec::kFdnCapacity>, ReverbSpec::kFdnOrder> fdnLines_{};
+    std::array<std::size_t, ReverbSpec::kFdnOrder> fdnWriteIdx_{};
+    std::array<float, ReverbSpec::kFdnOrder> fdnDampState_{};
+    std::array<float, ReverbSpec::kFdnOrder> fdnDcStateX_{};
+    std::array<float, ReverbSpec::kFdnOrder> fdnDcStateY_{};
 
-    // 16-channel size-scalable modulated Feedback Delay Network
-    std::array<DelayLine, ReverbSpec::kFdnChannels> fdnLines_{};
-    std::array<float, ReverbSpec::kFdnChannels> fdnDelaySec_{};
-    std::array<float, ReverbSpec::kFdnChannels> fdnDecayGains_{};
-    std::array<float, ReverbSpec::kFdnChannels> fdnChannelDampCoeff_{};
-    std::array<float, ReverbSpec::kFdnChannels> fdnDampLpState_{};
-    std::array<float, ReverbSpec::kFdnChannels> fdnLfHpState_{};
-    std::array<float, ReverbSpec::kFdnChannels> fdnLfoPhase_{};
-    float fdnLfHpCoeff_ = 0.993f;
-    float lastAppliedDecaySec_ = -1.0f;
-    float lastAppliedSizeScale_ = -1.0f;
-    float lastAppliedDampingNorm_ = -1.0f;
+    std::array<float, ReverbSpec::kFdnOrder> fdnLfoCos_{};
+    std::array<float, ReverbSpec::kFdnOrder> fdnLfoSin_{};
+    std::array<float, ReverbSpec::kFdnOrder> fdnLfoStepCos_{};
+    std::array<float, ReverbSpec::kFdnOrder> fdnLfoStepSin_{};
 
-    // 4-stage modulated post-FDN stereo decorrelation
-    std::array<DelayLine, ReverbSpec::kPostDecorStages> postDecorL_{};
-    std::array<DelayLine, ReverbSpec::kPostDecorStages> postDecorR_{};
-    std::array<float, ReverbSpec::kPostDecorStages> postDecorLfoPhaseL_{};
-    std::array<float, ReverbSpec::kPostDecorStages> postDecorLfoPhaseR_{};
+    // Targets
+    float targetEnabledMix_ = 0.0f;
+    float targetWet_ = 0.30f;
+    float targetDry_ = 1.0f;
+    float targetSpread_ = 0.65f;
+    float targetDamping_ = 0.352f;
+    float targetDistance_ = 0.50f;
+    float targetDepth_ = 0.64f;
+    float targetDiffusion_ = 0.80f;
+    float targetPreDelaySamples_ = 1000.0f;
+    float targetHfDampScale_ = 0.92f;
+    float targetInputDiffCoeff_ = 0.61f;
+    float targetTankDiffCoeff_ = 0.46f;
+    float targetEarlyDiffCoeff_ = 0.48f;
+    float targetGivensAngle_ = 0.30f;
+    float targetBloomMix_ = 0.24f;
+    float targetEarlyLevel_ = 0.52f;
+    float targetLateLevel_ = 0.78f;
+    float targetCrossInject_ = 0.20f;
+    float targetFdnModDepth_ = 4.4f;
+    float targetTankDrive_ = 0.45f;
 
-    // Distance air-absorption LPF & DC removal
-    float outAirStateL_ = 0.0f;
-    float outAirStateR_ = 0.0f;
-    float outDcHpCoeff_ = 0.999f;
-    float outDcStateL_ = 0.0f;
-    float outDcStateR_ = 0.0f;
-    float ceilingGain_ = 1.0f;
-    float ceilingReleaseAlpha_ = 0.0003f;
+    std::array<float, ReverbSpec::kNumEarlyTaps> targetEarlyTapsL_{};
+    std::array<float, ReverbSpec::kNumEarlyTaps> targetEarlyTapsR_{};
+    std::array<float, ReverbSpec::kNumEarlyTaps> targetEarlyGains_{};
+    std::array<float, ReverbSpec::kFdnOrder> targetFdnLengths_{};
+    std::array<float, ReverbSpec::kFdnOrder> targetFdnFeedback_{};
 
-    bool reverbWasActive_ = false;
-    std::size_t denormalFlushCounter_ = 0;
+    // Smoothed currents
+    float currentEnabledMix_ = 0.0f;
+    float currentWet_ = 0.30f;
+    float currentDry_ = 1.0f;
+    float currentSpread_ = 0.65f;
+    float currentDamping_ = 0.352f;
+    float currentDistance_ = 0.50f;
+    float currentDepth_ = 0.64f;
+    float currentDiffusion_ = 0.80f;
+    float currentPreDelaySamples_ = 1000.0f;
+    float currentHfDampScale_ = 0.92f;
+    float currentInputDiffCoeff_ = 0.61f;
+    float currentTankDiffCoeff_ = 0.46f;
+    float currentEarlyDiffCoeff_ = 0.48f;
+    float currentGivensAngle_ = 0.30f;
+    float cachedGivensAngle_ = 0.30f;
+    float cachedGivensCos_ = 0.9553365f;
+    float cachedGivensSin_ = 0.2955202f;
+    float currentBloomMix_ = 0.24f;
+    float currentEarlyLevel_ = 0.52f;
+    float currentLateLevel_ = 0.78f;
+    float currentCrossInject_ = 0.20f;
+    float currentFdnModDepth_ = 4.4f;
+    float currentTankDrive_ = 0.45f;
+
+    std::array<float, ReverbSpec::kNumEarlyTaps> currentEarlyTapsL_{};
+    std::array<float, ReverbSpec::kNumEarlyTaps> currentEarlyTapsR_{};
+    std::array<float, ReverbSpec::kNumEarlyTaps> currentEarlyGains_{};
+    std::array<float, ReverbSpec::kFdnOrder> currentFdnLengths_{};
+    std::array<float, ReverbSpec::kFdnOrder> currentFdnFeedback_{};
 };
 
 } // namespace playfi::dsp

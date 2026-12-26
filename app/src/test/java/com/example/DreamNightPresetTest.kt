@@ -62,7 +62,7 @@ class DreamNightPresetTest {
     @Test
     fun dreamNightMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("dream_night", list[10].id)
         assertEquals("Dream Night", list[10].name)
 
@@ -147,14 +147,14 @@ class DreamNightPresetTest {
         assertFalse(vm.uiState.value.visiblePresets.any { it.id == BuiltInPresets.DREAM_NIGHT_ID })
         vm.selectPreset(BuiltInPresets.dreamNightPreset)
         assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
 
         // Repository rejects audio-only preset under Video or Speaker
         val repo = AudioFxRepository(app)
         repo.saveConfig(AudioFxDestination.VIDEO, audioCfg)
         repo.saveConfig(AudioFxDestination.SPEAKER, audioCfg)
         assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
 
         // Restart persistence check for Audio
         val restarted = PlayFiViewModel(app)

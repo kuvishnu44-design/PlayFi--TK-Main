@@ -74,6 +74,7 @@ class AudioFxRepository(context: Context) {
             (decoded.selectedPresetId == BuiltInPresets.FLAT_SUB_ID && destination != AudioFxDestination.SPEAKER) ||
             ((decoded.selectedPresetId == BuiltInPresets.MOVIE_ID ||
                 decoded.selectedPresetId == BuiltInPresets.MOVIE_MINIMAL_REVERB_ID) && destination == AudioFxDestination.VIDEO) ||
+            (decoded.selectedPresetId == BuiltInPresets.MONO_SPEAKER_ID && destination == AudioFxDestination.SPEAKER) ||
             ((decoded.selectedPresetId == BuiltInPresets.STANDARD_SUB_ID ||
                 decoded.selectedPresetId == BuiltInPresets.STANDARD_REVERB_SUB_ID ||
                 decoded.selectedPresetId == BuiltInPresets.DEEP_SUB_ID ||
@@ -214,6 +215,7 @@ class AudioFxRepository(context: Context) {
         put("volumePercent", reverb.volumePercent.toDouble())
         put("distancePercent", reverb.distancePercent.toDouble())
         put("spreadPercent", reverb.spreadPercent.toDouble())
+        put("algorithmId", reverb.algorithmId.coerceIn(0, PlayFiReverbAlgorithm.entries.lastIndex))
     }
 
     private fun decodeReverb(reverbJson: JSONObject): ReverbState = ReverbState(
@@ -224,6 +226,8 @@ class AudioFxRepository(context: Context) {
             .toFloat().coerceIn(ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT),
         spreadPercent = reverbJson.optDouble("spreadPercent", ReverbState.DEFAULT_SPREAD_PERCENT.toDouble())
             .toFloat().coerceIn(ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT),
+        algorithmId = reverbJson.optInt("algorithmId", ReverbState.DEFAULT_ALGORITHM_ID)
+            .coerceIn(0, PlayFiReverbAlgorithm.entries.lastIndex),
     )
 
     private fun encodeSub(sub: SubState): JSONObject = JSONObject().apply {

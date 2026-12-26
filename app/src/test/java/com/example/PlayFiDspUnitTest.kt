@@ -106,9 +106,9 @@ class PlayFiDspUnitTest {
 
         assertEquals(BuiltInPresets.FLAT_ID, audio.selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_ID, video.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, speaker.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, speaker.selectedPresetId)
         assertEquals(audio.equalizer, video.equalizer)
-        assertEquals(video.equalizer, speaker.equalizer)
+        assertNotEquals(video.equalizer, speaker.equalizer)
 
         val mutatedEq = audio.copy(equalizer = audio.equalizer.copy(gainDb = 6f))
         assertNotEquals(audio.equalizer, mutatedEq.equalizer)

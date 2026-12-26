@@ -89,13 +89,24 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     init {
         val initial = _uiState.value
         PlayFiPlaybackController.ensureInitialized(application.applicationContext, initial.mediaItems)
-        PlayFiPlaybackController.applyAudioFxConfig(initial.audioFxConfig)
+        val initialDest = if (
+            PlayFiPlaybackController.inbuiltSpeakerActive.value &&
+            initial.activeAudioFxDestination == AudioFxDestination.AUDIO
+        ) {
+            AudioFxDestination.SPEAKER
+        } else {
+            initial.activeAudioFxDestination
+        }
+        val initialAudioFxCfg = initial.destinationConfigs[initialDest]
+            ?: BuiltInPresets.defaultConfigFor(initialDest)
+        PlayFiPlaybackController.applyAudioFxConfig(initialAudioFxCfg)
         // Reconnect UI state immediately to any active background playback session
         val snap = PlayFiPlaybackController.state.value
         _uiState.update { state ->
             state.copy(
                 currentAudioId = snap.currentAudioId,
                 activeVideoOverlayId = snap.activeVideoOverlayId,
+                activeAudioFxDestination = initialDest,
                 isPlaying = snap.isPlaying,
                 positionSeconds = snap.positionSeconds,
                 queueIds = snap.queueIds,
@@ -104,6 +115,31 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 playbackDirection = snap.playbackDirection,
                 playbackSpeed = snap.playbackSpeed,
             )
+        }
+        var lastObservedSpeakerActive = PlayFiPlaybackController.inbuiltSpeakerActive.value
+        viewModelScope.launch {
+            PlayFiPlaybackController.inbuiltSpeakerActive.collect { speakerActive ->
+                if (speakerActive == lastObservedSpeakerActive) return@collect
+                lastObservedSpeakerActive = speakerActive
+                val current = _uiState.value
+                if (current.activeVideoOverlayId != null || current.activeAudioFxDestination == AudioFxDestination.VIDEO) {
+                    return@collect
+                }
+                if (speakerActive) {
+                    val speakerCfg = current.destinationConfigs[AudioFxDestination.SPEAKER]
+                        ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
+                    PlayFiPlaybackController.applyAudioFxConfig(speakerCfg)
+                    _uiState.update { it.copy(activeAudioFxDestination = AudioFxDestination.SPEAKER) }
+                } else if (
+                    current.activeAudioFxDestination == AudioFxDestination.SPEAKER &&
+                    PlayFiPlaybackController.headphonesConnected.value
+                ) {
+                    val audioCfg = current.destinationConfigs[AudioFxDestination.AUDIO]
+                        ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
+                    PlayFiPlaybackController.applyAudioFxConfig(audioCfg)
+                    _uiState.update { it.copy(activeAudioFxDestination = AudioFxDestination.AUDIO) }
+                }
+            }
         }
         viewModelScope.launch {
             PlayFiPlaybackController.state.collect { playback ->
@@ -509,10 +545,15 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 startPositionMsOverride = startMs,
             )
         } else {
-            val restoreDest = previousAudioFxDestination ?: if (_uiState.value.activeAudioFxDestination == AudioFxDestination.VIDEO) {
-                AudioFxDestination.AUDIO
-            } else {
-                _uiState.value.activeAudioFxDestination
+            val isSpeakerActive = PlayFiPlaybackController.inbuiltSpeakerActive.value
+            val prevDest = previousAudioFxDestination
+            val restoreDest = when {
+                isSpeakerActive -> AudioFxDestination.SPEAKER
+                prevDest != null && prevDest != AudioFxDestination.VIDEO -> prevDest
+                _uiState.value.activeAudioFxDestination == AudioFxDestination.VIDEO -> AudioFxDestination.AUDIO
+                _uiState.value.activeAudioFxDestination == AudioFxDestination.SPEAKER &&
+                    PlayFiPlaybackController.headphonesConnected.value -> AudioFxDestination.AUDIO
+                else -> _uiState.value.activeAudioFxDestination
             }
             previousAudioFxDestination = null
             val audioCfg = _uiState.value.destinationConfigs[restoreDest]
@@ -562,10 +603,13 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeVideoOverlay() {
-        val restoreDest = previousAudioFxDestination ?: if (_uiState.value.activeAudioFxDestination == AudioFxDestination.VIDEO) {
-            AudioFxDestination.AUDIO
-        } else {
-            _uiState.value.activeAudioFxDestination
+        val isSpeakerActive = PlayFiPlaybackController.inbuiltSpeakerActive.value
+        val prevDest = previousAudioFxDestination
+        val restoreDest = when {
+            isSpeakerActive -> AudioFxDestination.SPEAKER
+            prevDest != null && prevDest != AudioFxDestination.VIDEO -> prevDest
+            _uiState.value.activeAudioFxDestination == AudioFxDestination.VIDEO -> AudioFxDestination.AUDIO
+            else -> _uiState.value.activeAudioFxDestination
         }
         previousAudioFxDestination = null
         val restoreCfg = _uiState.value.destinationConfigs[restoreDest]
@@ -947,14 +991,19 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 isInAudioContext && current.activeAudioFxDestination == AudioFxDestination.VIDEO -> {
-                    val audioCfg = current.destinationConfigs[AudioFxDestination.AUDIO]
-                        ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
+                    val targetDest = if (PlayFiPlaybackController.inbuiltSpeakerActive.value) {
+                        AudioFxDestination.SPEAKER
+                    } else {
+                        AudioFxDestination.AUDIO
+                    }
+                    val targetCfg = current.destinationConfigs[targetDest]
+                        ?: BuiltInPresets.defaultConfigFor(targetDest)
                     previousAudioFxDestination = null
-                    audioFxRepository.saveActiveDestination(AudioFxDestination.AUDIO)
-                    PlayFiPlaybackController.applyAudioFxConfig(audioCfg)
+                    audioFxRepository.saveActiveDestination(targetDest)
+                    PlayFiPlaybackController.applyAudioFxConfig(targetCfg)
                     _uiState.update {
                         it.copy(
-                            activeAudioFxDestination = AudioFxDestination.AUDIO,
+                            activeAudioFxDestination = targetDest,
                             isAudioFxScreenVisible = true,
                         )
                     }
@@ -1005,6 +1054,10 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (preset.videoOnly && state.activeAudioFxDestination != AudioFxDestination.VIDEO) {
             _uiState.update { it.copy(statusMessage = "\"${preset.name}\" is for video playback only") }
+            return
+        }
+        if (preset.speakerOnly && state.activeAudioFxDestination != AudioFxDestination.SPEAKER) {
+            _uiState.update { it.copy(statusMessage = "\"${preset.name}\" is for inbuilt speaker only") }
             return
         }
         mutateActiveConfig { cfg ->
@@ -1123,6 +1176,13 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleReverbEnabled() {
         mutateActiveConfig { cfg ->
             cfg.copy(reverb = cfg.reverb.copy(enabled = !cfg.reverb.enabled))
+        }
+    }
+
+    fun selectReverbAlgorithm(algorithmId: Int) {
+        val clamped = algorithmId.coerceIn(0, com.example.audio.PlayFiReverbAlgorithm.entries.lastIndex)
+        mutateActiveConfig { cfg ->
+            cfg.copy(reverb = cfg.reverb.copy(algorithmId = clamped))
         }
     }
 
@@ -1373,11 +1433,13 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 presetId == BuiltInPresets.EXTREME_DEEP_SUB_REVERB_ID ||
                 presetId == BuiltInPresets.DREAM_NIGHT_ID ||
                 presetId == BuiltInPresets.DEVOTIONAL_ID ||
-                presetId == BuiltInPresets.DEVOTIONAL_REVERB_ID
+                presetId == BuiltInPresets.DEVOTIONAL_REVERB_ID ||
+                presetId == BuiltInPresets.MONO_SPEAKER_ID
             )
         val disallowedOnAudio = destination == AudioFxDestination.AUDIO && (
             presetId == BuiltInPresets.MOVIE_ID ||
-                presetId == BuiltInPresets.MOVIE_MINIMAL_REVERB_ID
+                presetId == BuiltInPresets.MOVIE_MINIMAL_REVERB_ID ||
+                presetId == BuiltInPresets.MONO_SPEAKER_ID
             )
         val disallowedOnSpeaker = destination == AudioFxDestination.SPEAKER && (
             presetId == BuiltInPresets.FLAT_SUB_ID ||

@@ -61,7 +61,7 @@ class StandardReverbSubPresetTest {
     @Test
     fun builtInPresetOrderAndExactStandardReverbSubSettings() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("Normal", list[0].name)
         assertEquals("normal_reverb", list[1].id)
@@ -297,7 +297,7 @@ class StandardReverbSubPresetTest {
             .commit()
         val repo = AudioFxRepository(app)
         assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
     }
 
     @Test

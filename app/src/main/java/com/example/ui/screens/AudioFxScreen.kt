@@ -147,6 +147,7 @@ fun AudioFxScreen(
     onUpdateEqBand: (Int, Float) -> Unit,
     onSelectElement: (AudioFxElement) -> Unit,
     onToggleReverb: () -> Unit = {},
+    onSelectReverbAlgorithm: (Int) -> Unit = {},
     onUpdateReverbVolume: (Float) -> Unit = {},
     onUpdateReverbDistance: (Float) -> Unit = {},
     onUpdateReverbSpread: (Float) -> Unit = {},
@@ -632,6 +633,7 @@ fun AudioFxScreen(
                     state = config.reverb,
                     masterEnabled = config.masterEnabled,
                     onToggleEnabled = onToggleReverb,
+                    onSelectAlgorithm = onSelectReverbAlgorithm,
                     onVolumeChange = onUpdateReverbVolume,
                     onDistanceChange = onUpdateReverbDistance,
                     onSpreadChange = onUpdateReverbSpread,
@@ -863,11 +865,14 @@ private fun ReverbControlsSection(
     state: ReverbState,
     masterEnabled: Boolean,
     onToggleEnabled: () -> Unit,
+    onSelectAlgorithm: (Int) -> Unit,
     onVolumeChange: (Float) -> Unit,
     onDistanceChange: (Float) -> Unit,
     onSpreadChange: (Float) -> Unit,
 ) {
     val active = masterEnabled && state.enabled
+    val selectedAlgorithm = com.example.audio.PlayFiReverbAlgorithm.fromId(state.algorithmId)
+    val algorithms = com.example.audio.PlayFiReverbAlgorithm.entries
 
     Row(
         modifier = Modifier
@@ -892,6 +897,81 @@ private fun ReverbControlsSection(
             modifier = Modifier.testTag("reverb_toggle_switch"),
         )
     }
+
+    Spacer(modifier = Modifier.height(2.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.audio_fx_reverb_preset),
+            style = MaterialTheme.typography.labelLarge.copy(color = TextSecondary),
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "${selectedAlgorithm.roomSizePercent.roundToInt()}% · ${String.format(java.util.Locale.US, "%.2f", selectedAlgorithm.decaySeconds)}s · ${selectedAlgorithm.dampingPercent.roundToInt()}%",
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = if (active) TextPrimary else TextSecondary,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 1,
+        )
+    }
+    Spacer(modifier = Modifier.height(4.dp))
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        algorithms.chunked(3).forEach { rowAlgos ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowAlgos.forEach { algo ->
+                    val selected = algo.id == selectedAlgorithm.id
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(enabled = masterEnabled) { onSelectAlgorithm(algo.id) }
+                            .testTag("reverb_algorithm_${algo.id}"),
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selected && active) PlayFiBlue else Color(0x55040A16),
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                selected && active -> Color(0xAAFFFFFF)
+                                selected -> TextSecondary
+                                else -> SubtleDivider
+                            },
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = algo.displayName,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = if (active || selected) TextPrimary else TextSecondary,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    fontSize = 11.sp,
+                                ),
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Spacer(modifier = Modifier.height(4.dp))
 
     AudioFxParamSlider(
         label = stringResource(R.string.audio_fx_reverb_volume),
@@ -1383,6 +1463,7 @@ fun AudioFxSaveDialog(
                 activePreset?.saveForAllDestinations == true -> AudioFxDestination.entries.toSet()
                 activePreset?.saveForAudioAndVideo == true -> setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO)
                 activePreset?.videoOnly == true -> setOf(AudioFxDestination.VIDEO)
+                activePreset?.speakerOnly == true -> setOf(AudioFxDestination.SPEAKER)
                 else -> setOf(activeDestination)
             },
         )

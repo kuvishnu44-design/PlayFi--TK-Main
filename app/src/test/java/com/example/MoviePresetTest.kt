@@ -64,7 +64,7 @@ class MoviePresetTest {
     @Test
     fun moviePresetMatchesExactParametersAndVideoOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(15, list.size)
+        assertEquals(16, list.size)
         assertEquals("movie", list[11].id)
         assertEquals("Movie", list[11].name)
 
@@ -160,7 +160,7 @@ class MoviePresetTest {
 
         // Audio and Speaker remain unaffected
         assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
 
         // Repository preserves Movie only for Video and rejects it for Audio and Speaker
         val repo = AudioFxRepository(app)
@@ -169,7 +169,7 @@ class MoviePresetTest {
         repo.saveConfig(AudioFxDestination.SPEAKER, videoCfg)
         assertEquals(BuiltInPresets.MOVIE_ID, repo.loadConfig(AudioFxDestination.VIDEO).selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.AUDIO).selectedPresetId)
-        assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
     }
 
     @Test

@@ -52,6 +52,7 @@
     <string name="audio_fx_loudness">Loudness</string>
     <string name="audio_fx_reset">Reset</string>
     <string name="audio_fx_reverb_mechanism">Reverb Mechanism</string>
+    <string name="audio_fx_reverb_preset">Reverb Space</string>
     <string name="audio_fx_reverb_volume">Volume</string>
     <string name="audio_fx_reverb_distance">Distance</string>
     <string name="audio_fx_reverb_spread">Spread</string>
