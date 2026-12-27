@@ -32,8 +32,9 @@ import kotlin.math.tan
  *       (0 .. +24 dB) plus pure linear Subwoofer Volume gain (0 .. +24 dB) applied directly to
  *       the isolated sub-bass rail (ZERO subtraction, ZERO waveshaping, ZERO harmonics).
  *  2. Equalizer branch: Pre-Gain + 10-band Cytomic TPT SVF peaking filters (42 Hz .. 16 kHz,
- *     range -20 .. +20 dB) with focused Q (2.2) on 42 Hz & 64 Hz so deep bass bands stay tight
- *     and never smear into mid-bass, evaluated on the EXACT same phase-aligned base as Subwoofer.
+ *     range -20 .. +20 dB) with controlled per-band Q (4.5 at 42 Hz, 5.0 at 64 Hz, 2.0 across
+ *     128 Hz .. 16 kHz) so 42 Hz & 64 Hz stay isolated from each other and never bleed into mid-bass,
+ *     evaluated on the EXACT same phase-aligned base as Subwoofer.
  *  3. Treble branch: 5.5 kHz TPT SVF high-shelf delta (0 .. +24 dB).
  *  4. Split-band Lookahead Hold-Release Anti-Pumping Limiter (LR8 @ 115 Hz, 2 ms lookahead,
  *     60 ms hold > 32 Hz period, 280 ms release, constant latency delay across toggles):
@@ -207,6 +208,8 @@ class PlayFiDspProcessor(
     private var eqBoostInBus = false
     private var reverbWasActiveInEngine = false
     private var smoothSplitMix = 0f
+    private var consecutiveSilentFrames = 0
+    private val silentEqResetFrames: Int = (sampleRate * 0.08f).toInt().coerceAtLeast(1024)
     private val pendingReset = AtomicBoolean(false)
     private var lastAppliedReverbState: ReverbState? = null
     private var lastAppliedMasterEnabled: Boolean = true
@@ -272,6 +275,7 @@ class PlayFiDspProcessor(
         coeffRampRemaining = 0
         subRampRemaining = 0
         subVolLinDelta = 0f
+        consecutiveSilentFrames = 0
     }
 
     private fun snapSmoothingTo(cfg: AudioFxConfig) {
@@ -714,16 +718,20 @@ class PlayFiDspProcessor(
         val workBL = dspWorkBL; val workBR = dspWorkBR
 
         var idx = sampleOffset
+        var chunkPeak = 0.0
         for (i in 0 until frameCount) {
             val rawL = interleavedStereo[idx]
             val rawR = interleavedStereo[idx + 1]
             val dL = if (rawL.isFinite()) rawL.toDouble() else 0.0
             val dR = if (rawR.isFinite()) rawR.toDouble() else 0.0
+            val aL = abs(dL); if (aL > chunkPeak) chunkPeak = aL
+            val aR = abs(dR); if (aR > chunkPeak) chunkPeak = aR
             dryLBuf[i] = dL; dryRBuf[i] = dR
             workAL[i] = dL; workAR[i] = dR
             workBL[i] = dL; workBR[i] = dR
             idx += 2
         }
+        consecutiveSilentFrames = if (chunkPeak < 1e-6) consecutiveSilentFrames + frameCount else 0
 
         // 1. Register-hoisted LR20 crossover @ 51.5 Hz (fixed constants — never depends on Sub sliders)
         smoothSubMix = 1f
@@ -910,6 +918,7 @@ class PlayFiDspProcessor(
         var maxEqMixInBlock = smoothEqMix
         var maxTrebleMixInBlock = smoothTrebleMix
         var maxSplitMixInBlock = smoothSplitMix
+        var chunkPeak = 0.0
         for (i in 0 until frameCount) {
             smoothMasterMix += (masterTarget - smoothMasterMix) * sA
             smoothEqMix += (eqMixTarget - smoothEqMix) * sA
@@ -941,10 +950,15 @@ class PlayFiDspProcessor(
 
             val rawL = interleavedStereo[idx]
             val rawR = interleavedStereo[idx + 1]
-            dryLBuf[i] = if (rawL.isFinite()) rawL.toDouble() else 0.0
-            dryRBuf[i] = if (rawR.isFinite()) rawR.toDouble() else 0.0
+            val dL = if (rawL.isFinite()) rawL.toDouble() else 0.0
+            val dR = if (rawR.isFinite()) rawR.toDouble() else 0.0
+            val aL = abs(dL); if (aL > chunkPeak) chunkPeak = aL
+            val aR = abs(dR); if (aR > chunkPeak) chunkPeak = aR
+            dryLBuf[i] = dL
+            dryRBuf[i] = dR
             idx += 2
         }
+        consecutiveSilentFrames = if (chunkPeak < 1e-6) consecutiveSilentFrames + frameCount else 0
 
         // 1. Register-hoisted LR20 Sub Crossover @ 51.5 Hz (fixed constants — never ramps)
         val subAnyActive = maxSubMixInBlock > 0.0005f
@@ -1499,11 +1513,19 @@ class PlayFiDspProcessor(
                 workCR.fill(0.0, 0, frameCount)
                 workDL.fill(0.0, 0, frameCount)
                 workDR.fill(0.0, 0, frameCount)
-                var maxAbs = 0.0
-                for (s in boostSplitLpRail) maxAbs += s.stateMagnitude()
-                for (s in boostSplitHpRail) maxAbs += s.stateMagnitude()
-                if (maxAbs < 1e-12 && lb.isBoostTrackerSettled() && hd.isBoostTrackerSettled()) {
-                    resetBoostSplitFilters()
+                if (boostSplitWasActive) {
+                    val bLp = boostSplitLpRail
+                    val bHp = boostSplitHpRail
+                    for (s in 0 until 4) {
+                        bLp[s].processLowPassBlock(workCL, workCR, frameCount)
+                        bHp[s].processHighPassBlock(workDL, workDR, frameCount)
+                    }
+                    var maxAbs = 0.0
+                    for (s in bLp) maxAbs += s.stateMagnitude()
+                    for (s in bHp) maxAbs += s.stateMagnitude()
+                    if (maxAbs < 1e-12 && lb.isBoostTrackerSettled() && hd.isBoostTrackerSettled()) {
+                        resetBoostSplitFilters()
+                    }
                 }
             }
 
@@ -1724,12 +1746,15 @@ class PlayFiDspProcessor(
         val workBL = dspWorkBL; val workBR = dspWorkBR
 
         var idx = sampleOffset
+        var chunkPeak = 0.0
         if (subActive || eqActive || trebleActive) {
             for (i in 0 until frameCount) {
                 val rawL = interleavedStereo[idx]
                 val rawR = interleavedStereo[idx + 1]
                 val dL = if (rawL.isFinite()) rawL.toDouble() else 0.0
                 val dR = if (rawR.isFinite()) rawR.toDouble() else 0.0
+                val aL = abs(dL); if (aL > chunkPeak) chunkPeak = aL
+                val aR = abs(dR); if (aR > chunkPeak) chunkPeak = aR
                 dryLBuf[i] = dL; dryRBuf[i] = dR
                 baseLBuf[i] = dL; baseRBuf[i] = dR
                 busLBuf[i] = dL; busRBuf[i] = dR
@@ -1739,11 +1764,16 @@ class PlayFiDspProcessor(
             for (i in 0 until frameCount) {
                 val rawL = interleavedStereo[idx]
                 val rawR = interleavedStereo[idx + 1]
-                busLBuf[i] = if (rawL.isFinite()) rawL.toDouble() else 0.0
-                busRBuf[i] = if (rawR.isFinite()) rawR.toDouble() else 0.0
+                val dL = if (rawL.isFinite()) rawL.toDouble() else 0.0
+                val dR = if (rawR.isFinite()) rawR.toDouble() else 0.0
+                val aL = abs(dL); if (aL > chunkPeak) chunkPeak = aL
+                val aR = abs(dR); if (aR > chunkPeak) chunkPeak = aR
+                busLBuf[i] = dL
+                busRBuf[i] = dR
                 idx += 2
             }
         }
+        consecutiveSilentFrames = if (chunkPeak < 1e-6) consecutiveSilentFrames + frameCount else 0
 
         // 1. SUBWOOFER BRANCH (strictly 32–52 Hz, phase-exact LR20 crossover @ 51.5 Hz)
         if (smoothSubMix >= 0.9995f) {
@@ -1825,9 +1855,12 @@ class PlayFiDspProcessor(
             var write = 0
             var cutWrite = 0
             var boostWrite = 0
+            val silentFlushReady = !subBoostWasActive && consecutiveSilentFrames >= silentEqResetFrames
             for (b in 0 until EqualizerState.BAND_COUNT) {
                 val band = eqBands[b]
-                if (appliedEqDb[b] == 0f && !band.isRamping() && eqBandWasActive[b] && band.isNearlySilent()) {
+                if (appliedEqDb[b] == 0f && !band.isRamping() && eqBandWasActive[b] &&
+                    (band.isNearlySilent() || silentFlushReady)
+                ) {
                     band.reset()
                     eqBandWasActive[b] = false
                     eqBandIsBoostMode[b] = false
@@ -1920,7 +1953,7 @@ class PlayFiDspProcessor(
         for (b in 0 until EqualizerState.BAND_COUNT) {
             val g = if (abs(smoothEqDb[b]) <= 0.002f) 0f else smoothEqDb[b]
             if (force || abs(g - appliedEqDb[b]) > 0.002f || (g == 0f && appliedEqDb[b] != 0f)) {
-                val q = if (b <= 1) EQ_LOW_BAND_Q else EQ_BAND_Q
+                val q = EQ_BAND_QS[b]
                 if (force || rampSamples <= 0) {
                     eqBands[b].setBellPrecomputed(eqBandG[b], q, g.toDouble())
                 } else {
@@ -1928,7 +1961,10 @@ class PlayFiDspProcessor(
                 }
                 appliedEqDb[b] = g
             }
-            if (g == 0f && eqBandWasActive[b] && eqBands[b].isNearlySilent()) {
+            val silentFlushReady = !subBoostWasActive && consecutiveSilentFrames >= silentEqResetFrames
+            if (g == 0f && !eqBands[b].isRamping() && eqBandWasActive[b] &&
+                (eqBands[b].isNearlySilent() || silentFlushReady)
+            ) {
                 // Only clear state once decayed to silence so live 0 dB crossings never pop
                 eqBands[b].reset()
                 eqBandWasActive[b] = false
@@ -2005,8 +2041,21 @@ class PlayFiDspProcessor(
         private const val FILTER_SETTLE_DB = 0.005f
         private const val LN10_OVER_20 = 0.11512925464970229
         private const val BUTTERWORTH_Q = 0.7071067811865476
-        private const val EQ_BAND_Q = 1.4142135623730951
-        private const val EQ_LOW_BAND_Q = 2.2 // Tighter focus for 42 Hz & 64 Hz EQ bands (less mid-bass bleed)
+        private const val EQ_BAND_Q = 2.0
+        private const val EQ_42HZ_BAND_Q = 4.5
+        private const val EQ_64HZ_BAND_Q = 5.0
+        private val EQ_BAND_QS = doubleArrayOf(
+            EQ_42HZ_BAND_Q, // 42 Hz: isolated low-frequency control, negligible mid-bass skirt
+            EQ_64HZ_BAND_Q, // 64 Hz: isolated from 42 Hz and 80-160 Hz mid-bass
+            EQ_BAND_Q,      // 128 Hz
+            EQ_BAND_Q,      // 256 Hz
+            EQ_BAND_Q,      // 512 Hz
+            EQ_BAND_Q,      // 1 kHz
+            EQ_BAND_Q,      // 2 kHz
+            EQ_BAND_Q,      // 4 kHz
+            EQ_BAND_Q,      // 8 kHz
+            EQ_BAND_Q,      // 16 kHz
+        )
 
         // 4th-order Butterworth section Q values: 1 / (2 * cos((2k + 1) * pi / 8))
         private val BUTTERWORTH_4_QS = doubleArrayOf(

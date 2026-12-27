@@ -841,7 +841,8 @@ class PlayFiDspUnitTest {
                         val l = buf[i * 2]
                         assertTrue("EQ band $b output must be finite", l.isFinite())
                         assertTrue("EQ band $b must not clip ($l)", abs(l) <= 1.0f)
-                        maxStep = maxOf(maxStep, abs(l - prev))
+                        val d = abs(l - prev)
+                        if (d > maxStep) maxStep = d
                         prev = l
                     }
                 } else {

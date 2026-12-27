@@ -507,10 +507,10 @@ class PlayFiSessionAudioFx {
     companion object {
         private const val MIN_FX_IPC_INTERVAL_MS = 33L
 
-        // Upper cutoff frequencies for PlayFi's 10 EQ bands (42 .. 16000 Hz);
-        // 64 Hz upper cutoff tightened to 80 Hz to prevent mid-bass smearing.
+        // Upper cutoff frequencies for PlayFi's 10 EQ bands (42 .. 16000 Hz):
+        // 42/64 boundary = sqrt(42*64) = 51.85 Hz; 64 Hz upper = 79.0 Hz (center = sqrt(51.85*79) = 64.0 Hz, < 80 Hz mid-bass).
         private val PRE_EQ_UPPER_CUTOFFS_HZ = floatArrayOf(
-            52f, 80f, 181f, 362f, 715.5f, 1414f, 2828f, 5657f, 11314f, 20000f,
+            51.85f, 79f, 181f, 362f, 715.5f, 1414f, 2828f, 5657f, 11314f, 20000f,
         )
     }
 }

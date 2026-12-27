@@ -295,4 +295,206 @@ class EqualizerAccuracyAndStabilityTest {
         assertTrue("Clipped during live sweep: peak=$peak", peak <= 1.0f)
         assertTrue("Discontinuity during live sweep: maxJump=$maxJump", maxJump < 0.25f)
     }
+
+    private fun measureToneGainDb(
+        freqHz: Double,
+        cfg: AudioFxConfig,
+        dryCfg: AudioFxConfig,
+        amp: Double = 0.08,
+        sampleRate: Double = sr,
+    ): Double {
+        fun settledRms(c: AudioFxConfig): Double {
+            val proc = PlayFiDspProcessor(sampleRate.toFloat()).apply { applyConfig(c) }
+            val frames = 512
+            val buf = FloatArray(frames * 2)
+            // Longer warmup at low frequencies so IIR tails settle to steady-state
+            val warmupBlocks = if (freqHz < 150.0) 55 else 18
+            val measureBlocks = if (freqHz < 150.0) 30 else 12
+            var sumSq = 0.0
+            var count = 0
+            for (b in 0 until warmupBlocks + measureBlocks) {
+                for (i in 0 until frames) {
+                    val n = b * frames + i
+                    val s = (amp * sin(2.0 * PI * freqHz * n / sampleRate)).toFloat()
+                    buf[i * 2] = s
+                    buf[i * 2 + 1] = s
+                }
+                proc.processBlock(buf, frames)
+                if (b >= warmupBlocks) {
+                    for (i in 0 until frames) {
+                        val y = buf[i * 2].toDouble()
+                        sumSq += y * y
+                        count++
+                    }
+                }
+            }
+            return sqrt(sumSq / count)
+        }
+        return db(settledRms(cfg) / settledRms(dryCfg))
+    }
+
+    @Test
+    fun allTenBandsMatchUiFrequenciesWithExactPeaksNotchesQAndLowMidBassLeakage() {
+        val base = flatEqConfig()
+        val expectedLabels = listOf("GAIN", "42Hz", "64Hz", "128Hz", "256Hz", "512Hz", "1KHz", "2KHz", "4KHz", "8KHz", "16KHz")
+        val expectedFreqs = floatArrayOf(42f, 64f, 128f, 256f, 512f, 1000f, 2000f, 4000f, 8000f, 16000f)
+        assertEquals(expectedLabels, EqualizerState.COLUMN_LABELS)
+        assertEquals(expectedFreqs.toList(), EqualizerState.BAND_FREQUENCIES_HZ.toList())
+
+        println("=== FULL 10-BAND FREQUENCY SWEEP & Q / BANDWIDTH REPORT (48 kHz) ===")
+        val levels = listOf(-20f, -10f, 0f, 10f, 20f)
+
+        for (b in expectedFreqs.indices) {
+            val f0 = expectedFreqs[b].toDouble()
+            // Build fine logarithmic + exact-center sweep around [0.45*f0 .. 2.2*f0] clamped to [20..20000]
+            val sweepFreqs = sortedSetOf<Double>().apply {
+                for (k in -18..18) {
+                    val f = (f0 * Math.pow(2.0, k / 18.0)).coerceIn(20.0, 20_000.0)
+                    add(f)
+                }
+                add(f0)
+                if (b > 0) add(expectedFreqs[b - 1].toDouble())
+                if (b < expectedFreqs.lastIndex) add(expectedFreqs[b + 1].toDouble())
+            }.toList()
+
+            val bands20 = MutableList(10) { 0f }.apply { this[b] = 20f }
+            val bandsM20 = MutableList(10) { 0f }.apply { this[b] = -20f }
+            val cfg20 = base.copy(equalizer = base.equalizer.copy(bandsDb = bands20))
+            val cfgM20 = base.copy(equalizer = base.equalizer.copy(bandsDb = bandsM20))
+
+            var peakFreq = f0
+            var peakDb = Double.NEGATIVE_INFINITY
+            var notchFreq = f0
+            var notchDb = Double.POSITIVE_INFINITY
+
+            val curve20 = sweepFreqs.map { f ->
+                val g = measureToneGainDb(f, cfg20, base, amp = 0.08)
+                if (g > peakDb) {
+                    peakDb = g
+                    peakFreq = f
+                }
+                f to g
+            }
+            for (f in sweepFreqs) {
+                val g = measureToneGainDb(f, cfgM20, base, amp = 0.08)
+                if (g < notchDb) {
+                    notchDb = g
+                    notchFreq = f
+                }
+            }
+
+            // Estimate half-gain (+10 dB on +20 dB) bandwidth and effective Q via linear interpolation on log(f)
+            val halfTarget = peakDb * 0.5
+            var fLowHalf = Double.NaN
+            var fHighHalf = Double.NaN
+            for (idx in 0 until curve20.lastIndex) {
+                val (f1, g1) = curve20[idx]
+                val (f2, g2) = curve20[idx + 1]
+                if (f1 <= f0 && f2 <= f0 && g1 <= halfTarget && g2 >= halfTarget) {
+                    val t = (halfTarget - g1) / (g2 - g1).coerceAtLeast(1e-9)
+                    fLowHalf = f1 + (f2 - f1) * t
+                }
+                if (f1 >= f0 && f2 >= f0 && g1 >= halfTarget && g2 <= halfTarget) {
+                    val t = (g1 - halfTarget) / (g1 - g2).coerceAtLeast(1e-9)
+                    fHighHalf = f1 + (f2 - f1) * t
+                }
+            }
+            val bwHz = if (fLowHalf.isFinite() && fHighHalf.isFinite()) fHighHalf - fLowHalf else Double.NaN
+            val measuredQ = if (bwHz.isFinite() && bwHz > 0.0) f0 / bwHz else Double.NaN
+
+            // Check -20, -10, 0, +10, +20 dB accuracy at exact center frequency
+            val levelResults = levels.map { lvl ->
+                val bandsL = MutableList(10) { 0f }.apply { this[b] = lvl }
+                val g = measureToneGainDb(f0, base.copy(equalizer = base.equalizer.copy(bandsDb = bandsL)), base, amp = 0.08)
+                assertEquals("Band $f0 Hz gain mismatch at $lvl dB", lvl.toDouble(), g, 0.35)
+                String.format("%+.0f:%+.2f", lvl, g)
+            }
+
+            // Check adjacent band bleed at +20 dB
+            val bleedPrev = if (b > 0) {
+                measureToneGainDb(expectedFreqs[b - 1].toDouble(), cfg20, base, amp = 0.08)
+            } else 0.0
+            val bleedNext = if (b < expectedFreqs.lastIndex) {
+                measureToneGainDb(expectedFreqs[b + 1].toDouble(), cfg20, base, amp = 0.08)
+            } else 0.0
+
+            println(
+                String.format(
+                    "Band %2d (%5.0f Hz) | peak@%7.1f Hz (%+6.2fdB) | notch@%7.1f Hz (%+6.2fdB) | BW=%7.1f Hz (Q=%.2f) | adj=[%+.2f, %+.2f] | %s",
+                    b,
+                    f0,
+                    peakFreq,
+                    peakDb,
+                    notchFreq,
+                    notchDb,
+                    bwHz,
+                    measuredQ,
+                    bleedPrev,
+                    bleedNext,
+                    levelResults.joinToString(" "),
+                ),
+            )
+
+            assertTrue("Peak frequency for $f0 Hz shifted ($peakFreq Hz)", abs(peakFreq - f0) / f0 < 0.025)
+            assertTrue("Notch frequency for $f0 Hz shifted ($notchFreq Hz)", abs(notchFreq - f0) / f0 < 0.025)
+            if (b == 0 || b == 1) {
+                assertTrue("Band $f0 Hz adjacent bleed too high (prev=$bleedPrev, next=$bleedNext)", bleedPrev < 2.5 && bleedNext < 2.5)
+                assertTrue("Band $f0 Hz Q must be tightly controlled (Q=$measuredQ)", measuredQ in 4.0..5.6)
+            } else {
+                assertTrue("Band $f0 Hz adjacent octave bleed too high (prev=$bleedPrev, next=$bleedNext)", bleedPrev < 3.6 && bleedNext < 3.6)
+            }
+        }
+    }
+
+    @Test
+    fun bands42HzAnd64HzEliminateMidBassLeakageAndKeepExactPeakEvenAtHighLevelAnd44k1() {
+        val base = flatEqConfig()
+        val cfg42 = base.copy(equalizer = base.equalizer.copy(bandsDb = List(10) { if (it == 0) 20f else 0f }))
+        val cfg64 = base.copy(equalizer = base.equalizer.copy(bandsDb = List(10) { if (it == 1) 20f else 0f }))
+        val cfgBoth = base.copy(equalizer = base.equalizer.copy(bandsDb = List(10) { if (it <= 1) 20f else 0f }))
+
+        println("=== 42 Hz & 64 Hz MID-BASS ISOLATION AT +20 dB (amp=0.08) ===")
+        val testFreqs = listOf(28.0, 32.0, 42.0, 52.0, 64.0, 80.0, 100.0, 128.0, 160.0, 256.0, 1000.0)
+        val map42 = mutableMapOf<Double, Double>()
+        val map64 = mutableMapOf<Double, Double>()
+        val mapBoth = mutableMapOf<Double, Double>()
+        for (f in testFreqs) {
+            val g42 = measureToneGainDb(f, cfg42, base, amp = 0.08)
+            val g64 = measureToneGainDb(f, cfg64, base, amp = 0.08)
+            val gBoth = measureToneGainDb(f, cfgBoth, base, amp = 0.08)
+            map42[f] = g42
+            map64[f] = g64
+            mapBoth[f] = gBoth
+            println(String.format("%5.0f Hz | 42Hz+20:%+6.2f | 64Hz+20:%+6.2f | Both+20:%+6.2f dB", f, g42, g64, gBoth))
+        }
+
+        // Strict mid-bass isolation (80-160 Hz) even at maximum +20 dB boost
+        assertTrue("42Hz +20dB must center at 42Hz (+20dB), got ${map42[42.0]}", map42[42.0]!! > 19.7)
+        assertTrue("42Hz +20dB must not bleed into 64Hz (${map42[64.0]} dB)", map42[64.0]!! < 2.5)
+        assertTrue("42Hz +20dB must stay <1.2 dB at 80Hz (${map42[80.0]} dB)", map42[80.0]!! < 1.2)
+        assertTrue("42Hz +20dB must stay <0.7 dB at 100Hz (${map42[100.0]} dB)", map42[100.0]!! < 0.7)
+        assertTrue("42Hz +20dB must stay <0.4 dB at 128-160Hz (${map42[128.0]} / ${map42[160.0]} dB)", map42[128.0]!! < 0.4 && map42[160.0]!! < 0.3)
+
+        assertTrue("64Hz +20dB must center at 64Hz (+20dB), got ${map64[64.0]}", map64[64.0]!! > 19.7)
+        assertTrue("64Hz +20dB must not interfere with 42Hz (${map64[42.0]} dB)", map64[42.0]!! < 2.2)
+        assertTrue("64Hz +20dB must drop sharply by 80Hz (${map64[80.0]} dB)", map64[80.0]!! < 4.8)
+        assertTrue("64Hz +20dB must stay <1.8 dB at 100Hz (${map64[100.0]} dB)", map64[100.0]!! < 1.8)
+        assertTrue("64Hz +20dB must stay <0.9 dB at 128Hz (${map64[128.0]} dB)", map64[128.0]!! < 0.9)
+        assertTrue("64Hz +20dB must stay <0.5 dB at 160Hz (${map64[160.0]} dB)", map64[160.0]!! < 0.5)
+
+        // Check louder playback sweep (amp=0.25) -> 42/64 Hz peaks remain strictly below 80-160 Hz mid-bass
+        val loud42At42 = measureToneGainDb(42.0, cfg42, base, amp = 0.25)
+        val loud42At100 = measureToneGainDb(100.0, cfg42, base, amp = 0.25)
+        val loud64At64 = measureToneGainDb(64.0, cfg64, base, amp = 0.25)
+        val loud64At100 = measureToneGainDb(100.0, cfg64, base, amp = 0.25)
+        assertTrue("Loud 42Hz +20dB must peak at 42Hz ($loud42At42) far above 100Hz ($loud42At100)", loud42At42 > loud42At100 + 10.0)
+        assertTrue("Loud 64Hz +20dB must peak at 64Hz ($loud64At64) far above 100Hz ($loud64At100)", loud64At64 > loud64At100 + 9.0)
+
+        // Check 44.1 kHz sample rate accuracy across 42 Hz, 64 Hz, 1 kHz, 16 kHz
+        for ((idx, freq) in listOf(0 to 42.0, 1 to 64.0, 5 to 1000.0, 9 to 16000.0)) {
+            val bands = MutableList(10) { 0f }.apply { this[idx] = 15f }
+            val g441 = measureToneGainDb(freq, base.copy(equalizer = base.equalizer.copy(bandsDb = bands)), base, amp = 0.08, sampleRate = 44_100.0)
+            assertEquals("44.1 kHz accuracy mismatch at $freq Hz", 15.0, g441, 0.35)
+        }
+    }
 }
