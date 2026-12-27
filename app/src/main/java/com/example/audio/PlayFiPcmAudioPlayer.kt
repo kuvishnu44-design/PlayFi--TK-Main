@@ -409,15 +409,17 @@ class PlayFiPcmAudioPlayer(
         val track: AudioTrack?
         val gen: Long
         val startVol: Float
+        val startedNow: Boolean
         synchronized(lock) {
             if (released || paused) return
             paused = true
             track = audioTrackRef
+            startedNow = trackStartedFlag
             gen = ++volumeRampGeneration
             startVol = currentTrackVolume
             lock.notifyAll()
         }
-        if (track != null && trackStartedFlag) {
+        if (track != null && startedNow) {
             // Smoothly ramp hardware output to silence BEFORE pausing so buffered PCM never pops or bursts
             PlayFiVolumeRampScheduler.scheduleRamp(
                 startGain = startVol,
@@ -979,8 +981,8 @@ class PlayFiPcmAudioPlayer(
                 }
                 if (released) break
 
-                // Rebuild AudioTrack immediately if HAL invalidated it while paused in background
-                if (needsTrackRebuild) {
+                // Rebuild AudioTrack immediately only when active (never fight AudioFlinger while paused by another app)
+                if (needsTrackRebuild && (!paused || (awaitingSyncedStart && prefillNotifiedGen != activeExecSeekGen))) {
                     needsTrackRebuild = false
                     val rebuilt = rebuildDeadTrack()
                     if (rebuilt == null) {
@@ -1421,12 +1423,25 @@ class PlayFiPcmAudioPlayer(
                                                 needed - written,
                                                 AudioTrack.WRITE_NON_BLOCKING,
                                             )
-                                        } catch (_: IllegalStateException) {
+                                        } catch (_: RuntimeException) {
                                             if (released || hasPendingSeek) break
                                             AudioTrack.ERROR_DEAD_OBJECT
                                         }
+                                        val pausedForCaller = paused && (!awaitingSyncedStart || prefillNotifiedGen == activeExecSeekGen)
                                         if (res == AudioTrack.ERROR_DEAD_OBJECT) {
                                             zeroWriteStreak = 0
+                                            if (pausedForCaller) {
+                                                // Another app likely reclaimed the audio HAL during focus loss;
+                                                // defer track rebuild until PlayFi actually resumes.
+                                                synchronized(lock) {
+                                                    if (!released && !errored && !completed) {
+                                                        needsTrackRebuild = true
+                                                        trackStartedFlag = false
+                                                        currentTrackVolume = 0f
+                                                    }
+                                                }
+                                                break
+                                            }
                                             if (deadRetries < 3) {
                                                 deadRetries++
                                                 val rebuilt = rebuildDeadTrack() ?: break
@@ -1443,6 +1458,16 @@ class PlayFiPcmAudioPlayer(
                                         }
                                         if (res < 0) {
                                             zeroWriteStreak = 0
+                                            if (pausedForCaller) {
+                                                synchronized(lock) {
+                                                    if (!released && !errored && !completed) {
+                                                        needsTrackRebuild = true
+                                                        trackStartedFlag = false
+                                                        currentTrackVolume = 0f
+                                                    }
+                                                }
+                                                break
+                                            }
                                             writeErrors++
                                             try {
                                                 Thread.sleep(5L)
@@ -1537,6 +1562,16 @@ class PlayFiPcmAudioPlayer(
                                                     val state = runCatching { curTrack.state }.getOrDefault(AudioTrack.STATE_UNINITIALIZED)
                                                     val playState = runCatching { curTrack.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
                                                     if (state != AudioTrack.STATE_INITIALIZED) {
+                                                        if (paused) {
+                                                            synchronized(lock) {
+                                                                if (!released && !errored && !completed) {
+                                                                    needsTrackRebuild = true
+                                                                    trackStartedFlag = false
+                                                                    currentTrackVolume = 0f
+                                                                }
+                                                            }
+                                                            break
+                                                        }
                                                         if (deadRetries < 3) {
                                                             deadRetries++
                                                             zeroWriteStreak = 0
@@ -1584,6 +1619,10 @@ class PlayFiPcmAudioPlayer(
                                                             continue
                                                         }
                                                     } else if (zeroWriteStreak >= STUCK_ZERO_WRITE_LIMIT) {
+                                                        if (paused) {
+                                                            zeroWriteStreak = 0
+                                                            break
+                                                        }
                                                         val curHead = runCatching {
                                                             curTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
                                                         }.getOrDefault(zeroWriteRefHead)

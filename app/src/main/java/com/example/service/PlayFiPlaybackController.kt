@@ -209,9 +209,9 @@ object PlayFiPlaybackController {
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            handleAudioFocusChange(focusChange)
+            runCatching { handleAudioFocusChange(focusChange) }
         } else {
-            mainHandler.post { handleAudioFocusChange(focusChange) }
+            mainHandler.post { runCatching { handleAudioFocusChange(focusChange) } }
         }
     }
 
@@ -562,6 +562,7 @@ object PlayFiPlaybackController {
      *    NEVER terminate PlayFi or stop the session.
      */
     internal fun handleAudioFocusChange(focusChange: Int) {
+        var serviceActionToNotify: String? = null
         synchronized(playbackLock) {
             when (focusChange) {
                 AudioManager.AUDIOFOCUS_GAIN -> {
@@ -577,7 +578,10 @@ object PlayFiPlaybackController {
                         (hadDelayedPlay || (resumeOnFocusGain && snap.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT))
                     if (shouldAutoResume) {
                         resumeOnFocusGain = false
-                        resumePlayback(notifyService = snap.isAudioBackgroundPlayback, userInitiated = false)
+                        resumePlayback(notifyService = false, userInitiated = false)
+                        if (_state.value.isPlaying && snap.isAudioBackgroundPlayback) {
+                            serviceActionToNotify = PlayFiPlaybackService.ACTION_SYNC
+                        }
                     } else {
                         resumeOnFocusGain = false
                     }
@@ -609,23 +613,34 @@ object PlayFiPlaybackController {
                     hasAudioFocus = false
                     hasDelayedFocusRequest = false
                     resumeOnFocusGain = false
-                    if (_state.value.isDucked) {
-                        setDucking(false)
-                    }
                     val snap = _state.value
                     if (snap.isPlaying) {
+                        // Pause FIRST before clearing ducking so output never briefly spikes back to full volume
                         pausePlaybackInternal(
                             fromUserStop = false,
                             reason = PauseReason.AUDIO_FOCUS_PERMANENT,
                         )
-                    } else if (snap.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT ||
-                        snap.pauseReason == PauseReason.LIFECYCLE_BACKGROUND
-                    ) {
-                        // Upgrade transient/lifecycle pause to permanent loss so returning later does NOT auto-resume
-                        _state.update { it.copy(pauseReason = PauseReason.AUDIO_FOCUS_PERMANENT) }
-                        persistSession(synchronous = false)
+                        if (_state.value.isDucked) {
+                            setDucking(false)
+                        }
+                    } else {
+                        if (snap.isDucked) {
+                            setDucking(false)
+                        }
+                        if (snap.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT ||
+                            snap.pauseReason == PauseReason.LIFECYCLE_BACKGROUND
+                        ) {
+                            // Upgrade transient/lifecycle pause to permanent loss so returning later does NOT auto-resume
+                            _state.update { it.copy(pauseReason = PauseReason.AUDIO_FOCUS_PERMANENT) }
+                            persistSession(synchronous = false)
+                        }
                     }
                 }
+            }
+        }
+        serviceActionToNotify?.let { action ->
+            if (!Thread.holdsLock(playbackLock)) {
+                ensureServiceStarted(action)
             }
         }
     }
@@ -885,9 +900,9 @@ object PlayFiPlaybackController {
             } else {
                 stopEngineAndTicker(keepWarm = true)
             }
-            if (requestService && item.type == MediaType.AUDIO) {
-                ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
-            }
+        }
+        if (requestService && item.type == MediaType.AUDIO && !Thread.holdsLock(playbackLock)) {
+            ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
         }
     }
 
@@ -930,10 +945,10 @@ object PlayFiPlaybackController {
 
         if (fromUserStop) {
             fallbackRampGeneration++
-            releaseRealAudioPlayers()
-            audioEngine.stopAndReset()
-            abandonAudioFocus()
-            if (wasDucked) audioEngine.setDucking(false)
+            runCatching { releaseRealAudioPlayers() }
+            runCatching { audioEngine.stopAndReset() }
+            runCatching { abandonAudioFocus() }
+            if (wasDucked) runCatching { audioEngine.setDucking(false) }
         } else {
             runCatching { pcmAudioPlayer?.pause() }
             val mp = mediaPlayer
@@ -985,6 +1000,7 @@ object PlayFiPlaybackController {
     }
 
     fun resumePlayback(notifyService: Boolean = true, userInitiated: Boolean = true) {
+        var shouldNotifyService = false
         synchronized(playbackLock) {
             val s = _state.value
             val activeItem = s.activeMediaItem ?: return
@@ -1036,6 +1052,11 @@ object PlayFiPlaybackController {
             if (activeItem.type == MediaType.AUDIO) {
                 savedAudioPositionMs = resumePosMs
             }
+            if (s.isDucked) {
+                audioEngine.setDucking(false)
+                pcmAudioPlayer?.setDucking(false)
+                fallbackSessionFx.setDucking(false)
+            }
             val restartingAfterStop = s.isSessionStopped && activeItem.type == MediaType.AUDIO
             _state.update {
                 it.copy(
@@ -1046,13 +1067,20 @@ object PlayFiPlaybackController {
                     isPlaying = true,
                     isSessionStopped = false,
                     pauseReason = PauseReason.NONE,
+                    isDucked = false,
                 )
             }
             persistSession(synchronous = false)
             if (activeItem.type == MediaType.AUDIO && !activeItem.storageUri.isNullOrBlank()) {
                 val activePcm = pcmAudioPlayer
                 val mp = mediaPlayer
-                if (activePcm != null && pcmAudioUri == activeItem.storageUri && activePcm.isAlive && !activePcm.isReleased) {
+                if (activePcm != null &&
+                    pcmAudioUri == activeItem.storageUri &&
+                    activePcm.isAlive &&
+                    !activePcm.isReleased &&
+                    !activePcm.isErrored &&
+                    !activePcm.isCompleted
+                ) {
                     if (resumePosMs == 0L && s.positionMs >= maxDurMs && maxDurMs > 0L) {
                         activePcm.seekTo(0)
                     }
@@ -1089,9 +1117,11 @@ object PlayFiPlaybackController {
                 audioEngine.setPlaying(true)
             }
             startTicker()
-            if (notifyService && s.isAudioBackgroundPlayback) {
-                ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
-            }
+            val shouldNotify = notifyService && s.isAudioBackgroundPlayback
+            shouldNotifyService = shouldNotify
+        }
+        if (shouldNotifyService && !Thread.holdsLock(playbackLock)) {
+            ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
         }
     }
 
@@ -1168,18 +1198,18 @@ object PlayFiPlaybackController {
     }
 
     fun stopAndCloseSession() {
+        val ctxToStop: Context?
         synchronized(playbackLock) {
             pausePlayback(fromUserStop = true, reason = PauseReason.STOPPED)
-            appContext?.let { ctx ->
-                if (isServiceRunning) {
-                    try {
-                        val stopIntent = Intent(ctx, PlayFiPlaybackService::class.java).apply {
-                            action = PlayFiPlaybackService.ACTION_STOP
-                        }
-                        ctx.startService(stopIntent)
-                    } catch (_: Throwable) {
-                    }
+            ctxToStop = if (isServiceRunning) appContext else null
+        }
+        if (ctxToStop != null && !Thread.holdsLock(playbackLock)) {
+            try {
+                val stopIntent = Intent(ctxToStop, PlayFiPlaybackService::class.java).apply {
+                    action = PlayFiPlaybackService.ACTION_STOP
                 }
+                ctxToStop.startService(stopIntent)
+            } catch (_: Throwable) {
             }
         }
     }
@@ -1329,6 +1359,7 @@ object PlayFiPlaybackController {
     }
 
     fun nextTrack(notifyService: Boolean = true) {
+        var shouldNotifyService = false
         synchronized(playbackLock) {
             val s = _state.value
             if (s.activeVideoOverlayId != null) {
@@ -1347,14 +1378,19 @@ object PlayFiPlaybackController {
             playMedia(
                 item = nextItem,
                 startPositionSeconds = 0,
-                requestService = notifyService,
+                requestService = false,
                 playbackDirectionOverride = PlaybackDirection.FORWARD,
                 resetCycleAnchor = s.isSessionStopped,
             )
+            shouldNotifyService = notifyService
+        }
+        if (shouldNotifyService && !Thread.holdsLock(playbackLock)) {
+            ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
         }
     }
 
     fun previousTrack(notifyService: Boolean = true) {
+        var shouldNotifyService = false
         synchronized(playbackLock) {
             val s = _state.value
             if (s.activeVideoOverlayId != null) {
@@ -1373,10 +1409,14 @@ object PlayFiPlaybackController {
             playMedia(
                 item = prevItem,
                 startPositionSeconds = 0,
-                requestService = notifyService,
+                requestService = false,
                 playbackDirectionOverride = PlaybackDirection.REVERSE,
                 resetCycleAnchor = s.isSessionStopped,
             )
+            shouldNotifyService = notifyService
+        }
+        if (shouldNotifyService && !Thread.holdsLock(playbackLock)) {
+            ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
         }
     }
 
@@ -1893,6 +1933,7 @@ object PlayFiPlaybackController {
     }
 
     internal fun handleAudioTrackCompleted() {
+        var shouldNotifyService = false
         synchronized(playbackLock) {
             val s = _state.value
             if (s.activeVideoOverlayId != null) return
@@ -1904,42 +1945,48 @@ object PlayFiPlaybackController {
                     playMedia(
                         item = active,
                         startPositionSeconds = 0,
-                        requestService = true,
+                        requestService = false,
                         playbackDirectionOverride = direction,
                         resetCycleAnchor = false,
                     )
+                    shouldNotifyService = true
                 } else {
                     seekTo(0)
                 }
-                return
-            }
-
-            // Single-pass folder playback cycle: wraps seamlessly between first and last song
-            // in the chosen direction and stops only after every song in the folder has played once.
-            val order = activePlaybackOrder(s)
-            val currentIndex = order.indexOf(s.currentAudioId)
-            if (order.isNotEmpty() && currentIndex >= 0) {
-                val effectiveCycleStartId = s.cycleStartId
-                    .takeIf { it.isNotBlank() && it in order }
-                    ?: order[currentIndex]
-                val nextIndex = nextCycleIndex(currentIndex, order.size, direction)
-                val nextId = order[nextIndex]
-                if (nextId != effectiveCycleStartId) {
-                    val nextItem = s.catalog.firstOrNull { it.id == nextId && it.type == MediaType.AUDIO }
-                    if (nextItem != null) {
-                        playMedia(
-                            item = nextItem,
-                            startPositionSeconds = 0,
-                            requestService = true,
-                            playbackDirectionOverride = direction,
-                            resetCycleAnchor = false,
-                        )
-                        return
+            } else {
+                // Single-pass folder playback cycle: wraps seamlessly between first and last song
+                // in the chosen direction and stops only after every song in the folder has played once.
+                val order = activePlaybackOrder(s)
+                val currentIndex = order.indexOf(s.currentAudioId)
+                var advanced = false
+                if (order.isNotEmpty() && currentIndex >= 0) {
+                    val effectiveCycleStartId = s.cycleStartId
+                        .takeIf { it.isNotBlank() && it in order }
+                        ?: order[currentIndex]
+                    val nextIndex = nextCycleIndex(currentIndex, order.size, direction)
+                    val nextId = order[nextIndex]
+                    if (nextId != effectiveCycleStartId) {
+                        val nextItem = s.catalog.firstOrNull { it.id == nextId && it.type == MediaType.AUDIO }
+                        if (nextItem != null) {
+                            playMedia(
+                                item = nextItem,
+                                startPositionSeconds = 0,
+                                requestService = false,
+                                playbackDirectionOverride = direction,
+                                resetCycleAnchor = false,
+                            )
+                            shouldNotifyService = true
+                            advanced = true
+                        }
                     }
                 }
+                if (!advanced) {
+                    stopAtPlaylistBoundaryLocked(active = active, currentSnapshot = s)
+                }
             }
-
-            stopAtPlaylistBoundaryLocked(active = active, currentSnapshot = s)
+        }
+        if (shouldNotifyService && !Thread.holdsLock(playbackLock)) {
+            ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
         }
     }
 

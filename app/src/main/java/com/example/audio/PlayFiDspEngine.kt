@@ -180,8 +180,10 @@ class PlayFiDspProcessor(
     private var reverbWasActiveInEngine = false
     private var smoothSplitMix = 0f
     private val pendingReset = AtomicBoolean(false)
+    private val configPushLock = Any()
     private var lastAppliedReverbState: ReverbState? = null
     private var lastAppliedMasterEnabled: Boolean = true
+    private var steadyFinalIsUnity = false
 
     init {
         val sr = sampleRate.toDouble()
@@ -206,7 +208,14 @@ class PlayFiDspProcessor(
     }
 
     fun applyConfig(config: AudioFxConfig) {
-        targetConfig = config
+        synchronized(configPushLock) {
+            targetConfig = config
+            if (lastAppliedReverbState !== config.reverb || lastAppliedMasterEnabled != config.masterEnabled) {
+                reverbProcessor.applyState(config.reverb, masterEnabled = config.masterEnabled)
+                lastAppliedReverbState = config.reverb
+                lastAppliedMasterEnabled = config.masterEnabled
+            }
+        }
     }
 
     fun setHeadphonesConnected(connected: Boolean) {
@@ -235,13 +244,16 @@ class PlayFiDspProcessor(
         trebleShelf.reset()
         coeffRampRemaining = 0
         subVolLinDelta = 0f
-        lastAppliedReverbState = null
     }
 
     private fun snapSmoothingTo(cfg: AudioFxConfig) {
-        reverbProcessor.applyState(cfg.reverb, masterEnabled = cfg.masterEnabled)
-        lastAppliedReverbState = cfg.reverb
-        lastAppliedMasterEnabled = cfg.masterEnabled
+        synchronized(configPushLock) {
+            if (lastAppliedReverbState !== cfg.reverb || lastAppliedMasterEnabled != cfg.masterEnabled) {
+                reverbProcessor.applyState(cfg.reverb, masterEnabled = cfg.masterEnabled)
+                lastAppliedReverbState = cfg.reverb
+                lastAppliedMasterEnabled = cfg.masterEnabled
+            }
+        }
         reverbWasActiveInEngine = cfg.masterEnabled && cfg.reverb.enabled
         smoothMasterMix = if (cfg.masterEnabled) 1f else 0f
         smoothEqMix = if (cfg.equalizer.enabled) 1f else 0f
@@ -327,11 +339,6 @@ class PlayFiDspProcessor(
                 splitWasActive = false
                 smoothSplitMix = 0f
             }
-            if (lastAppliedReverbState !== cfg.reverb || lastAppliedMasterEnabled) {
-                reverbProcessor.applyState(cfg.reverb, masterEnabled = false)
-                lastAppliedReverbState = cfg.reverb
-                lastAppliedMasterEnabled = false
-            }
             if (reverbWasActiveInEngine) {
                 reverbProcessor.reset()
                 reverbWasActiveInEngine = false
@@ -347,11 +354,6 @@ class PlayFiDspProcessor(
             return
         }
 
-        if (lastAppliedReverbState !== cfg.reverb || lastAppliedMasterEnabled != cfg.masterEnabled) {
-            reverbProcessor.applyState(cfg.reverb, masterEnabled = cfg.masterEnabled)
-            lastAppliedReverbState = cfg.reverb
-            lastAppliedMasterEnabled = cfg.masterEnabled
-        }
         if (cfg.masterEnabled && cfg.reverb.enabled) {
             reverbWasActiveInEngine = true
         }
@@ -462,6 +464,7 @@ class PlayFiDspProcessor(
                 sA = sA,
             )
         } else {
+            steadyFinalIsUnity = false
             var idx = sampleOffset
             for (i in 0 until frameCount) {
             // Smooth all scalar parameters per sample (subVolDb uses matched filter smoothing tau)
@@ -729,40 +732,60 @@ class PlayFiDspProcessor(
 
         // Final stage: channel/balance and the master limiter.
         var idx = sampleOffset
-        for (i in 0 until frameCount) {
-            var outL = interleavedStereo[idx]
-            var outR = interleavedStereo[idx + 1]
-            val mMix = masterMixScratch[i]
-
-            val effMono = monoMixScratch[i] * mMix
-            if (effMono > 0.0005f) {
-                val mono = 0.5f * (outL + outR)
-                outL += (mono - outL) * effMono
-                outR += (mono - outR) * effMono
+        val ml = masterLimiter
+        if (steadyFinalIsUnity) {
+            for (i in 0 until frameCount) {
+                var outL = interleavedStereo[idx]
+                var outR = interleavedStereo[idx + 1]
+                if (outL.isFinite() && outR.isFinite()) {
+                    ml.process(outL, outR)
+                    outL = ml.outL.coerceIn(-1f, 1f)
+                    outR = ml.outR.coerceIn(-1f, 1f)
+                } else {
+                    outL = 0f
+                    outR = 0f
+                    ml.reset()
+                }
+                interleavedStereo[idx] = outL
+                interleavedStereo[idx + 1] = outR
+                idx += 2
             }
+        } else {
+            for (i in 0 until frameCount) {
+                var outL = interleavedStereo[idx]
+                var outR = interleavedStereo[idx + 1]
+                val mMix = masterMixScratch[i]
 
-            val leftGain = adjustLeftScratch[i]
-            val rightGain = adjustRightScratch[i]
-            if (mMix < 0.9995f) {
-                outL *= 1f + (leftGain - 1f) * mMix
-                outR *= 1f + (rightGain - 1f) * mMix
-            } else {
-                outL *= leftGain
-                outR *= rightGain
-            }
+                val effMono = monoMixScratch[i] * mMix
+                if (effMono > 0.0005f) {
+                    val mono = 0.5f * (outL + outR)
+                    outL += (mono - outL) * effMono
+                    outR += (mono - outR) * effMono
+                }
 
-            if (outL.isFinite() && outR.isFinite()) {
-                masterLimiter.process(outL, outR)
-                outL = masterLimiter.outL.coerceIn(-1f, 1f)
-                outR = masterLimiter.outR.coerceIn(-1f, 1f)
-            } else {
-                outL = 0f
-                outR = 0f
-                masterLimiter.reset()
+                val leftGain = adjustLeftScratch[i]
+                val rightGain = adjustRightScratch[i]
+                if (mMix < 0.9995f) {
+                    outL *= 1f + (leftGain - 1f) * mMix
+                    outR *= 1f + (rightGain - 1f) * mMix
+                } else {
+                    outL *= leftGain
+                    outR *= rightGain
+                }
+
+                if (outL.isFinite() && outR.isFinite()) {
+                    ml.process(outL, outR)
+                    outL = ml.outL.coerceIn(-1f, 1f)
+                    outR = ml.outR.coerceIn(-1f, 1f)
+                } else {
+                    outL = 0f
+                    outR = 0f
+                    ml.reset()
+                }
+                interleavedStereo[idx] = outL
+                interleavedStereo[idx + 1] = outR
+                idx += 2
             }
-            interleavedStereo[idx] = outL
-            interleavedStereo[idx + 1] = outR
-            idx += 2
         }
 
         // Flush filter denormals once per block instead of 200+ branches per sample
@@ -794,11 +817,19 @@ class PlayFiDspProcessor(
             smoothMonoMix = monoTarget
             smoothAdjustLeftGain = adjustLeftTarget
             smoothAdjustRightGain = adjustRightTarget
-            masterMixScratch.fill(mMixConst, 0, frameCount)
-            monoMixScratch.fill(monoTarget, 0, frameCount)
-            adjustLeftScratch.fill(adjustLeftTarget, 0, frameCount)
-            adjustRightScratch.fill(adjustRightTarget, 0, frameCount)
+            if (mMixConst >= 0.9995f && monoTarget <= 0.0005f &&
+                adjustLeftTarget >= 0.9995f && adjustRightTarget >= 0.9995f
+            ) {
+                steadyFinalIsUnity = true
+            } else {
+                steadyFinalIsUnity = false
+                masterMixScratch.fill(mMixConst, 0, frameCount)
+                monoMixScratch.fill(monoTarget, 0, frameCount)
+                adjustLeftScratch.fill(adjustLeftTarget, 0, frameCount)
+                adjustRightScratch.fill(adjustRightTarget, 0, frameCount)
+            }
         } else {
+            steadyFinalIsUnity = false
             for (i in 0 until frameCount) {
                 smoothMonoMix += (monoTarget - smoothMonoMix) * sA
                 smoothAdjustLeftGain += (adjustLeftTarget - smoothAdjustLeftGain) * sA
@@ -810,6 +841,50 @@ class PlayFiDspProcessor(
             }
         }
 
+        val subActive = smoothSubMix >= 0.9995f
+        val eqActive = smoothEqMix >= 0.9995f
+        val trebleActive = smoothTrebleMix >= 0.9995f && abs(appliedTrebleDb) > 0.005f
+
+        // Ultra-fast direct delay-line path when Sub, EQ, Treble, and LR8 split limiter are all inactive
+        if (!subActive && !eqActive && !trebleActive && !splitActive) {
+            smoothSubMix = 0f
+            if (subWasActive) {
+                resetSubBranch()
+                subWasActive = false
+            }
+            smoothEqMix = 0f
+            if (eqWasActive) {
+                for (b in eqBands) b.reset()
+                eqBandWasActive.fill(false)
+                eqWasActive = false
+            }
+            if (smoothTrebleMix < 0.0005f) smoothTrebleMix = 0f
+            if (trebleWasActive) {
+                trebleShelf.reset()
+                trebleWasActive = false
+            }
+            if (splitWasActive) {
+                for (s in lowSplitLpRail) s.reset()
+                for (s in lowSplitHpRail) s.reset()
+                lowBandLimiter.reset()
+                splitWasActive = false
+            }
+            smoothSplitMix = 0f
+            var idx = sampleOffset
+            val hd = highBandDelay
+            for (i in 0 until frameCount) {
+                val rawL = interleavedStereo[idx]
+                val rawR = interleavedStereo[idx + 1]
+                hd.process(if (rawL.isFinite()) rawL else 0f, if (rawR.isFinite()) rawR else 0f)
+                val oL = hd.outL
+                val oR = hd.outR
+                interleavedStereo[idx] = if (oL.isFinite()) oL else 0f
+                interleavedStereo[idx + 1] = if (oR.isFinite()) oR else 0f
+                idx += 2
+            }
+            return
+        }
+
         val dryLBuf = dspDryL; val dryRBuf = dspDryR
         val baseLBuf = dspBaseL; val baseRBuf = dspBaseR
         val busLBuf = dspBusL; val busRBuf = dspBusR
@@ -817,15 +892,25 @@ class PlayFiDspProcessor(
         val workBL = dspWorkBL; val workBR = dspWorkBR
 
         var idx = sampleOffset
-        for (i in 0 until frameCount) {
-            val rawL = interleavedStereo[idx]
-            val rawR = interleavedStereo[idx + 1]
-            val dL = if (rawL.isFinite()) rawL.toDouble() else 0.0
-            val dR = if (rawR.isFinite()) rawR.toDouble() else 0.0
-            dryLBuf[i] = dL; dryRBuf[i] = dR
-            baseLBuf[i] = dL; baseRBuf[i] = dR
-            busLBuf[i] = dL; busRBuf[i] = dR
-            idx += 2
+        if (subActive || eqActive || trebleActive) {
+            for (i in 0 until frameCount) {
+                val rawL = interleavedStereo[idx]
+                val rawR = interleavedStereo[idx + 1]
+                val dL = if (rawL.isFinite()) rawL.toDouble() else 0.0
+                val dR = if (rawR.isFinite()) rawR.toDouble() else 0.0
+                dryLBuf[i] = dL; dryRBuf[i] = dR
+                baseLBuf[i] = dL; baseRBuf[i] = dR
+                busLBuf[i] = dL; busRBuf[i] = dR
+                idx += 2
+            }
+        } else {
+            for (i in 0 until frameCount) {
+                val rawL = interleavedStereo[idx]
+                val rawR = interleavedStereo[idx + 1]
+                busLBuf[i] = if (rawL.isFinite()) rawL.toDouble() else 0.0
+                busRBuf[i] = if (rawR.isFinite()) rawR.toDouble() else 0.0
+                idx += 2
+            }
         }
 
         // 1. SUBWOOFER BRANCH (strictly 32–52 Hz, phase-exact LR20 crossover @ 51.5 Hz)

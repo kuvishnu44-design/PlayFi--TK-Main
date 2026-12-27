@@ -160,14 +160,21 @@ object PlayFiVolumeRampScheduler {
         onStep: (Float) -> Unit,
         onComplete: () -> Unit = {},
     ) {
-        if (!isStillValid()) return
+        val stillValidAtStart = try {
+            isStillValid()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!stillValidAtStart) return
         val s0 = startGain.coerceIn(0f, 1f)
         val s1 = targetGain.coerceIn(0f, 1f)
         val safeInterval = stepIntervalMs.coerceAtLeast(1L)
         val steps = max(1, (durationMs.coerceAtLeast(0) / safeInterval.toInt()))
         if (kotlin.math.abs(s1 - s0) <= 0.001f || durationMs <= 0) {
-            onStep(s1)
-            if (isStillValid()) onComplete()
+            runCatching { onStep(s1) }
+            if (runCatching { isStillValid() }.getOrDefault(false)) {
+                runCatching { onComplete() }
+            }
             return
         }
         val delta = s1 - s0
@@ -175,22 +182,30 @@ object PlayFiVolumeRampScheduler {
         val task = object : Runnable {
             var index = 0
             override fun run() {
-                if (!isStillValid()) return
-                val i = index++
-                val level = if (i >= steps - 1) {
-                    s1
-                } else {
-                    val eased = PlayFiGainRamp.smoothstep((i + 1).toFloat() * invSteps)
-                    (s0 + delta * eased).coerceIn(0f, 1f)
-                }
-                onStep(level)
-                if (i >= steps - 1) {
-                    if (isStillValid()) onComplete()
-                } else if (isStillValid()) {
-                    scheduler.schedule(this, safeInterval, java.util.concurrent.TimeUnit.MILLISECONDS)
+                try {
+                    if (!isStillValid()) return
+                    val i = index++
+                    val level = if (i >= steps - 1) {
+                        s1
+                    } else {
+                        val eased = PlayFiGainRamp.smoothstep((i + 1).toFloat() * invSteps)
+                        (s0 + delta * eased).coerceIn(0f, 1f)
+                    }
+                    runCatching { onStep(level) }
+                    if (i >= steps - 1) {
+                        if (isStillValid()) {
+                            runCatching { onComplete() }
+                        }
+                    } else if (isStillValid()) {
+                        scheduler.schedule(this, safeInterval, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                } catch (_: Throwable) {
+                    // Never allow a stale player callback or scheduler error to kill the shared ramp thread
                 }
             }
         }
-        scheduler.schedule(task, safeInterval, java.util.concurrent.TimeUnit.MILLISECONDS)
+        runCatching {
+            scheduler.schedule(task, safeInterval, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
     }
 }

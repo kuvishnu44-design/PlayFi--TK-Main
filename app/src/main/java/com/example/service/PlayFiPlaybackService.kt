@@ -165,7 +165,7 @@ class PlayFiPlaybackService : Service() {
         if (current.isSessionStopped || current.activeMediaItem == null) {
             // Still promote briefly if started via startForegroundService on Android 8+ to satisfy contract
             if (startedAsFgsCandidate && !isForegroundActive) {
-                promoteToForeground(buildNotification(current))
+                runCatching { buildNotification(current) }.getOrNull()?.let { promoteToForeground(it) }
             }
             handleExplicitStop()
             return START_NOT_STICKY
@@ -175,7 +175,7 @@ class PlayFiPlaybackService : Service() {
             current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT
         if (startedAsFgsCandidate && !isForegroundActive && !shouldStayForeground) {
             // Satisfy Android 8+ startForegroundService contract before detaching into a paused notification
-            promoteToForeground(buildNotification(current))
+            runCatching { buildNotification(current) }.getOrNull()?.let { promoteToForeground(it) }
         }
         syncSessionAndNotification(current, forceForeground = shouldStayForeground)
         // Stay START_STICKY whenever a session is active (playing or interrupted/paused)
@@ -315,10 +315,14 @@ class PlayFiPlaybackService : Service() {
             }
         }
         mediaSessionCallbackForTesting = callback
-        mediaSession = MediaSession(this, MEDIA_SESSION_TAG).apply {
-            setSessionActivity(buildContentPendingIntent())
-            setCallback(callback)
-            isActive = true
+        mediaSession = try {
+            MediaSession(this, MEDIA_SESSION_TAG).apply {
+                setSessionActivity(buildContentPendingIntent())
+                setCallback(callback)
+                isActive = true
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -409,7 +413,11 @@ class PlayFiPlaybackService : Service() {
                 }
                 .build()
             lastPublishedMetadata = metadata
-            session.setMetadata(metadata)
+            try {
+                session.setMetadata(metadata)
+            } catch (_: Throwable) {
+                // MediaSession may be invalidated concurrently during rapid focus/lifecycle transitions
+            }
         }
 
         val isScreenInteractive = try {
@@ -485,7 +493,11 @@ class PlayFiPlaybackService : Service() {
                 )
                 .build()
             lastPublishedPlaybackState = playbackState
-            session.setPlaybackState(playbackState)
+            try {
+                session.setPlaybackState(playbackState)
+            } catch (_: Throwable) {
+                // MediaSession may be invalidated concurrently during rapid focus/lifecycle transitions
+            }
         }
 
         // Acquire WakeLock only while actively playing audio
@@ -510,33 +522,49 @@ class PlayFiPlaybackService : Service() {
         lastRenderedContentKey = contentKey
         lastRenderedKey = renderKey
 
-        val notification = buildNotification(
-            snapshot = snapshot,
-            artwork = artwork,
-            progressSec = progressSec,
-            durationSec = durationSec,
-        )
+        val notification = try {
+            buildNotification(
+                snapshot = snapshot,
+                artwork = artwork,
+                progressSec = progressSec,
+                durationSec = durationSec,
+            )
+        } catch (_: Throwable) {
+            // Retry without large icon if artwork was recycled concurrently under memory pressure
+            runCatching {
+                buildNotification(
+                    snapshot = snapshot,
+                    artwork = null,
+                    progressSec = progressSec,
+                    durationSec = durationSec,
+                )
+            }.getOrNull() ?: return
+        }
         if (forceForeground || snapshot.isPlaying) {
             if (!isForegroundActive) {
                 promoteToForeground(notification)
             } else {
                 try {
                     notificationManager.notify(NOTIFICATION_ID, notification)
-                } catch (_: SecurityException) {
-                    // Notification permission denied on Android 13+
+                } catch (_: Throwable) {
+                    // Notification permission denied on Android 13+ or transient Binder failure
                 }
             }
         } else {
             // Keep notification visible while paused so user can resume from lock screen/shade,
             // while allowing swipe-away if they choose to dismiss it.
             if (isForegroundActive) {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
-                isForegroundActive = false
+                try {
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+                } catch (_: Throwable) {
+                } finally {
+                    isForegroundActive = false
+                }
             }
             try {
                 notificationManager.notify(NOTIFICATION_ID, notification)
-            } catch (_: SecurityException) {
-                // Notification permission denied on Android 13+
+            } catch (_: Throwable) {
+                // Notification permission denied on Android 13+ or transient Binder failure
             }
         }
     }
@@ -644,11 +672,15 @@ class PlayFiPlaybackService : Service() {
             }
             isForegroundActive = true
         } catch (t: Throwable) {
-            // Gracefully handle Android 12+ ForegroundServiceStartNotAllowedException
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
+            // Gracefully handle Android 12+ ForegroundServiceStartNotAllowedException & OEM/API 14+ restrictions
+            isForegroundActive = false
+            if ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) ||
+                t is SecurityException ||
+                t is IllegalStateException
+            ) {
                 try {
                     notificationManager.notify(NOTIFICATION_ID, notification)
-                } catch (_: SecurityException) {
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -736,16 +768,19 @@ class PlayFiPlaybackService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notif_channel_playback_name),
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = getString(R.string.notif_channel_playback_desc)
-                setShowBadge(false)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            try {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.notif_channel_playback_name),
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = getString(R.string.notif_channel_playback_desc)
+                    setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                notificationManager.createNotificationChannel(channel)
+            } catch (_: Throwable) {
             }
-            notificationManager.createNotificationChannel(channel)
         }
     }
 

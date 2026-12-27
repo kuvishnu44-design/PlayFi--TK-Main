@@ -1357,8 +1357,8 @@ private fun RealVideoPlaybackEngine(
                     if (runtime.mediaPlayer !== player) return@setOnPreparedListener
                     runtime.isPlayerPrepared = true
                     runtime.observedPrepared = true
-                    val w = player.videoWidth
-                    val h = player.videoHeight
+                    val w = runCatching { player.videoWidth }.getOrDefault(0)
+                    val h = runCatching { player.videoHeight }.getOrDefault(0)
                     if (w > 0 && h > 0) {
                         runtime.videoWidthPx = w
                         runtime.videoHeightPx = h
@@ -1505,15 +1505,24 @@ private fun RealVideoPlaybackEngine(
                         runtime.isSeekingForSync = false
                         runtime.consecutiveDriftCount = 0
                         runtime.seekStartedAtElapsedMs = 0L
-                        com.example.service.PlayFiPlaybackController.pausePlayback(
-                            fromUserStop = false,
-                            reason = com.example.service.PauseReason.USER_PAUSE,
-                        )
-                        Toast.makeText(
-                            context,
-                            "Unable to play video (error $what/$extra)",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        val curSnap = com.example.service.PlayFiPlaybackController.state.value
+                        val preserveExternalPause = !curSnap.isPlaying && (
+                            curSnap.pauseReason == com.example.service.PauseReason.AUDIO_FOCUS_TRANSIENT ||
+                                curSnap.pauseReason == com.example.service.PauseReason.AUDIO_FOCUS_PERMANENT ||
+                                curSnap.pauseReason == com.example.service.PauseReason.LIFECYCLE_BACKGROUND ||
+                                curSnap.pauseReason == com.example.service.PauseReason.BECOMING_NOISY
+                            )
+                        if (!preserveExternalPause) {
+                            com.example.service.PlayFiPlaybackController.pausePlayback(
+                                fromUserStop = false,
+                                reason = com.example.service.PauseReason.USER_PAUSE,
+                            )
+                            Toast.makeText(
+                                context,
+                                "Unable to play video (error $what/$extra)",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
                     true
                 }
