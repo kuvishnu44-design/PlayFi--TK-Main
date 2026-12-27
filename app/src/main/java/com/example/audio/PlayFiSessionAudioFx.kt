@@ -347,14 +347,14 @@ class PlayFiSessionAudioFx {
                     lastDpPostTrebleDb = trebleDb
                 }
 
-                // Built-in transparent anti-clipping limiter: configure once instead of spamming HAL on every drag tick
+                // Built-in brickwall anti-clipping safety ceiling only (zero slow compressor pumping)
                 if (!lastDpLimiterConfigured) {
                     val limiter = dp.getLimiterByChannelIndex(0).apply {
                         isEnabled = true
-                        threshold = -0.5f
-                        ratio = 4f
-                        attackTime = 3.0f
-                        releaseTime = 320f
+                        threshold = -0.2f
+                        ratio = 20f
+                        attackTime = 1.0f
+                        releaseTime = 60f
                         postGain = 0f
                     }
                     dp.setLimiterAllChannelsTo(limiter)

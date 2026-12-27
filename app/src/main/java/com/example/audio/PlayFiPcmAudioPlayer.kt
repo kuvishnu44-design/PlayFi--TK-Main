@@ -14,19 +14,322 @@ import android.os.Handler
 import android.os.Looper
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
 /**
- * Real-time software-DSP audio player for device audio files (MP3, FLAC, WAV, AAC, M4A, OGG, etc.).
+ * Lock-free, preallocated single-producer / single-consumer (SPSC) stereo float PCM ring buffer
+ * with generation fencing and sparse primitive PTS checkpoint tracking.
  *
- * Engineered for crack-free, glitch-free playback both with AudioFX enabled and disabled:
- *  - Generous ~500 ms AudioTrack jitter buffer (~125 ms prefill) with URGENT_AUDIO priority
- *  - Non-blocking dual-side MediaCodec pumping (zero 8 ms input/output stall loops)
- *  - Full short-write loop preserving unwritten frames across pause/resume (zero dropped frames)
- *  - Automatic AudioTrack rebuild on ERROR_DEAD_OBJECT during app/route switching
- *  - Buffer-remaining bounds checking + support for 16-bit, 24-bit, 32-bit, and float PCM
- *  - Sample-rate-normalized per-frame stereo-locked ducking smoothing (zero L/R zippering)
- *  - Zero-allocation PlayFiDspProcessor per block
+ * Isolates real-time DSP + AudioTrack writes from storage FUSE I/O and MediaCodec Binder stalls
+ * without any per-block heap allocations or coarse lock contention on steady-state reads/writes.
+ */
+internal class PlayFiStereoPcmRingBuffer(initialCapacityFrames: Int) {
+    class PopMeta {
+        @JvmField var framesRead: Int = 0
+        @JvmField var endPtsMs: Long = -1L
+        @JvmField var firstPtsMs: Long = -1L
+    }
+
+    private val resetLock = Any()
+    private val ptsLock = Any()
+    private val spaceSignalLock = Object()
+    private val dataSignalLock = Object()
+
+    private val producerWaiting = AtomicBoolean(false)
+    private val consumerWaiting = AtomicBoolean(false)
+
+    private val writeCursor = AtomicLong(0L)
+    private val readCursor = AtomicLong(0L)
+    private val generation = AtomicLong(0L)
+    private val eosGeneration = AtomicLong(-1L)
+
+    @Volatile
+    var capacityFrames: Int = initialCapacityFrames.coerceAtLeast(2_048)
+        private set
+
+    @Volatile
+    private var data: FloatArray = FloatArray(this.capacityFrames * 2)
+
+    // Preallocated primitive circular PTS marker buffer (zero per-packet heap allocations)
+    private val markerCapacity = 1_024
+    private val markerStartFrame = LongArray(markerCapacity)
+    private val markerStartPtsUs = LongArray(markerCapacity)
+    private val markerSampleRate = IntArray(markerCapacity)
+    private var markerHead = 0
+    private var markerCount = 0
+    private var lastKnownPtsUs = -1L
+    private var lastKnownPtsFrame = 0L
+    private var lastKnownSampleRate = 48_000
+
+    fun currentGeneration(): Long = generation.get()
+
+    fun currentWriteCursor(): Long = writeCursor.get()
+
+    fun currentReadCursor(): Long = readCursor.get()
+
+    fun availableFramesFor(gen: Long): Int {
+        if (generation.get() != gen) return 0
+        val w = writeCursor.get()
+        val r = readCursor.get()
+        return (w - r).coerceAtLeast(0L).toInt().coerceAtMost(capacityFrames)
+    }
+
+    fun freeFramesFor(gen: Long): Int {
+        if (generation.get() != gen) return 0
+        val w = writeCursor.get()
+        val r = readCursor.get()
+        return (capacityFrames - (w - r)).coerceIn(0L, capacityFrames.toLong()).toInt()
+    }
+
+    fun isEndOfStream(gen: Long): Boolean = generation.get() == gen && eosGeneration.get() == gen
+
+    fun markEndOfStream(gen: Long) {
+        synchronized(resetLock) {
+            if (generation.get() == gen) {
+                eosGeneration.set(gen)
+            }
+        }
+        wakeConsumer()
+    }
+
+    fun fenceToGeneration(nextGen: Long) {
+        generation.set(nextGen)
+        wakeAll()
+    }
+
+    fun resetForGeneration(nextGen: Long, newCapacityFrames: Int = capacityFrames) {
+        synchronized(resetLock) {
+            val targetCap = newCapacityFrames.coerceAtLeast(2_048)
+            generation.set(nextGen)
+            eosGeneration.set(-1L)
+            writeCursor.set(0L)
+            readCursor.set(0L)
+            if (targetCap != capacityFrames) {
+                capacityFrames = targetCap
+                data = FloatArray(targetCap * 2)
+            }
+            synchronized(ptsLock) {
+                markerHead = 0
+                markerCount = 0
+                lastKnownPtsUs = -1L
+                lastKnownPtsFrame = 0L
+            }
+        }
+        wakeAll()
+    }
+
+    /**
+     * Pushes up to [frameCount] interleaved stereo floats from [src] at offset [srcFrameOffset]
+     * under [expectedGen]. Returns frames actually pushed, 0 if buffer is full, or -1 if fenced.
+     */
+    fun pushFrames(
+        src: FloatArray,
+        srcFrameOffset: Int,
+        frameCount: Int,
+        firstFramePtsUs: Long,
+        sampleRate: Int,
+        expectedGen: Long,
+    ): Int {
+        if (frameCount <= 0) return 0
+        if (generation.get() != expectedGen) return -1
+        val cap = capacityFrames
+        val buf = data
+        val w = writeCursor.get()
+        val r = readCursor.get()
+        val free = (cap - (w - r)).toInt()
+        if (free <= 0) return 0
+
+        val toWrite = minOf(frameCount, free)
+        val writeIdx = (w % cap).toInt()
+        val firstPart = minOf(toWrite, cap - writeIdx)
+        val srcStartFloat = srcFrameOffset * 2
+        System.arraycopy(src, srcStartFloat, buf, writeIdx * 2, firstPart * 2)
+        val secondPart = toWrite - firstPart
+        if (secondPart > 0) {
+            System.arraycopy(src, srcStartFloat + firstPart * 2, buf, 0, secondPart * 2)
+        }
+
+        if (firstFramePtsUs >= 0L) {
+            synchronized(ptsLock) {
+                if (markerCount == markerCapacity) {
+                    markerHead = (markerHead + 1) % markerCapacity
+                    markerCount--
+                }
+                val tail = (markerHead + markerCount) % markerCapacity
+                markerStartFrame[tail] = w
+                markerStartPtsUs[tail] = firstFramePtsUs
+                markerSampleRate[tail] = sampleRate.coerceAtLeast(8_000)
+                markerCount++
+            }
+        }
+
+        if (generation.get() != expectedGen) return -1
+        writeCursor.set(w + toWrite)
+        if (consumerWaiting.get()) {
+            wakeConsumer()
+        }
+        return toWrite
+    }
+
+    /**
+     * Pops up to [maxFrames] interleaved stereo floats into [dst] for [expectedGen].
+     * Returns false if generation changed (seek/format barrier), true otherwise.
+     */
+    fun popBlock(
+        dst: FloatArray,
+        maxFrames: Int,
+        expectedGen: Long,
+        outMeta: PopMeta,
+    ): Boolean {
+        outMeta.framesRead = 0
+        outMeta.endPtsMs = -1L
+        outMeta.firstPtsMs = -1L
+        if (maxFrames <= 0) return true
+        if (generation.get() != expectedGen) return false
+
+        val cap = capacityFrames
+        val buf = data
+        val r = readCursor.get()
+        val w = writeCursor.get()
+        val avail = (w - r).toInt()
+        if (avail <= 0) return generation.get() == expectedGen
+
+        val toRead = minOf(maxFrames, avail)
+        val readIdx = (r % cap).toInt()
+        val firstPart = minOf(toRead, cap - readIdx)
+        System.arraycopy(buf, readIdx * 2, dst, 0, firstPart * 2)
+        val secondPart = toRead - firstPart
+        if (secondPart > 0) {
+            System.arraycopy(buf, 0, dst, firstPart * 2, secondPart * 2)
+        }
+
+        val endFrame = r + toRead
+        var firstMs = -1L
+        var endMs = -1L
+        synchronized(ptsLock) {
+            while (markerCount > 0) {
+                val headIdx = markerHead
+                val mStart = markerStartFrame[headIdx]
+                if (mStart <= r) {
+                    lastKnownPtsUs = markerStartPtsUs[headIdx]
+                    lastKnownPtsFrame = mStart
+                    lastKnownSampleRate = markerSampleRate[headIdx]
+                    markerHead = (headIdx + 1) % markerCapacity
+                    markerCount--
+                } else {
+                    break
+                }
+            }
+            if (lastKnownPtsUs >= 0L) {
+                val sr = lastKnownSampleRate.coerceAtLeast(8_000).toLong()
+                val startDeltaUs = ((r - lastKnownPtsFrame).coerceAtLeast(0L) * 1_000_000L) / sr
+                firstMs = (lastKnownPtsUs + startDeltaUs) / 1_000L
+            }
+            while (markerCount > 0) {
+                val headIdx = markerHead
+                val mStart = markerStartFrame[headIdx]
+                if (mStart < endFrame) {
+                    lastKnownPtsUs = markerStartPtsUs[headIdx]
+                    lastKnownPtsFrame = mStart
+                    lastKnownSampleRate = markerSampleRate[headIdx]
+                    markerHead = (headIdx + 1) % markerCapacity
+                    markerCount--
+                } else {
+                    break
+                }
+            }
+            if (lastKnownPtsUs >= 0L) {
+                val sr = lastKnownSampleRate.coerceAtLeast(8_000).toLong()
+                val endDeltaUs = ((endFrame - lastKnownPtsFrame).coerceAtLeast(0L) * 1_000_000L) / sr
+                endMs = (lastKnownPtsUs + endDeltaUs) / 1_000L
+            }
+        }
+
+        if (generation.get() != expectedGen) return false
+        readCursor.set(endFrame)
+        outMeta.framesRead = toRead
+        outMeta.firstPtsMs = firstMs
+        outMeta.endPtsMs = endMs
+        if (producerWaiting.get()) {
+            wakeProducer()
+        }
+        return true
+    }
+
+    fun waitForSpace(expectedGen: Long, timeoutMs: Long, shouldStop: () -> Boolean) {
+        if (shouldStop() || generation.get() != expectedGen) return
+        if (freeFramesFor(expectedGen) > 0) return
+        synchronized(spaceSignalLock) {
+            producerWaiting.set(true)
+            try {
+                if (!shouldStop() && generation.get() == expectedGen && freeFramesFor(expectedGen) <= 0) {
+                    try {
+                        spaceSignalLock.wait(timeoutMs.coerceAtLeast(1L))
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            } finally {
+                producerWaiting.set(false)
+            }
+        }
+    }
+
+    fun waitForData(expectedGen: Long, timeoutMs: Long, shouldStop: () -> Boolean) {
+        if (shouldStop() || generation.get() != expectedGen) return
+        if (availableFramesFor(expectedGen) > 0 || isEndOfStream(expectedGen)) return
+        synchronized(dataSignalLock) {
+            consumerWaiting.set(true)
+            try {
+                if (!shouldStop() &&
+                    generation.get() == expectedGen &&
+                    availableFramesFor(expectedGen) <= 0 &&
+                    !isEndOfStream(expectedGen)
+                ) {
+                    try {
+                        dataSignalLock.wait(timeoutMs.coerceAtLeast(1L))
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            } finally {
+                consumerWaiting.set(false)
+            }
+        }
+    }
+
+    fun wakeProducer() {
+        synchronized(spaceSignalLock) {
+            spaceSignalLock.notifyAll()
+        }
+    }
+
+    fun wakeConsumer() {
+        synchronized(dataSignalLock) {
+            dataSignalLock.notifyAll()
+        }
+    }
+
+    fun wakeAll() {
+        wakeProducer()
+        wakeConsumer()
+    }
+}
+
+/**
+ * Real-time decoupled 2-thread software-DSP audio player for device audio files
+ * (MP3, FLAC, WAV, AAC, M4A, OGG, etc.).
+ *
+ * Engineered to eliminate stuttering, cracking, and stalls during background multitasking:
+ *  - Dedicated Producer thread (`PlayFi-Decoder`, `THREAD_PRIORITY_AUDIO`) isolates
+ *    MediaExtractor (storage FUSE I/O) and MediaCodec (Binder IPC) into a ~2.5s preallocated
+ *    lock-free SPSC stereo float lookahead ring buffer, releasing codec buffers immediately.
+ *  - Dedicated Consumer thread (`PlayFi-PCM-DSP`, `THREAD_PRIORITY_URGENT_AUDIO`) runs the full
+ *    zero-allocation PlayFiDspProcessor (10-band EQ, Reverb, Sub Bass, Treble, Channel, Adjust)
+ *    and continuously feeds the ~2.0s AudioTrack HAL buffer without blocking on disk/codec stalls.
+ *  - Zero per-block / per-update heap allocations (reusable PlaybackParams & fixed scratch arrays).
+ *  - Off-main-thread resume HAL play() and non-destructive transient underrun recovery.
  */
 class PlayFiPcmAudioPlayer(
     private val context: Context,
@@ -43,6 +346,14 @@ class PlayFiPcmAudioPlayer(
     private val onError: (Throwable) -> Unit = {},
     private val onPlaybackStarted: (positionMs: Long) -> Unit = {},
 ) {
+    private data class FormatChangeBarrier(
+        val generation: Long,
+        val newSampleRate: Int,
+        val newChannelCount: Int,
+        val newPcmEncoding: Int,
+        val atWriteFrame: Long,
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Object()
 
@@ -62,6 +373,9 @@ class PlayFiPcmAudioPlayer(
     private var paused = startPaused
 
     @Volatile
+    private var pendingTrackResume = false
+
+    @Volatile
     private var targetSpeed = initialSpeed.coerceIn(0.25f, 3.0f)
 
     @Volatile
@@ -78,32 +392,43 @@ class PlayFiPcmAudioPlayer(
 
     private var lastPlaybackParamsUpdateNs = 0L
 
+    private val reusablePlaybackParams: PlaybackParams? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PlaybackParams() else null
+
     @Volatile
     private var targetGain = if (initialDucked) 0.28f else 1.0f
 
+    // Strictly monotonic internal coordination seek sequence (never collides across seeks)
     @Volatile
-    private var pendingSeekMs: Int = startPositionMs.coerceAtLeast(0)
+    private var requestedSeekSeq: Long = 0L
 
     @Volatile
-    private var pendingSeekGen: Long = 0L
+    private var requestedSeekMs: Int = startPositionMs.coerceAtLeast(0)
 
     @Volatile
-    private var activeExecSeekGen: Long = 0L
+    private var decoderExecSeq: Long = 0L
 
     @Volatile
-    private var prefillReadyForGen: Long = -1L
+    private var outputExecSeq: Long = 0L
+
+    // External PlayFiSeekCoordinator generation for video sync callbacks
+    @Volatile
+    private var pendingCallbackSeekGen: Long = 0L
 
     @Volatile
-    private var prefillNotifiedGen: Long = -1L
+    private var activeCallbackSeekGen: Long = 0L
+
+    @Volatile
+    private var prefillReadyForCallbackGen: Long = -1L
+
+    @Volatile
+    private var prefillNotifiedCallbackGen: Long = -1L
 
     @Volatile
     private var awaitingSyncedStart: Boolean = false
 
     @Volatile
     private var onSeekPreparedCallback: ((Long, Long) -> Unit)? = null
-
-    @Volatile
-    private var hasPendingSeek: Boolean = startPositionMs > 0
 
     @Volatile
     private var currentPosMsInternal: Long = startPositionMs.coerceAtLeast(0).toLong()
@@ -145,7 +470,18 @@ class PlayFiPcmAudioPlayer(
     private var basePtsMsAtFlush: Long = startPositionMs.coerceAtLeast(0).toLong()
 
     @Volatile
+    private var hasCapturedFirstPtsAfterFlush: Boolean = false
+
+    @Volatile
     private var activeSampleRate: Int = 48_000
+
+    @Volatile
+    private var ringBufferRef: PlayFiStereoPcmRingBuffer? = null
+
+    @Volatile
+    private var pendingFormatBarrier: FormatChangeBarrier? = null
+
+    private val decoderFailure = AtomicReference<Throwable?>(null)
 
     @Volatile
     var underrunCountObserved: Int = 0
@@ -158,6 +494,9 @@ class PlayFiPcmAudioPlayer(
     private val underrunMonitor = PlayFiUnderrunMonitor()
 
     private var workerThread: Thread? = null
+
+    @Volatile
+    private var decoderThreadRef: Thread? = null
 
     val isPrepared: Boolean
         get() = isPreparedInternal
@@ -193,7 +532,7 @@ class PlayFiPcmAudioPlayer(
         synchronized(lock) {
             if (workerThread != null || released) return
             workerThread = Thread(
-                { runDecodeLoop() },
+                { runAudioPipeline() },
                 "PlayFi-PCM-DSP",
             ).apply {
                 priority = Thread.MAX_PRIORITY
@@ -256,8 +595,9 @@ class PlayFiPcmAudioPlayer(
         ) {
             return
         }
+        val params = reusablePlaybackParams ?: return
         runCatching {
-            val params = PlaybackParams().setSpeed(effectiveSpeed).setPitch(1.0f)
+            params.setSpeed(effectiveSpeed).setPitch(1.0f)
             track.playbackParams = params
             lastAppliedTrackSpeed = effectiveSpeed
             lastPlaybackParamsUpdateNs = nowNs
@@ -275,17 +615,22 @@ class PlayFiPcmAudioPlayer(
         } else {
             positionMs.coerceAtLeast(0)
         }
+        val ring: PlayFiStereoPcmRingBuffer?
+        val nextSeq: Long
         synchronized(lock) {
-            pendingSeekMs = clamped
-            pendingSeekGen++
+            if (released) return
+            nextSeq = requestedSeekSeq + 1L
+            requestedSeekMs = clamped
+            requestedSeekSeq = nextSeq
             awaitingSyncedStart = false
             onSeekPreparedCallback = null
-            prefillReadyForGen = -1L
-            prefillNotifiedGen = -1L
-            hasPendingSeek = true
+            prefillReadyForCallbackGen = -1L
+            prefillNotifiedCallbackGen = -1L
             currentPosMsInternal = clamped.toLong()
+            ring = ringBufferRef
             lock.notifyAll()
         }
+        ring?.fenceToGeneration(nextSeq)
     }
 
     /**
@@ -297,6 +642,7 @@ class PlayFiPcmAudioPlayer(
         synchronized(lock) {
             if (released) return
             paused = true
+            pendingTrackResume = false
             awaitingSyncedStart = true
             ++volumeRampGeneration
             currentTrackVolume = 0f
@@ -330,25 +676,31 @@ class PlayFiPcmAudioPlayer(
             positionMs.coerceAtLeast(0)
         }
         val track: AudioTrack?
+        val ring: PlayFiStereoPcmRingBuffer?
+        val nextSeq: Long
         synchronized(lock) {
             if (released) return
-            pendingSeekMs = clamped
-            pendingSeekGen = seekGen
-            hasPendingSeek = true
+            nextSeq = requestedSeekSeq + 1L
+            requestedSeekMs = clamped
+            requestedSeekSeq = nextSeq
+            pendingCallbackSeekGen = seekGen
             this.awaitingSyncedStart = awaitSyncedStart
             this.onSeekPreparedCallback = onPreparedForGen
-            prefillReadyForGen = -1L
-            prefillNotifiedGen = -1L
+            prefillReadyForCallbackGen = -1L
+            prefillNotifiedCallbackGen = -1L
             if (awaitSyncedStart) {
                 paused = true
+                pendingTrackResume = false
             }
             ++volumeRampGeneration
             currentTrackVolume = 0f
             track = audioTrackRef
             trackStartedFlag = false
             currentPosMsInternal = clamped.toLong()
+            ring = ringBufferRef
             lock.notifyAll()
         }
+        ring?.fenceToGeneration(nextSeq)
         if (track != null) {
             runCatching {
                 track.setVolume(0f)
@@ -368,14 +720,16 @@ class PlayFiPcmAudioPlayer(
         val startPrebuffered: Boolean
         synchronized(lock) {
             if (released || errored) return
-            if (hasPendingSeek || activeExecSeekGen != seekGen) return
+            if (outputExecSeq != requestedSeekSeq || activeCallbackSeekGen != seekGen) return
             awaitingSyncedStart = false
             paused = false
+            pendingTrackResume = false
             track = audioTrackRef
             fadeGen = ++volumeRampGeneration
-            startPrebuffered = track != null && !trackStartedFlag && prefillReadyForGen == seekGen
+            startPrebuffered = track != null && !trackStartedFlag && prefillReadyForCallbackGen == seekGen
             lock.notifyAll()
         }
+        ringBufferRef?.wakeConsumer()
         if (track != null && startPrebuffered) {
             val ok = runCatching {
                 if (track.state != AudioTrack.STATE_INITIALIZED) {
@@ -413,6 +767,7 @@ class PlayFiPcmAudioPlayer(
         synchronized(lock) {
             if (released || paused) return
             paused = true
+            pendingTrackResume = false
             track = audioTrackRef
             startedNow = trackStartedFlag
             gen = ++volumeRampGeneration
@@ -456,72 +811,45 @@ class PlayFiPcmAudioPlayer(
     }
 
     fun resume() {
-        val track: AudioTrack?
-        val gen: Long
-        val startVol: Float
-        val shouldStartTrack: Boolean
         synchronized(lock) {
             if (released || errored || completed) return
             if (!paused && !awaitingSyncedStart) return
             awaitingSyncedStart = false
             paused = false
-            track = audioTrackRef
-            gen = ++volumeRampGeneration
-            shouldStartTrack = trackStartedFlag && !hasPendingSeek
-            startVol = if (track != null && runCatching { track.playState != AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(true)) {
-                0f
-            } else {
-                currentTrackVolume
+            // Delegate AudioFlinger Binder IPC (playState / play()) to the waking URGENT_AUDIO
+            // output worker so Main/MediaSession callers never block under multitasking load.
+            if (trackStartedFlag && outputExecSeq == requestedSeekSeq) {
+                pendingTrackResume = true
             }
+            ++volumeRampGeneration
             lock.notifyAll()
         }
-        if (track != null && shouldStartTrack) {
-            // Verify AudioTrack is still initialized & alive; if the OS reclaimed HAL resources while paused,
-            // trigger an immediate worker-thread AudioTrack rebuild instead of playing silently on a dead track.
-            val startResult = runCatching {
-                if (track.state != AudioTrack.STATE_INITIALIZED) {
-                    throw IllegalStateException("AudioTrack is not initialized (state=${track.state})")
-                }
-                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    currentTrackVolume = 0f
-                    track.setVolume(0f)
-                    track.play()
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        throw IllegalStateException("AudioTrack failed to enter PLAYING state (playState=${track.playState})")
-                    }
-                    pendingSpeedUpdate = true
-                }
-            }
-            if (startResult.isSuccess) {
-                startTrackFadeIn(track, startVol, gen)
-                notifyPlaybackStarted(currentPosMsInternal)
-            } else {
-                synchronized(lock) {
-                    if (!released && !errored && !completed) {
-                        needsTrackRebuild = true
-                        trackStartedFlag = false
-                        currentTrackVolume = 0f
-                        lock.notifyAll()
-                    }
-                }
-            }
-        }
+        ringBufferRef?.wakeConsumer()
     }
 
     fun release() {
         val toJoin: Thread?
+        val decoderToJoin: Thread?
         val track: AudioTrack?
+        val ring: PlayFiStereoPcmRingBuffer?
         synchronized(lock) {
             if (released) return
             released = true
             paused = false
+            pendingTrackResume = false
             volumeRampGeneration++
             track = audioTrackRef
             trackStartedFlag = false
             currentTrackVolume = 0f
             toJoin = workerThread
+            decoderToJoin = decoderThreadRef
+            ring = ringBufferRef
             workerThread = null
             lock.notifyAll()
+        }
+        ring?.wakeAll()
+        if (decoderToJoin != null && decoderToJoin !== Thread.currentThread()) {
+            runCatching { decoderToJoin.interrupt() }
         }
         if (toJoin != null && toJoin !== Thread.currentThread()) {
             runCatching { toJoin.interrupt() }
@@ -545,7 +873,7 @@ class PlayFiPcmAudioPlayer(
             }
             if (toJoin != null && toJoin !== Thread.currentThread()) {
                 try {
-                    toJoin.join(120L)
+                    toJoin.join(150L)
                 } catch (_: InterruptedException) {
                 }
             }
@@ -577,7 +905,16 @@ class PlayFiPcmAudioPlayer(
         )
     }
 
-    private fun runDecodeLoop() {
+    private fun computeLookaheadCapacityFrames(sr: Int): Int {
+        val safeSr = sr.coerceIn(8_000, 192_000)
+        return if (videoSyncMode) {
+            ((safeSr.toLong() * VIDEO_LOOKAHEAD_RING_MS) / 1_000L).toInt().coerceIn(24_576, 96_000)
+        } else {
+            ((safeSr.toLong() * AUDIO_LOOKAHEAD_RING_MS) / 1_000L).toInt().coerceIn(65_536, 288_000)
+        }
+    }
+
+    private fun runAudioPipeline() {
         runCatching {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
         }
@@ -585,6 +922,7 @@ class PlayFiPcmAudioPlayer(
         var extractor: MediaExtractor? = null
         var codec: MediaCodec? = null
         var track: AudioTrack? = null
+        var decoderThread: Thread? = null
         var completedNormally = false
 
         try {
@@ -640,15 +978,13 @@ class PlayFiPcmAudioPlayer(
             } else {
                 48_000
             }
-            var channelCount = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            val initialChannels = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
             } else {
                 2
             }
-            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
             var trackBufferBytes = 0
             var prefillBytes = 0
-            var hasCapturedFirstPtsAfterFlush = false
 
             var inputEnvelope = TransportFadeEnvelope(sampleRate.toFloat(), INPUT_FADE_IN_MS, PAUSE_FADE_OUT_MS.toFloat())
             var lastAppliedDspConfig: AudioFxConfig? = null
@@ -659,9 +995,6 @@ class PlayFiPcmAudioPlayer(
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT,
                 ).coerceAtLeast(DSP_BLOCK_FRAMES * 4 * 4)
-                // Music mode uses a ~2000 ms buffer cushion at <=48 kHz (384 KB @ 48 kHz; 1500 ms above 48 kHz)
-                // to absorb multitasking CPU/GC/flash stalls when other apps load without bloating RAM.
-                // Video sync mode uses a ~1000 ms cushion so H.264/HEVC decode bursts & GPU shaders never drain AudioTrack.
                 val targetBuf = if (videoSyncMode) {
                     max(minBuf * 8, sr * 4)
                 } else if (sr <= 48_000) {
@@ -687,8 +1020,6 @@ class PlayFiPcmAudioPlayer(
                     .setBufferSizeInBytes(targetBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
 
-                // Do NOT set PERFORMANCE_MODE_POWER_SAVING: OEM power-saving AudioFlinger threads
-                // throttle scheduling/clocks and crackle when other foreground apps play audio or use heavy UI.
                 val newTrack = builder.build()
                 if (newTrack.state != AudioTrack.STATE_INITIALIZED) {
                     val state = newTrack.state
@@ -696,7 +1027,6 @@ class PlayFiPcmAudioPlayer(
                     throw IllegalStateException("AudioTrack failed to initialize (state=$state, sr=$sr)")
                 }
 
-                // Always begin silently at 0f and ramp up after prefill + play()
                 currentTrackVolume = 0f
                 lastAppliedTrackSpeed = 1.0f
                 lastPlaybackParamsUpdateNs = 0L
@@ -705,20 +1035,21 @@ class PlayFiPcmAudioPlayer(
                 runCatching { newTrack.setVolume(0f) }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && targetSpeed != 1.0f) {
-                    runCatching {
-                        newTrack.playbackParams = PlaybackParams().setSpeed(targetSpeed).setPitch(1.0f)
-                        lastAppliedTrackSpeed = targetSpeed
-                        lastPlaybackParamsUpdateNs = System.nanoTime()
+                    reusablePlaybackParams?.let { params ->
+                        runCatching {
+                            params.setSpeed(targetSpeed).setPitch(1.0f)
+                            newTrack.playbackParams = params
+                            lastAppliedTrackSpeed = targetSpeed
+                            lastPlaybackParamsUpdateNs = System.nanoTime()
+                        }
                     }
                 }
                 return newTrack to targetBuf
             }
 
-            fun initTrackAndProcessor(sr: Int, ch: Int, enc: Int): AudioTrack {
+            fun initTrackAndProcessor(sr: Int): AudioTrack {
                 sampleRate = sr
                 activeSampleRate = sr
-                channelCount = ch
-                pcmEncoding = enc
                 val initCfg = currentConfig
                 val dsp = PlayFiDspProcessor(sr.toFloat()).apply {
                     setHeadphonesConnected(headphonesConnected)
@@ -770,45 +1101,53 @@ class PlayFiPcmAudioPlayer(
                 val gen: Long
                 val ptsMs: Long
                 synchronized(lock) {
-                    val execGen = activeExecSeekGen
-                    if (!awaitingSyncedStart || prefillNotifiedGen == execGen || hasPendingSeek || released) {
+                    val cbGen = activeCallbackSeekGen
+                    if (!awaitingSyncedStart ||
+                        prefillNotifiedCallbackGen == cbGen ||
+                        outputExecSeq != requestedSeekSeq ||
+                        released
+                    ) {
                         return
                     }
-                    prefillReadyForGen = execGen
-                    prefillNotifiedGen = execGen
+                    prefillReadyForCallbackGen = cbGen
+                    prefillNotifiedCallbackGen = cbGen
                     cb = onSeekPreparedCallback
-                    gen = execGen
+                    gen = cbGen
                     ptsMs = basePtsMsAtFlush
                 }
                 if (cb != null) {
+                    val execSeqAtPost = outputExecSeq
                     mainHandler.post {
-                        if (!released && !hasPendingSeek && activeExecSeekGen == gen) {
+                        if (!released && outputExecSeq == requestedSeekSeq && execSeqAtPost == requestedSeekSeq && activeCallbackSeekGen == gen) {
                             cb(gen, ptsMs)
                         }
                     }
                 }
             }
 
-            var trimBeforeUs = 0L
-            var totalTrimmedFrames = 0L
-            if (hasPendingSeek) {
-                val seekUs = synchronized(lock) {
-                    hasPendingSeek = false
-                    activeExecSeekGen = pendingSeekGen
-                    pendingSeekMs.toLong() * 1000L
-                }
-                if (seekUs > 0L) {
-                    extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                    val landedUs = extractor.sampleTime
-                    if (landedUs < 0L || (seekUs - landedUs) > MAX_TRIM_SECONDS * 1_000_000L) {
-                        extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    }
-                    trimBeforeUs = seekUs
-                    totalTrimmedFrames = 0L
+            // Apply initial startPositionMs seek before launching producer
+            val initialTrimBeforeUs: Long
+            synchronized(lock) {
+                val initSeq = requestedSeekSeq
+                decoderExecSeq = initSeq
+                outputExecSeq = initSeq
+                activeCallbackSeekGen = pendingCallbackSeekGen
+                val initMs = requestedSeekMs
+                initialTrimBeforeUs = if (initMs > 0) initMs.toLong() * 1_000L else 0L
+            }
+            if (initialTrimBeforeUs > 0L) {
+                extractor.seekTo(initialTrimBeforeUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                val landedUs = extractor.sampleTime
+                if (landedUs < 0L || (initialTrimBeforeUs - landedUs) > MAX_TRIM_SECONDS * 1_000_000L) {
+                    extractor.seekTo(initialTrimBeforeUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 }
             }
 
-            track = initTrackAndProcessor(sampleRate, channelCount, pcmEncoding)
+            val ring = PlayFiStereoPcmRingBuffer(computeLookaheadCapacityFrames(sampleRate))
+            ring.resetForGeneration(decoderExecSeq)
+            ringBufferRef = ring
+
+            track = initTrackAndProcessor(sampleRate)
             audioTrackRef = track
             isPreparedInternal = true
             runCatching {
@@ -818,14 +1157,34 @@ class PlayFiPcmAudioPlayer(
                 if (!released) onPrepared(durationMsInternal)
             }
 
-            val bufferInfo = MediaCodec.BufferInfo()
+            // Launch dedicated Decoder Producer Thread (sole owner of MediaExtractor & MediaCodec)
+            val prodExtractor = extractor
+            val prodCodec = codec
+            val createdDecoder = Thread(
+                {
+                    runDecoderProducer(
+                        extractor = prodExtractor,
+                        codec = prodCodec,
+                        ring = ring,
+                        initialSampleRate = sampleRate,
+                        initialChannelCount = initialChannels,
+                        initialTrimBeforeUs = initialTrimBeforeUs,
+                    )
+                },
+                "PlayFi-Decoder",
+            ).apply {
+                priority = Thread.MAX_PRIORITY - 1
+                isDaemon = true
+                start()
+            }
+            decoderThread = createdDecoder
+            decoderThreadRef = createdDecoder
+
             val audioTimestamp = android.media.AudioTimestamp()
-            var inputEos = false
-            var outputEos = false
+            val popMeta = PlayFiStereoPcmRingBuffer.PopMeta()
+            val outputFloatScratch = FloatArray(DSP_BLOCK_FRAMES * 2)
+            val outputPcmScratch = ShortArray(DSP_BLOCK_FRAMES * 2)
             var smoothGain = targetGain
-            var stereoFloatScratch = FloatArray(DSP_BLOCK_FRAMES * 2)
-            var pcmOutScratch = ShortArray(DSP_BLOCK_FRAMES * 2)
-            var byteReadScratch = ByteArray(DSP_BLOCK_FRAMES * 8 * 2)
             var cachedDuckSr = -1
             var cachedDuckAlpha = 0.004f
             var lastHeadQueryNs = 0L
@@ -837,54 +1196,187 @@ class PlayFiPcmAudioPlayer(
             } else {
                 0
             }
-            var eosStallCount = 0
-            var codecStallCount = 0
 
-            while (!released) {
-                // Keep video audio thread alive after audio EOS so backward seeks restore audio seamlessly
-                if (outputEos && videoSyncMode) {
-                    notifySeekPrefillReadyIfNeeded()
-                    val activeTrack = track
-                    if (!trackStartedFlag && !paused && !awaitingSyncedStart && activeTrack != null && prefillBytes > 0) {
-                        val startGen = synchronized(lock) {
-                            if (paused || released || awaitingSyncedStart) null else {
-                                currentTrackVolume = 0f
-                                val ok = runCatching {
-                                    activeTrack.setVolume(0f)
-                                    activeTrack.play()
-                                    applyTrackPlaybackSpeed(activeTrack, targetSpeed)
-                                    true
-                                }.getOrDefault(false)
-                                if (ok) {
-                                    trackStartedFlag = true
-                                    ++volumeRampGeneration
-                                } else {
-                                    null
-                                }
-                            }
+            fun checkAndHandlePendingResume(activeTrack: AudioTrack?) {
+                if (!pendingTrackResume || activeTrack == null || paused || released || awaitingSyncedStart) return
+                val startInfo = synchronized(lock) {
+                    if (!pendingTrackResume || paused || released || awaitingSyncedStart || track !== activeTrack) {
+                        null
+                    } else {
+                        pendingTrackResume = false
+                        val needsPlay = runCatching { activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(true)
+                        val startVol = if (needsPlay) 0f else currentTrackVolume
+                        needsPlay to startVol
+                    }
+                } ?: return
+                val (needsPlay, startVol) = startInfo
+                val ok = runCatching {
+                    if (activeTrack.state != AudioTrack.STATE_INITIALIZED) {
+                        throw IllegalStateException("AudioTrack uninitialized")
+                    }
+                    if (needsPlay) {
+                        currentTrackVolume = 0f
+                        activeTrack.setVolume(0f)
+                        activeTrack.play()
+                        if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            throw IllegalStateException("AudioTrack failed PLAYSTATE_PLAYING")
                         }
-                        if (startGen != null) {
-                            startTrackFadeIn(activeTrack, 0f, startGen)
+                        pendingSpeedUpdate = true
+                    }
+                    true
+                }.getOrDefault(false)
+                if (ok) {
+                    val fadeGen = synchronized(lock) { ++volumeRampGeneration }
+                    startTrackFadeIn(activeTrack, startVol, fadeGen)
+                    notifyPlaybackStarted(currentPosMsInternal)
+                } else {
+                    synchronized(lock) {
+                        if (!released && !errored && !completed) {
+                            needsTrackRebuild = true
+                            trackStartedFlag = false
+                            currentTrackVolume = 0f
                         }
                     }
+                }
+            }
+
+            while (!released) {
+                decoderFailure.get()?.let { throw it }
+
+                // 1. Handle Seek Synchronization with Decoder
+                val seekTargetPair: Triple<Int, Long, Long>? = synchronized(lock) {
+                    if (outputExecSeq != requestedSeekSeq) {
+                        Triple(requestedSeekMs, requestedSeekSeq, pendingCallbackSeekGen)
+                    } else {
+                        null
+                    }
+                }
+                if (seekTargetPair != null) {
+                    val (seekTargetMs, seekSeq, cbGen) = seekTargetPair
+                    val activeTrack = track
+                    if (activeTrack != null) {
+                        synchronized(lock) {
+                            ++volumeRampGeneration
+                            trackStartedFlag = false
+                            pendingTrackResume = false
+                        }
+                        currentTrackVolume = 0f
+                        runCatching {
+                            activeTrack.setVolume(0f)
+                            activeTrack.pause()
+                            activeTrack.flush()
+                        }
+                    } else {
+                        synchronized(lock) {
+                            trackStartedFlag = false
+                            pendingTrackResume = false
+                        }
+                    }
+                    processor?.resetStates()
+                    inputEnvelope.resetSilent()
+                    prefillBytes = 0
+                    framesWrittenSinceFlush = 0L
+                    lastCachedHeadFrames = 0L
+                    lastHeadQueryNs = 0L
+                    headOffsetFrames = 0L
+                    driftCompensationRatio = 1.0f
+                    pendingDriftUpdate = true
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        lastUnderrunCount = runCatching { track?.underrunCount ?: 0 }.getOrDefault(0)
+                    }
+                    basePtsMsAtFlush = seekTargetMs.toLong()
+                    hasCapturedFirstPtsAfterFlush = false
+                    currentPosMsInternal = seekTargetMs.toLong()
                     synchronized(lock) {
-                        while (outputEos && !released && !hasPendingSeek) {
+                        outputExecSeq = seekSeq
+                        activeCallbackSeekGen = cbGen
+                        prefillReadyForCallbackGen = -1L
+                        prefillNotifiedCallbackGen = -1L
+                    }
+                    // Wait until Decoder completes flush and resets the ring to seekSeq
+                    while (!released && requestedSeekSeq == seekSeq && ring.currentGeneration() != seekSeq) {
+                        decoderFailure.get()?.let { throw it }
+                        ring.waitForData(seekSeq, 10L) {
+                            released || requestedSeekSeq != seekSeq
+                        }
+                    }
+                    continue
+                }
+
+                // 2. Apply pending format change cleanly once pre-change ring frames are drained
+                val fmtBarrier = pendingFormatBarrier
+                if (fmtBarrier != null &&
+                    fmtBarrier.generation == outputExecSeq &&
+                    ring.currentReadCursor() >= fmtBarrier.atWriteFrame
+                ) {
+                    if (fmtBarrier.newSampleRate != sampleRate) {
+                        runCatching {
+                            track?.pause()
+                            track?.flush()
+                            track?.release()
+                        }
+                        ring.resetForGeneration(
+                            nextGen = outputExecSeq,
+                            newCapacityFrames = computeLookaheadCapacityFrames(fmtBarrier.newSampleRate),
+                        )
+                        track = initTrackAndProcessor(fmtBarrier.newSampleRate)
+                        audioTrackRef = track
+                        lastCachedHeadFrames = 0L
+                        lastHeadQueryNs = 0L
+                        headOffsetFrames = 0L
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            lastUnderrunCount = runCatching { track?.underrunCount ?: 0 }.getOrDefault(0)
+                        }
+                    }
+                    pendingFormatBarrier = null
+                    ring.wakeProducer()
+                    continue
+                }
+
+                // 3. Wait cleanly while paused (unless prefilling for synced seek or rebuilding resume)
+                val shouldHoldPaused = synchronized(lock) {
+                    paused && !released && outputExecSeq == requestedSeekSeq &&
+                        (!awaitingSyncedStart || prefillNotifiedCallbackGen == activeCallbackSeekGen)
+                }
+                if (shouldHoldPaused) {
+                    synchronized(lock) {
+                        while (paused && !released && outputExecSeq == requestedSeekSeq &&
+                            (!awaitingSyncedStart || prefillNotifiedCallbackGen == activeCallbackSeekGen)
+                        ) {
                             try {
-                                lock.wait(100L)
+                                lock.wait(60L)
                             } catch (_: InterruptedException) {
                                 break
                             }
                         }
                     }
-                    if (released) break
+                    continue
                 }
+                if (released) break
+                if (outputExecSeq != requestedSeekSeq) continue
 
-                // Drain queued PCM in music mode at EOS while respecting pause & backward seek
-                if (outputEos && !videoSyncMode) {
+                // 4. Execute any off-main-thread resume() HAL start or track rebuild
+                if (needsTrackRebuild && (!paused || (awaitingSyncedStart && prefillNotifiedCallbackGen != activeCallbackSeekGen))) {
+                    needsTrackRebuild = false
+                    val rebuilt = rebuildDeadTrack() ?: throw IllegalStateException("AudioTrack rebuild after resume failed")
+                    lastCachedHeadFrames = 0L
+                    lastHeadQueryNs = 0L
+                    headOffsetFrames = 0L
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                    }
+                }
+                checkAndHandlePendingResume(track)
+
+                // 5. Handle EOS when ring has drained cleanly for current generation
+                val curGen = outputExecSeq
+                val ringEmpty = ring.availableFramesFor(curGen) == 0
+                val isEosForGen = ring.isEndOfStream(curGen) && pendingFormatBarrier == null
+                if (ringEmpty && isEosForGen) {
                     val activeTrack = track
                     if (!trackStartedFlag && !released && !paused && !awaitingSyncedStart && activeTrack != null && prefillBytes > 0) {
                         val startGen = synchronized(lock) {
-                            if (paused || released || awaitingSyncedStart) null else {
+                            if (paused || released || awaitingSyncedStart || outputExecSeq != requestedSeekSeq) null else {
                                 currentTrackVolume = 0f
                                 val ok = runCatching {
                                     activeTrack.setVolume(0f)
@@ -906,138 +1398,671 @@ class PlayFiPcmAudioPlayer(
                         }
                     }
 
-                    if (!released && !hasPendingSeek) {
-                        val queuedForDrain = if (activeTrack != null &&
-                            activeTrack.state == AudioTrack.STATE_INITIALIZED &&
-                            trackStartedFlag &&
-                            framesWrittenSinceFlush > 0L
-                        ) {
-                            val rawHead = runCatching {
-                                activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                            }.getOrDefault(framesWrittenSinceFlush + headOffsetFrames)
-                            if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
-                                headOffsetFrames = rawHead
-                            } else if (rawHead < headOffsetFrames) {
-                                headOffsetFrames = 0L
+                    if (videoSyncMode) {
+                        notifySeekPrefillReadyIfNeeded()
+                        synchronized(lock) {
+                            while (!released && outputExecSeq == requestedSeekSeq && ring.isEndOfStream(curGen)) {
+                                if (pendingTrackResume && !paused) break
+                                try {
+                                    lock.wait(80L)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
                             }
-                            val halConsumed = (rawHead - headOffsetFrames).coerceAtLeast(0L)
-                            (framesWrittenSinceFlush - halConsumed).coerceIn(0L, (trackBufferBytes / 4).toLong())
-                        } else {
-                            0L
                         }
-                        val effSpeed = (targetSpeed * driftCompensationRatio).coerceIn(0.25f, 3.0f)
-                        val maxDrainWaitMs = if (queuedForDrain > 0L) {
-                            ((queuedForDrain * 1000.0) / (activeSampleRate.coerceAtLeast(8_000) * effSpeed))
-                                .toLong()
-                                .coerceIn(0L, 2_000L)
-                        } else {
-                            0L
-                        }
-                        var waitedPlayingMs = 0L
-                        while (!released && !hasPendingSeek) {
-                            if (paused) {
+                        continue
+                    } else {
+                        // Music mode: drain queued AudioTrack HAL frames before completing track
+                        if (!released && outputExecSeq == requestedSeekSeq) {
+                            val queuedForDrain = if (activeTrack != null &&
+                                activeTrack.state == AudioTrack.STATE_INITIALIZED &&
+                                trackStartedFlag &&
+                                framesWrittenSinceFlush > 0L
+                            ) {
+                                val rawHead = runCatching {
+                                    activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                }.getOrDefault(framesWrittenSinceFlush + headOffsetFrames)
+                                if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
+                                    headOffsetFrames = rawHead
+                                } else if (rawHead < headOffsetFrames) {
+                                    headOffsetFrames = 0L
+                                }
+                                val halConsumed = (rawHead - headOffsetFrames).coerceAtLeast(0L)
+                                (framesWrittenSinceFlush - halConsumed).coerceIn(0L, (trackBufferBytes / 4).toLong())
+                            } else {
+                                0L
+                            }
+                            val effSpeed = (targetSpeed * driftCompensationRatio).coerceIn(0.25f, 3.0f)
+                            val maxDrainWaitMs = if (queuedForDrain > 0L) {
+                                ((queuedForDrain * 1000.0) / (activeSampleRate.coerceAtLeast(8_000) * effSpeed))
+                                    .toLong()
+                                    .coerceIn(0L, 2_200L)
+                            } else {
+                                0L
+                            }
+                            var waitedPlayingMs = 0L
+                            while (!released && outputExecSeq == requestedSeekSeq) {
+                                if (paused) {
+                                    synchronized(lock) {
+                                        while (paused && !released && outputExecSeq == requestedSeekSeq) {
+                                            try {
+                                                lock.wait(60L)
+                                            } catch (_: InterruptedException) {
+                                                break
+                                            }
+                                        }
+                                    }
+                                    checkAndHandlePendingResume(track)
+                                    continue
+                                }
+                                checkAndHandlePendingResume(track)
+                                if (waitedPlayingMs >= maxDrainWaitMs) break
+                                if (activeTrack == null || activeTrack.state != AudioTrack.STATE_INITIALIZED) break
+                                val rawHead = runCatching {
+                                    activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                }.getOrDefault(framesWrittenSinceFlush + headOffsetFrames)
+                                if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
+                                    headOffsetFrames = rawHead
+                                } else if (rawHead < headOffsetFrames) {
+                                    headOffsetFrames = 0L
+                                }
+                                val halConsumed = (rawHead - headOffsetFrames).coerceAtLeast(0L)
+                                if (halConsumed >= framesWrittenSinceFlush) break
+                                val slice = minOf(40L, maxDrainWaitMs - waitedPlayingMs).coerceAtLeast(1L)
                                 synchronized(lock) {
-                                    while (paused && !released && !hasPendingSeek) {
+                                    if (!paused && !released && outputExecSeq == requestedSeekSeq) {
                                         try {
-                                            lock.wait(60L)
+                                            lock.wait(slice)
                                         } catch (_: InterruptedException) {
                                             break
                                         }
                                     }
                                 }
-                                continue
-                            }
-                            if (waitedPlayingMs >= maxDrainWaitMs) break
-                            if (activeTrack == null || activeTrack.state != AudioTrack.STATE_INITIALIZED) break
-                            val rawHead = runCatching {
-                                activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                            }.getOrDefault(framesWrittenSinceFlush + headOffsetFrames)
-                            if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
-                                headOffsetFrames = rawHead
-                            } else if (rawHead < headOffsetFrames) {
-                                headOffsetFrames = 0L
-                            }
-                            val halConsumed = (rawHead - headOffsetFrames).coerceAtLeast(0L)
-                            if (halConsumed >= framesWrittenSinceFlush) break
-                            val slice = minOf(40L, maxDrainWaitMs - waitedPlayingMs).coerceAtLeast(1L)
-                            synchronized(lock) {
-                                if (!paused && !released && !hasPendingSeek) {
-                                    try {
-                                        lock.wait(slice)
-                                    } catch (_: InterruptedException) {
-                                        break
-                                    }
+                                if (!paused) {
+                                    waitedPlayingMs += slice
                                 }
                             }
-                            if (!paused) {
-                                waitedPlayingMs += slice
-                            }
                         }
+                        if (released) break
+                        if (outputExecSeq != requestedSeekSeq) continue
+                        completedNormally = true
+                        break
                     }
-
-                    if (released) break
-                    if (!hasPendingSeek) break
                 }
 
-                // Wait cleanly while paused unless pre-decoding for an active seek barrier
-                synchronized(lock) {
-                    while (paused && !released && !hasPendingSeek &&
-                        (!awaitingSyncedStart || prefillNotifiedGen == activeExecSeekGen)
-                    ) {
+                // 6. Pop a pre-decoded block from the lookahead ring (lock-free fast path)
+                val poppedValid = ring.popBlock(
+                    dst = outputFloatScratch,
+                    maxFrames = DSP_BLOCK_FRAMES,
+                    expectedGen = curGen,
+                    outMeta = popMeta,
+                )
+                if (!poppedValid || outputExecSeq != requestedSeekSeq) continue
+
+                val chunkFrames = popMeta.framesRead
+                if (chunkFrames <= 0) {
+                    ring.waitForData(curGen, 8L) {
+                        released || outputExecSeq != requestedSeekSeq || (paused && !awaitingSyncedStart)
+                    }
+                    continue
+                }
+
+                if (!hasCapturedFirstPtsAfterFlush && popMeta.firstPtsMs >= 0L) {
+                    hasCapturedFirstPtsAfterFlush = true
+                    basePtsMsAtFlush = popMeta.firstPtsMs.coerceAtLeast(0L)
+                    currentPosMsInternal = basePtsMsAtFlush
+                }
+
+                // 7. Apply deferred PlaybackParams speed/drift using reusable PlaybackParams object
+                val paramTrack = track
+                if (paramTrack != null && trackStartedFlag && !paused) {
+                    maybeApplyPendingPlaybackParams(paramTrack)
+                }
+
+                // 8. Apply per-frame transport fade-in envelope strictly on Consumer thread
+                var idx = 0
+                val totalFloats = chunkFrames * 2
+                while (idx < totalFloats) {
+                    val envGain = inputEnvelope.nextGain()
+                    outputFloatScratch[idx] *= envGain
+                    outputFloatScratch[idx + 1] *= envGain
+                    idx += 2
+                }
+
+                // 9. Apply complete PlayFi DSP chain (EQ, Reverb, Sub Bass, Treble, Channel, Adjust)
+                val dsp = processor
+                if (dsp != null) {
+                    val cfg = currentConfig
+                    if (lastAppliedDspConfig !== cfg) {
+                        dsp.applyConfig(cfg)
+                        lastAppliedDspConfig = cfg
+                    }
+                    dsp.processBlock(outputFloatScratch, chunkFrames)
+                }
+
+                // 10. Convert processed stereo float -> 16-bit PCM with sample-rate-normalized stereo ducking
+                if (cachedDuckSr != sampleRate) {
+                    cachedDuckSr = sampleRate
+                    cachedDuckAlpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate.toDouble() * 0.006)))
+                        .toFloat().coerceIn(0.0005f, 0.02f)
+                }
+                val duckAlpha = cachedDuckAlpha
+                val gTarget = targetGain
+                for (f in 0 until chunkFrames) {
+                    smoothGain += (gTarget - smoothGain) * duckAlpha
+                    val base = f * 2
+                    val rawL = outputFloatScratch[base] * smoothGain
+                    val rawR = outputFloatScratch[base + 1] * smoothGain
+                    val lOut = if (rawL.isFinite()) rawL.coerceIn(-1f, 1f) else 0f
+                    val rOut = if (rawR.isFinite()) rawR.coerceIn(-1f, 1f) else 0f
+                    outputPcmScratch[base] = (lOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
+                    outputPcmScratch[base + 1] = (rOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
+                }
+
+                // 11. Feed AudioTrack cleanly without blocking Decoder or spamming HAL Binder IPC
+                val needed = chunkFrames * 2
+                var targetTrack = track
+                var deadRetries = 0
+                var writeErrors = 0
+                var zeroWriteStartNs = 0L
+                var zeroWriteRefHead = 0L
+                var written = 0
+                while (written < needed && !released && outputExecSeq == requestedSeekSeq) {
+                    if (paused && (!awaitingSyncedStart || prefillNotifiedCallbackGen == activeCallbackSeekGen)) {
+                        zeroWriteStartNs = 0L
+                        synchronized(lock) {
+                            while (paused && !released && outputExecSeq == requestedSeekSeq &&
+                                (!awaitingSyncedStart || prefillNotifiedCallbackGen == activeCallbackSeekGen)
+                            ) {
+                                try {
+                                    lock.wait(60L)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                            }
+                        }
+                        if (released || outputExecSeq != requestedSeekSeq) break
+                        checkAndHandlePendingResume(track)
+                        targetTrack = track
+                        continue
+                    }
+                    val curTrack = targetTrack ?: break
+                    val res = try {
+                        curTrack.write(
+                            outputPcmScratch,
+                            written,
+                            needed - written,
+                            AudioTrack.WRITE_NON_BLOCKING,
+                        )
+                    } catch (_: RuntimeException) {
+                        if (released || outputExecSeq != requestedSeekSeq) break
+                        AudioTrack.ERROR_DEAD_OBJECT
+                    }
+                    val pausedForCaller = paused && (!awaitingSyncedStart || prefillNotifiedCallbackGen == activeCallbackSeekGen)
+                    if (res == AudioTrack.ERROR_DEAD_OBJECT) {
+                        zeroWriteStartNs = 0L
+                        if (pausedForCaller) {
+                            synchronized(lock) {
+                                if (!released && !errored && !completed) {
+                                    needsTrackRebuild = true
+                                    trackStartedFlag = false
+                                    currentTrackVolume = 0f
+                                }
+                            }
+                            break
+                        }
+                        if (deadRetries < 3) {
+                            deadRetries++
+                            val rebuilt = rebuildDeadTrack() ?: break
+                            lastCachedHeadFrames = 0L
+                            lastHeadQueryNs = 0L
+                            headOffsetFrames = 0L
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                            }
+                            targetTrack = rebuilt
+                            continue
+                        }
+                        throw IllegalStateException("AudioTrack dead object recovery failed")
+                    }
+                    if (res < 0) {
+                        zeroWriteStartNs = 0L
+                        if (pausedForCaller) {
+                            synchronized(lock) {
+                                if (!released && !errored && !completed) {
+                                    needsTrackRebuild = true
+                                    trackStartedFlag = false
+                                    currentTrackVolume = 0f
+                                }
+                            }
+                            break
+                        }
+                        writeErrors++
                         try {
-                            lock.wait(60L)
+                            Thread.sleep(5L)
                         } catch (_: InterruptedException) {
                             break
                         }
+                        if (writeErrors >= 3 && deadRetries < 3) {
+                            writeErrors = 0
+                            deadRetries++
+                            val rebuilt = rebuildDeadTrack() ?: break
+                            lastCachedHeadFrames = 0L
+                            lastHeadQueryNs = 0L
+                            headOffsetFrames = 0L
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                            }
+                            targetTrack = rebuilt
+                            continue
+                        }
+                        if (writeErrors >= 10) {
+                            throw IllegalStateException("AudioTrack write failed repeatedly (code=$res)")
+                        }
+                        continue
                     }
-                }
-                if (released) break
-
-                // Rebuild AudioTrack immediately only when active (never fight AudioFlinger while paused by another app)
-                if (needsTrackRebuild && (!paused || (awaitingSyncedStart && prefillNotifiedGen != activeExecSeekGen))) {
-                    needsTrackRebuild = false
-                    val rebuilt = rebuildDeadTrack()
-                    if (rebuilt == null) {
-                        throw IllegalStateException("AudioTrack rebuild after resume failed")
-                    }
-                    lastCachedHeadFrames = 0L
-                    lastHeadQueryNs = 0L
-                    headOffsetFrames = 0L
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
-                    }
-                }
-
-                // Handle seek cleanly with immediate flush + codec flush + DSP state reset + sample-exact trim
-                val seekTargetPair: Pair<Int, Long>? = synchronized(lock) {
-                    if (hasPendingSeek) {
-                        hasPendingSeek = false
-                        pendingSeekMs to pendingSeekGen
-                    } else {
-                        null
-                    }
-                }
-                if (seekTargetPair != null) {
-                    val (seekTargetMs, seekGen) = seekTargetPair
-                    activeExecSeekGen = seekGen
-                    prefillReadyForGen = -1L
-                    prefillNotifiedGen = -1L
-                    val activeTrack = track
-                    if (activeTrack != null) {
+                    writeErrors = 0
+                    if (res == 0) {
+                        if (awaitingSyncedStart && prefillBytes > 0) {
+                            notifySeekPrefillReadyIfNeeded()
+                            break
+                        }
+                        if (!trackStartedFlag && !paused && !awaitingSyncedStart &&
+                            (prefillBytes > 0 || framesWrittenSinceFlush > 0L)
+                        ) {
+                            val canStart = synchronized(lock) {
+                                !paused && !released && !awaitingSyncedStart && track === curTrack
+                            }
+                            var startGen: Long? = null
+                            if (canStart) {
+                                val playOk = runCatching {
+                                    if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
+                                        throw IllegalStateException("AudioTrack uninitialized")
+                                    }
+                                    curTrack.setVolume(0f)
+                                    curTrack.play()
+                                    applyTrackPlaybackSpeed(curTrack, targetSpeed)
+                                    true
+                                }.getOrDefault(false)
+                                if (playOk) {
+                                    var rollbackPause = false
+                                    startGen = synchronized(lock) {
+                                        if (paused || released || awaitingSyncedStart || track !== curTrack) {
+                                            rollbackPause = true
+                                            null
+                                        } else {
+                                            currentTrackVolume = 0f
+                                            trackStartedFlag = true
+                                            ++volumeRampGeneration
+                                        }
+                                    }
+                                    if (rollbackPause) {
+                                        runCatching { curTrack.pause() }
+                                    }
+                                }
+                            }
+                            if (startGen != null) {
+                                startTrackFadeIn(curTrack, 0f, startGen)
+                                notifyPlaybackStarted(currentPosMsInternal)
+                                zeroWriteStartNs = 0L
+                                continue
+                            } else if (!paused && !released && !awaitingSyncedStart && deadRetries < 3) {
+                                deadRetries++
+                                val rebuilt = rebuildDeadTrack() ?: break
+                                lastCachedHeadFrames = 0L
+                                lastHeadQueryNs = 0L
+                                headOffsetFrames = 0L
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                    lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                }
+                                targetTrack = rebuilt
+                                continue
+                            }
+                        } else if (trackStartedFlag && !paused && !awaitingSyncedStart) {
+                            val nowNs = System.nanoTime()
+                            if (zeroWriteStartNs == 0L) {
+                                zeroWriteStartNs = nowNs
+                                zeroWriteRefHead = lastCachedHeadFrames
+                            } else if (nowNs - zeroWriteStartNs >= STUCK_CHECK_INTERVAL_NS) {
+                                val state = runCatching { curTrack.state }.getOrDefault(AudioTrack.STATE_UNINITIALIZED)
+                                val playState = runCatching { curTrack.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
+                                if (state != AudioTrack.STATE_INITIALIZED) {
+                                    if (deadRetries < 3) {
+                                        deadRetries++
+                                        zeroWriteStartNs = 0L
+                                        val rebuilt = rebuildDeadTrack() ?: break
+                                        lastCachedHeadFrames = 0L
+                                        lastHeadQueryNs = 0L
+                                        headOffsetFrames = 0L
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                            lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                        }
+                                        targetTrack = rebuilt
+                                        continue
+                                    }
+                                } else if (playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                    val canRecover = synchronized(lock) {
+                                        !paused && !released && !awaitingSyncedStart && track === curTrack
+                                    }
+                                    var recoveredGen: Long? = null
+                                    if (canRecover) {
+                                        val ok = runCatching {
+                                            curTrack.setVolume(0f)
+                                            curTrack.play()
+                                            applyTrackPlaybackSpeed(curTrack, targetSpeed)
+                                            true
+                                        }.getOrDefault(false)
+                                        if (ok) {
+                                            var rollbackPause = false
+                                            recoveredGen = synchronized(lock) {
+                                                if (paused || released || awaitingSyncedStart || track !== curTrack) {
+                                                    rollbackPause = true
+                                                    null
+                                                } else {
+                                                    currentTrackVolume = 0f
+                                                    ++volumeRampGeneration
+                                                }
+                                            }
+                                            if (rollbackPause) {
+                                                runCatching { curTrack.pause() }
+                                            }
+                                        }
+                                    }
+                                    if (recoveredGen != null) {
+                                        startTrackFadeIn(curTrack, 0f, recoveredGen)
+                                        zeroWriteStartNs = 0L
+                                        continue
+                                    }
+                                } else if (nowNs - zeroWriteStartNs >= STUCK_HEAD_TIMEOUT_NS) {
+                                    val curHead = runCatching {
+                                        curTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                    }.getOrDefault(zeroWriteRefHead)
+                                    zeroWriteStartNs = nowNs
+                                    if (curHead == zeroWriteRefHead && deadRetries < 3) {
+                                        deadRetries++
+                                        val rebuilt = rebuildDeadTrack() ?: break
+                                        lastCachedHeadFrames = 0L
+                                        lastHeadQueryNs = 0L
+                                        headOffsetFrames = 0L
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                            lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                        }
+                                        targetTrack = rebuilt
+                                        continue
+                                    }
+                                    zeroWriteRefHead = curHead
+                                }
+                            }
+                        }
                         synchronized(lock) {
-                            ++volumeRampGeneration
-                            trackStartedFlag = false
-                        }
-                        currentTrackVolume = 0f
-                        runCatching {
-                            activeTrack.setVolume(0f)
-                            activeTrack.pause()
-                            activeTrack.flush()
+                            if (!paused && !released && outputExecSeq == requestedSeekSeq) {
+                                try {
+                                    lock.wait(if (videoSyncMode) 4L else 10L)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                            }
                         }
                     } else {
-                        synchronized(lock) { trackStartedFlag = false }
+                        zeroWriteStartNs = 0L
+                        written += res
+                        framesWrittenSinceFlush += (res / 2).toLong()
                     }
-                    val seekUs = seekTargetMs.toLong() * 1000L
+                    if (!trackStartedFlag && !released) {
+                        prefillBytes += res * 2
+                        val extraPrefillMs = underrunMonitor.adaptiveExtraPrefillMs
+                        val prefillThreshold = if (videoSyncMode) {
+                            ((sampleRate.toLong() * 4L * (VIDEO_PREFILL_MS + extraPrefillMs)) / 1000L).toInt()
+                                .coerceAtLeast(DSP_BLOCK_FRAMES * 4 * 2)
+                                .coerceAtMost(trackBufferBytes / 2)
+                        } else {
+                            ((sampleRate.toLong() * 4L * (AUDIO_PREFILL_MS + extraPrefillMs)) / 1000L).toInt()
+                                .coerceAtLeast(DSP_BLOCK_FRAMES * 4 * 4)
+                                .coerceAtMost((trackBufferBytes * 2) / 3)
+                        }
+                        if (prefillBytes >= prefillThreshold) {
+                            if (awaitingSyncedStart) {
+                                notifySeekPrefillReadyIfNeeded()
+                                if (paused) break
+                            } else if (!paused) {
+                                val canStart = synchronized(lock) {
+                                    !paused && !released && !awaitingSyncedStart && track === curTrack
+                                }
+                                var startGen: Long? = null
+                                if (canStart) {
+                                    val playOk = runCatching {
+                                        if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
+                                            throw IllegalStateException("AudioTrack uninitialized")
+                                        }
+                                        curTrack.setVolume(0f)
+                                        curTrack.play()
+                                        applyTrackPlaybackSpeed(curTrack, targetSpeed)
+                                        true
+                                    }.getOrDefault(false)
+                                    if (playOk) {
+                                        var rollbackPause = false
+                                        startGen = synchronized(lock) {
+                                            if (paused || released || awaitingSyncedStart || track !== curTrack) {
+                                                rollbackPause = true
+                                                null
+                                            } else {
+                                                currentTrackVolume = 0f
+                                                trackStartedFlag = true
+                                                ++volumeRampGeneration
+                                            }
+                                        }
+                                        if (rollbackPause) {
+                                            runCatching { curTrack.pause() }
+                                        }
+                                    }
+                                }
+                                if (startGen != null) {
+                                    startTrackFadeIn(curTrack, 0f, startGen)
+                                    notifyPlaybackStarted(currentPosMsInternal)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 12. Query AudioTrack playback head & monitor underruns without turning hiccups into freezes
+                val activeTrackForPos = track
+                val headFrames = if (trackStartedFlag && activeTrackForPos != null && outputExecSeq == requestedSeekSeq) {
+                    val nowNs = System.nanoTime()
+                    val headIntervalNs = if (videoSyncMode) HEAD_QUERY_INTERVAL_NS else HEAD_QUERY_INTERVAL_AUDIO_NS
+                    if (nowNs - lastHeadQueryNs >= headIntervalNs) {
+                        lastHeadQueryNs = nowNs
+                        val rawHead = runCatching {
+                            activeTrackForPos.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                        }.getOrDefault(framesWrittenSinceFlush + headOffsetFrames)
+                        if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
+                            headOffsetFrames = rawHead
+                        } else if (rawHead < headOffsetFrames) {
+                            headOffsetFrames = 0L
+                        }
+                        val halConsumedFrames = (rawHead - headOffsetFrames).coerceAtLeast(0L)
+                        val sinkPresentedFrames = if (videoSyncMode &&
+                            runCatching { activeTrackForPos.getTimestamp(audioTimestamp) }.getOrDefault(false)
+                        ) {
+                            val tsAgeNs = nowNs - audioTimestamp.nanoTime
+                            val relTsFrame = audioTimestamp.framePosition - headOffsetFrames
+                            if (tsAgeNs in 0L..250_000_000L && relTsFrame in 0L..framesWrittenSinceFlush) {
+                                val effSpeedForTs = (targetSpeed * driftCompensationRatio).coerceIn(0.25f, 3.0f)
+                                val elapsedAudioFrames = ((tsAgeNs.toDouble() * activeSampleRate * effSpeedForTs) / 1_000_000_000.0).toLong()
+                                val rawSinkFrames = (relTsFrame + elapsedAudioFrames).coerceIn(0L, halConsumedFrames)
+                                maxOf(lastCachedHeadFrames.coerceAtMost(halConsumedFrames), rawSinkFrames)
+                            } else {
+                                maxOf(lastCachedHeadFrames.coerceAtMost(halConsumedFrames), halConsumedFrames)
+                            }
+                        } else {
+                            maxOf(lastCachedHeadFrames.coerceAtMost(halConsumedFrames), halConsumedFrames)
+                        }
+                        lastCachedHeadFrames = sinkPresentedFrames
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                            nowNs - lastUnderrunQueryNs >= UNDERRUN_QUERY_INTERVAL_NS
+                        ) {
+                            lastUnderrunQueryNs = nowNs
+                            val underruns = runCatching { activeTrackForPos.underrunCount }.getOrDefault(lastUnderrunCount)
+                            if (underruns > lastUnderrunCount) {
+                                val delta = underruns - lastUnderrunCount
+                                lastUnderrunCount = underruns
+                                underrunCountObserved = underruns
+                                if (underrunMonitor.recordUnderruns(delta)) {
+                                    underrunRecoveryCount = underrunMonitor.recoveryCount
+                                    val queuedFrames = (framesWrittenSinceFlush - lastCachedHeadFrames).coerceAtLeast(0L)
+                                    val minSafeFrames = (activeSampleRate.toLong() * REBUFFER_MIN_SAFE_MS) / 1000L
+                                    val isPlayingState = runCatching {
+                                        activeTrackForPos.playState == AudioTrack.PLAYSTATE_PLAYING
+                                    }.getOrDefault(true)
+                                    val bufferCapacityFrames = (trackBufferBytes / 4L).coerceAtLeast(1L)
+                                    val ringHasBufferedAudio = ring.availableFramesFor(curGen) > 0
+                                    if (!isPlayingState && !paused && !released) {
+                                        runCatching {
+                                            inputEnvelope.beginFadeIn()
+                                            activeTrackForPos.setVolume(0f)
+                                            activeTrackForPos.play()
+                                            applyTrackPlaybackSpeed(activeTrackForPos, targetSpeed)
+                                            startTrackFadeIn(activeTrackForPos, 0f, synchronized(lock) { ++volumeRampGeneration })
+                                        }
+                                    } else if (!videoSyncMode && !paused && !released && !ringHasBufferedAudio &&
+                                        underrunMonitor.shouldPauseAndRebuffer(
+                                            nowMs = nowNs / 1_000_000L,
+                                            delta = delta,
+                                            queuedFrames = queuedFrames,
+                                            minSafeFrames = minSafeFrames,
+                                            bufferCapacityFrames = bufferCapacityFrames,
+                                            isPlayingState = isPlayingState,
+                                        )
+                                    ) {
+                                        // Only rebuffer if BOTH lookahead ring & AudioTrack HAL completely ran dry
+                                        val didTransition = synchronized(lock) {
+                                            if (!paused && !released && track === activeTrackForPos) {
+                                                ++volumeRampGeneration
+                                                currentTrackVolume = 0f
+                                                trackStartedFlag = false
+                                                prefillBytes = (queuedFrames * 4L)
+                                                    .coerceIn(0L, (trackBufferBytes / 2).toLong())
+                                                    .toInt()
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        if (didTransition) {
+                                            inputEnvelope.resetSilent()
+                                            runCatching {
+                                                activeTrackForPos.setVolume(0f)
+                                                activeTrackForPos.pause()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    lastCachedHeadFrames
+                } else {
+                    framesWrittenSinceFlush
+                }
+
+                // 13. Update audible media timestamp cleanly from PopMeta PTS
+                if (popMeta.endPtsMs >= 0L && outputExecSeq == requestedSeekSeq && trackStartedFlag) {
+                    val audibleMs = PlayFiVideoAudioSync.computeAudiblePositionMs(
+                        chunkPtsMs = popMeta.endPtsMs,
+                        framesWrittenSinceFlush = framesWrittenSinceFlush,
+                        playbackHeadFrames = headFrames,
+                        bufferCapacityFrames = (trackBufferBytes / 4).toLong(),
+                        sampleRate = activeSampleRate,
+                        basePtsMsAtFlush = basePtsMsAtFlush,
+                        durationMs = durationMsInternal.toLong(),
+                        trackStarted = trackStartedFlag,
+                    )
+                    currentPosMsInternal = audibleMs
+                }
+            }
+
+            if (completedNormally && !released && !videoSyncMode) {
+                completed = true
+            }
+        } catch (t: Throwable) {
+            errored = true
+            if (!released) {
+                mainHandler.post {
+                    if (!released) onError(t)
+                }
+            }
+        } finally {
+            workerAlive = false
+            ringBufferRef?.wakeAll()
+            val toJoinDecoder = decoderThread
+            if (toJoinDecoder != null) {
+                runCatching { toJoinDecoder.interrupt() }
+                runCatching { toJoinDecoder.join(400L) }
+            }
+            decoderThreadRef = null
+            audioTrackRef = null
+            trackStartedFlag = false
+            currentTrackVolume = 0f
+            runCatching {
+                track?.setVolume(0f)
+                track?.pause()
+                track?.flush()
+                track?.release()
+            }
+            runCatching {
+                codec?.stop()
+                codec?.release()
+            }
+            runCatching {
+                extractor?.release()
+            }
+            if (completedNormally && !released) {
+                mainHandler.post {
+                    if (!released) onCompletion()
+                }
+            }
+        }
+    }
+
+    /**
+     * Producer loop executing solely on `PlayFi-Decoder` (`THREAD_PRIORITY_AUDIO`).
+     * Isolates all `MediaExtractor` storage/FUSE reads and `MediaCodec` Binder IPC into
+     * [ring], releasing output buffers immediately so AudioTrack refills never stall.
+     */
+    private fun runDecoderProducer(
+        extractor: MediaExtractor,
+        codec: MediaCodec,
+        ring: PlayFiStereoPcmRingBuffer,
+        initialSampleRate: Int,
+        initialChannelCount: Int,
+        initialTrimBeforeUs: Long,
+    ) {
+        runCatching {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+        }
+        try {
+            var decoderSr = initialSampleRate
+            var decoderCh = initialChannelCount
+            var decoderEnc = AudioFormat.ENCODING_PCM_16BIT
+            var trimBeforeUs = initialTrimBeforeUs
+            var totalTrimmedFrames = 0L
+            var inputEos = false
+            var outputEos = false
+            var eosStallCount = 0
+            var codecStallCount = 0
+            val bufferInfo = MediaCodec.BufferInfo()
+            var decoderFloatScratch = FloatArray(8_192 * 2)
+            var byteReadScratch = ByteArray(8_192 * 8 * 2)
+
+            while (!released && !Thread.currentThread().isInterrupted) {
+                // 1. Apply any pending seek barrier deterministically on Producer side
+                if (decoderExecSeq != requestedSeekSeq) {
+                    val targetPair = synchronized(lock) {
+                        requestedSeekMs to requestedSeekSeq
+                    }
+                    val (seekTargetMs, seekSeq) = targetPair
+                    val seekUs = seekTargetMs.toLong() * 1_000L
+                    ring.fenceToGeneration(seekSeq)
                     extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     if (seekUs > 0L) {
                         val landedUs = extractor.sampleTime
@@ -1046,41 +2071,53 @@ class PlayFiPcmAudioPlayer(
                         }
                     }
                     codec.flush()
-                    processor?.resetStates()
-                    inputEnvelope.resetSilent()
-                    prefillBytes = 0
-                    framesWrittenSinceFlush = 0L
-                    lastCachedHeadFrames = 0L
-                    lastHeadQueryNs = 0L
-                    headOffsetFrames = 0L
-                    driftCompensationRatio = 1.0f
-                    pendingDriftUpdate = true
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        lastUnderrunCount = runCatching { track?.underrunCount ?: 0 }.getOrDefault(0)
-                    }
-                    basePtsMsAtFlush = seekTargetMs.toLong()
-                    hasCapturedFirstPtsAfterFlush = false
+                    pendingFormatBarrier = null
+                    ring.resetForGeneration(seekSeq, computeLookaheadCapacityFrames(decoderSr))
                     trimBeforeUs = if (seekTargetMs > 0) seekUs else 0L
                     totalTrimmedFrames = 0L
                     inputEos = false
                     outputEos = false
                     eosStallCount = 0
                     codecStallCount = 0
-                    currentPosMsInternal = seekTargetMs.toLong()
+                    decoderExecSeq = seekSeq
+                    ring.wakeConsumer()
                     continue
                 }
 
-                // Apply any deferred speed or drift-compensation PlaybackParams exclusively on the audio worker thread
-                val paramTrack = track
-                if (paramTrack != null && trackStartedFlag && !paused) {
-                    maybeApplyPendingPlaybackParams(paramTrack)
+                // 2. Wait cleanly if a sample-rate change barrier is waiting on Consumer drain
+                val fmtWait = pendingFormatBarrier
+                if (fmtWait != null) {
+                    ring.waitForSpace(decoderExecSeq, 10L) {
+                        released || decoderExecSeq != requestedSeekSeq || pendingFormatBarrier == null
+                    }
+                    if (pendingFormatBarrier == null && fmtWait.newSampleRate != decoderSr) {
+                        decoderSr = fmtWait.newSampleRate
+                    }
+                    continue
                 }
 
-                // 1. Feed compressed input packets non-blockingly so we NEVER stall draining output
+                // 3. Sleep cleanly once current generation reached EOS until seek/release
+                if (outputEos) {
+                    ring.waitForSpace(decoderExecSeq, 60L) {
+                        released || decoderExecSeq != requestedSeekSeq
+                    }
+                    continue
+                }
+
+                // 4. Wait if lookahead ring (~2.5s) is already full
+                val curGen = decoderExecSeq
+                if (ring.freeFramesFor(curGen) <= 0) {
+                    ring.waitForSpace(curGen, 25L) {
+                        released || decoderExecSeq != requestedSeekSeq || ring.freeFramesFor(curGen) > 0
+                    }
+                    continue
+                }
+
+                // 5. Feed compressed input packets non-blockingly
                 var madeProgress = false
                 if (!inputEos) {
                     var fedCount = 0
-                    while (fedCount < 4 && !released) {
+                    while (fedCount < 4 && !released && decoderExecSeq == requestedSeekSeq) {
                         val inIndex = codec.dequeueInputBuffer(0L)
                         if (inIndex < 0) break
                         madeProgress = true
@@ -1113,27 +2150,23 @@ class PlayFiPcmAudioPlayer(
                     }
                 }
 
-                // 2. Drain decoded PCM frames non-blockingly; wait only when both sides idle
+                // 6. Drain decoded PCM buffer and push directly to ring, freeing codec buffer immediately
                 val outTimeout = if (madeProgress) 0L else IDLE_WAIT_US
                 val outIndex = codec.dequeueOutputBuffer(bufferInfo, outTimeout)
                 when {
                     outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (!paused) {
-                            if (inputEos) {
-                                eosStallCount++
-                                if (eosStallCount >= EOS_STALL_LIMIT) {
-                                    outputEos = true
-                                }
-                            } else if (!madeProgress) {
-                                codecStallCount++
-                                if (codecStallCount >= CODEC_STALL_LIMIT) {
-                                    throw IllegalStateException("Audio MediaCodec decoder stalled")
-                                }
-                            } else {
-                                codecStallCount = 0
+                        if (inputEos) {
+                            eosStallCount++
+                            if (eosStallCount >= EOS_STALL_LIMIT) {
+                                outputEos = true
+                                ring.markEndOfStream(curGen)
+                            }
+                        } else if (!madeProgress) {
+                            codecStallCount++
+                            if (codecStallCount >= CODEC_STALL_LIMIT) {
+                                throw IllegalStateException("Audio MediaCodec decoder stalled")
                             }
                         } else {
-                            eosStallCount = 0
                             codecStallCount = 0
                         }
                     }
@@ -1144,60 +2177,51 @@ class PlayFiPcmAudioPlayer(
                         val newSr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
                         } else {
-                            sampleRate
+                            decoderSr
                         }
                         val newCh = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
                         } else {
-                            channelCount
+                            decoderCh
                         }
                         val newEnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                             fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
                         ) {
                             fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                         } else {
-                            AudioFormat.ENCODING_PCM_16BIT
+                            decoderEnc
                         }
-                        if (newSr != sampleRate) {
-                            runCatching {
-                                track?.pause()
-                                track?.flush()
-                                track?.release()
-                            }
-                            track = initTrackAndProcessor(newSr, newCh, newEnc)
-                            audioTrackRef = track
-                            lastCachedHeadFrames = 0L
-                            lastHeadQueryNs = 0L
-                            headOffsetFrames = 0L
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                lastUnderrunCount = runCatching { track?.underrunCount ?: 0 }.getOrDefault(0)
-                            }
-                        } else {
-                            channelCount = newCh
-                            pcmEncoding = newEnc
+                        decoderCh = newCh
+                        decoderEnc = newEnc
+                        if (newSr != decoderSr) {
+                            pendingFormatBarrier = FormatChangeBarrier(
+                                generation = curGen,
+                                newSampleRate = newSr,
+                                newChannelCount = newCh,
+                                newPcmEncoding = newEnc,
+                                atWriteFrame = ring.currentWriteCursor(),
+                            )
+                            ring.wakeConsumer()
                         }
                     }
-
                     outIndex >= 0 -> {
                         eosStallCount = 0
                         codecStallCount = 0
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            outputEos = true
-                        }
+                        val isEndFlag = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val outBuf = codec.getOutputBuffer(outIndex)
-                        if (outBuf != null && bufferInfo.size > 0 && !released) {
+                        if (outBuf != null && bufferInfo.size > 0 && !released && decoderExecSeq == requestedSeekSeq) {
                             val safeOffset = bufferInfo.offset.coerceIn(0, outBuf.capacity())
                             val safeEnd = (safeOffset + bufferInfo.size).coerceIn(safeOffset, outBuf.capacity())
                             outBuf.position(safeOffset)
                             outBuf.limit(safeEnd)
                             outBuf.order(ByteOrder.LITTLE_ENDIAN)
 
-                            val bytesPerSample = when (pcmEncoding) {
+                            val bytesPerSample = when (decoderEnc) {
                                 AudioFormat.ENCODING_PCM_FLOAT, ENCODING_PCM_32BIT_COMPAT -> 4
                                 ENCODING_PCM_24BIT_PACKED_COMPAT -> 3
                                 else -> 2
                             }
-                            val bytesPerFrame = bytesPerSample * channelCount
+                            val bytesPerFrame = bytesPerSample * decoderCh
                             val totalFrames = if (bytesPerFrame > 0) outBuf.remaining() / bytesPerFrame else 0
 
                             if (totalFrames > 0) {
@@ -1206,16 +2230,20 @@ class PlayFiPcmAudioPlayer(
                                     val skip = PlayFiVideoAudioSync.computeTrimSkipFrames(
                                         bufferPtsUs = bufferInfo.presentationTimeUs,
                                         frameCount = totalFrames,
-                                        sampleRate = sampleRate,
+                                        sampleRate = decoderSr,
                                         trimBeforeUs = trimBeforeUs,
                                     )
-                                    val maxTrimFrames = sampleRate.toLong() * MAX_TRIM_SECONDS
+                                    val maxTrimFrames = decoderSr.toLong() * MAX_TRIM_SECONDS
                                     if (bufferInfo.presentationTimeUs < 0L || totalTrimmedFrames + skip > maxTrimFrames) {
                                         trimBeforeUs = 0L
                                         totalTrimmedFrames = 0L
                                     } else if (skip >= totalFrames) {
                                         totalTrimmedFrames += totalFrames
                                         codec.releaseOutputBuffer(outIndex, false)
+                                        if (isEndFlag) {
+                                            outputEos = true
+                                            ring.markEndOfStream(curGen)
+                                        }
                                         continue
                                     } else {
                                         if (skip > 0) {
@@ -1229,48 +2257,19 @@ class PlayFiPcmAudioPlayer(
                                     }
                                 }
 
-                                if (!hasCapturedFirstPtsAfterFlush && bufferInfo.presentationTimeUs >= 0L) {
-                                    hasCapturedFirstPtsAfterFlush = true
-                                    val actualFirstMs = (bufferInfo.presentationTimeUs / 1000L) +
-                                        ((startFrameOffset.toLong() * 1000L) / sampleRate.coerceAtLeast(8_000))
-                                    basePtsMsAtFlush = actualFirstMs.coerceAtLeast(0L)
-                                    currentPosMsInternal = basePtsMsAtFlush
-                                }
-
-                                val dsp = processor
-                                val activeTrack = track
-                                var frameOffset = startFrameOffset
-                                while (frameOffset < totalFrames && !released && !hasPendingSeek) {
-                                    if (paused) {
-                                        synchronized(lock) {
-                                            while (paused && !released && !hasPendingSeek) {
-                                                try {
-                                                    lock.wait(80L)
-                                                } catch (_: InterruptedException) {
-                                                    break
-                                                }
-                                            }
-                                        }
-                                        if (released || hasPendingSeek) break
+                                val framesRemaining = totalFrames - startFrameOffset
+                                if (framesRemaining > 0) {
+                                    val neededFloats = framesRemaining * 2
+                                    if (decoderFloatScratch.size < neededFloats) {
+                                        decoderFloatScratch = FloatArray(neededFloats)
                                     }
-
-                                    val chunkFrames = minOf(DSP_BLOCK_FRAMES, totalFrames - frameOffset)
-                                    val needed = chunkFrames * 2
-                                    if (stereoFloatScratch.size < needed) {
-                                        stereoFloatScratch = FloatArray(needed)
-                                        pcmOutScratch = ShortArray(needed)
-                                    }
-
-                                    // Decode into interleaved stereo floats [-1, +1]
-                                    // Bulk-read 16-bit PCM (dominant format) to cut per-sample ByteBuffer overhead
-                                    if (pcmEncoding == AudioFormat.ENCODING_PCM_16BIT ||
-                                        (pcmEncoding != AudioFormat.ENCODING_PCM_FLOAT &&
-                                            pcmEncoding != ENCODING_PCM_32BIT_COMPAT &&
-                                            pcmEncoding != ENCODING_PCM_24BIT_PACKED_COMPAT)
+                                    if (decoderEnc == AudioFormat.ENCODING_PCM_16BIT ||
+                                        (decoderEnc != AudioFormat.ENCODING_PCM_FLOAT &&
+                                            decoderEnc != ENCODING_PCM_32BIT_COMPAT &&
+                                            decoderEnc != ENCODING_PCM_24BIT_PACKED_COMPAT)
                                     ) {
-                                        val availFrames = minOf(chunkFrames, outBuf.remaining() / bytesPerFrame)
-                                        val samplesToRead = availFrames * channelCount
-                                        val bytesToRead = samplesToRead * 2
+                                        val availFrames = minOf(framesRemaining, outBuf.remaining() / bytesPerFrame)
+                                        val bytesToRead = availFrames * decoderCh * 2
                                         if (byteReadScratch.size < bytesToRead) {
                                             byteReadScratch = ByteArray(bytesToRead)
                                         }
@@ -1282,7 +2281,7 @@ class PlayFiPcmAudioPlayer(
                                         for (f in 0 until availFrames) {
                                             var l = 0f
                                             var r = 0f
-                                            when (channelCount) {
+                                            when (decoderCh) {
                                                 1 -> {
                                                     val lo = byteReadScratch[bI].toInt() and 0xFF
                                                     val hi = byteReadScratch[bI + 1].toInt()
@@ -1308,7 +2307,7 @@ class PlayFiPcmAudioPlayer(
                                                     bI += 4
                                                     l = ((hiL shl 8) or loL).toShort() * INV_INT16
                                                     r = ((hiR shl 8) or loR).toShort() * INV_INT16
-                                                    val extra = channelCount - 2
+                                                    val extra = decoderCh - 2
                                                     var sumExtra = 0f
                                                     for (c in 0 until extra) {
                                                         val loE = byteReadScratch[bI].toInt() and 0xFF
@@ -1321,578 +2320,110 @@ class PlayFiPcmAudioPlayer(
                                                     r = (r + fold) * 0.85f
                                                 }
                                             }
-                                            val envGain = inputEnvelope.nextGain()
-                                            stereoFloatScratch[outI] = (l.coerceIn(-1f, 1f) * envGain)
-                                            stereoFloatScratch[outI + 1] = (r.coerceIn(-1f, 1f) * envGain)
+                                            decoderFloatScratch[outI] = l.coerceIn(-1f, 1f)
+                                            decoderFloatScratch[outI + 1] = r.coerceIn(-1f, 1f)
                                             outI += 2
                                         }
-                                        for (f in availFrames until chunkFrames) {
-                                            stereoFloatScratch[outI] = 0f
-                                            stereoFloatScratch[outI + 1] = 0f
+                                        for (f in availFrames until framesRemaining) {
+                                            decoderFloatScratch[outI] = 0f
+                                            decoderFloatScratch[outI + 1] = 0f
                                             outI += 2
                                         }
                                     } else {
                                         var outI = 0
-                                        for (f in 0 until chunkFrames) {
+                                        for (f in 0 until framesRemaining) {
                                             if (outBuf.remaining() < bytesPerFrame) {
-                                                stereoFloatScratch[outI] = 0f
-                                                stereoFloatScratch[outI + 1] = 0f
+                                                decoderFloatScratch[outI] = 0f
+                                                decoderFloatScratch[outI + 1] = 0f
                                                 outI += 2
                                                 continue
                                             }
                                             var l = 0f
                                             var r = 0f
-                                            when (channelCount) {
+                                            when (decoderCh) {
                                                 1 -> {
-                                                    val m = readSampleAsFloat(outBuf, pcmEncoding)
+                                                    val m = readSampleAsFloat(outBuf, decoderEnc)
                                                     l = m
                                                     r = m
                                                 }
                                                 2 -> {
-                                                    l = readSampleAsFloat(outBuf, pcmEncoding)
-                                                    r = readSampleAsFloat(outBuf, pcmEncoding)
+                                                    l = readSampleAsFloat(outBuf, decoderEnc)
+                                                    r = readSampleAsFloat(outBuf, decoderEnc)
                                                 }
                                                 else -> {
-                                                    l = readSampleAsFloat(outBuf, pcmEncoding)
-                                                    r = readSampleAsFloat(outBuf, pcmEncoding)
-                                                    val extra = channelCount - 2
+                                                    l = readSampleAsFloat(outBuf, decoderEnc)
+                                                    r = readSampleAsFloat(outBuf, decoderEnc)
+                                                    val extra = decoderCh - 2
                                                     var sumExtra = 0f
                                                     for (c in 0 until extra) {
-                                                        sumExtra += readSampleAsFloat(outBuf, pcmEncoding)
+                                                        sumExtra += readSampleAsFloat(outBuf, decoderEnc)
                                                     }
                                                     val fold = sumExtra * (0.5f / extra)
                                                     l = (l + fold) * 0.85f
                                                     r = (r + fold) * 0.85f
                                                 }
                                             }
-                                            val envGain = inputEnvelope.nextGain()
-                                            stereoFloatScratch[outI] = if (l.isFinite()) (l.coerceIn(-1f, 1f) * envGain) else 0f
-                                            stereoFloatScratch[outI + 1] = if (r.isFinite()) (r.coerceIn(-1f, 1f) * envGain) else 0f
+                                            decoderFloatScratch[outI] = if (l.isFinite()) l.coerceIn(-1f, 1f) else 0f
+                                            decoderFloatScratch[outI + 1] = if (r.isFinite()) r.coerceIn(-1f, 1f) else 0f
                                             outI += 2
                                         }
                                     }
 
-                                    // Apply live PlayFi DSP signal chain directly to the decoded audio block
-                                    if (dsp != null) {
-                                        val cfg = currentConfig
-                                        if (lastAppliedDspConfig !== cfg) {
-                                            dsp.applyConfig(cfg)
-                                            lastAppliedDspConfig = cfg
-                                        }
-                                        dsp.processBlock(stereoFloatScratch, chunkFrames)
-                                    }
+                                    // Release MediaCodec output buffer IMMEDIATELY after copying PCM to scratch!
+                                    codec.releaseOutputBuffer(outIndex, false)
 
-                                    // Convert processed stereo float back to 16-bit PCM with sample-rate-normalized stereo ducking
-                                    if (cachedDuckSr != sampleRate) {
-                                        cachedDuckSr = sampleRate
-                                        cachedDuckAlpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate.toDouble() * 0.006)))
-                                            .toFloat().coerceIn(0.0005f, 0.02f)
-                                    }
-                                    val duckAlpha = cachedDuckAlpha
-                                    val gTarget = targetGain
-                                    for (f in 0 until chunkFrames) {
-                                        smoothGain += (gTarget - smoothGain) * duckAlpha
-                                        val base = f * 2
-                                        val rawL = stereoFloatScratch[base] * smoothGain
-                                        val rawR = stereoFloatScratch[base + 1] * smoothGain
-                                        val lOut = if (rawL.isFinite()) rawL.coerceIn(-1f, 1f) else 0f
-                                        val rOut = if (rawR.isFinite()) rawR.coerceIn(-1f, 1f) else 0f
-                                        pcmOutScratch[base] = (lOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
-                                        pcmOutScratch[base + 1] = (rOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
-                                    }
-
-                                    // Non-blocking write loop retains unwritten frames across pause/resume, never blocks
-                                    // release()/seekTo() on a full buffer, and recovers cleanly from track/underrun errors.
-                                    var targetTrack = track
-                                    var deadRetries = 0
-                                    var writeErrors = 0
-                                    var zeroWriteStreak = 0
-                                    var zeroWriteRefHead = 0L
-                                    var written = 0
-                                    while (written < needed && !released && !hasPendingSeek) {
-                                        if (paused && (!awaitingSyncedStart || prefillNotifiedGen == activeExecSeekGen)) {
-                                            zeroWriteStreak = 0
-                                            synchronized(lock) {
-                                                while (paused && !released && !hasPendingSeek &&
-                                                    (!awaitingSyncedStart || prefillNotifiedGen == activeExecSeekGen)
-                                                ) {
-                                                    try {
-                                                        lock.wait(60L)
-                                                    } catch (_: InterruptedException) {
-                                                        break
-                                                    }
-                                                }
-                                            }
-                                            if (released || hasPendingSeek) break
-                                            targetTrack = track
-                                            continue
-                                        }
-                                        val curTrack = targetTrack ?: break
-                                        val res = try {
-                                            curTrack.write(
-                                                pcmOutScratch,
-                                                written,
-                                                needed - written,
-                                                AudioTrack.WRITE_NON_BLOCKING,
-                                            )
-                                        } catch (_: RuntimeException) {
-                                            if (released || hasPendingSeek) break
-                                            AudioTrack.ERROR_DEAD_OBJECT
-                                        }
-                                        val pausedForCaller = paused && (!awaitingSyncedStart || prefillNotifiedGen == activeExecSeekGen)
-                                        if (res == AudioTrack.ERROR_DEAD_OBJECT) {
-                                            zeroWriteStreak = 0
-                                            if (pausedForCaller) {
-                                                // Another app likely reclaimed the audio HAL during focus loss;
-                                                // defer track rebuild until PlayFi actually resumes.
-                                                synchronized(lock) {
-                                                    if (!released && !errored && !completed) {
-                                                        needsTrackRebuild = true
-                                                        trackStartedFlag = false
-                                                        currentTrackVolume = 0f
-                                                    }
-                                                }
-                                                break
-                                            }
-                                            if (deadRetries < 3) {
-                                                deadRetries++
-                                                val rebuilt = rebuildDeadTrack() ?: break
-                                                lastCachedHeadFrames = 0L
-                                                lastHeadQueryNs = 0L
-                                                headOffsetFrames = 0L
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                                    lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
-                                                }
-                                                targetTrack = rebuilt
-                                                continue
-                                            }
-                                            throw IllegalStateException("AudioTrack dead object recovery failed")
-                                        }
-                                        if (res < 0) {
-                                            zeroWriteStreak = 0
-                                            if (pausedForCaller) {
-                                                synchronized(lock) {
-                                                    if (!released && !errored && !completed) {
-                                                        needsTrackRebuild = true
-                                                        trackStartedFlag = false
-                                                        currentTrackVolume = 0f
-                                                    }
-                                                }
-                                                break
-                                            }
-                                            writeErrors++
-                                            try {
-                                                Thread.sleep(5L)
-                                            } catch (_: InterruptedException) {
-                                                break
-                                            }
-                                            if (writeErrors >= 3 && deadRetries < 3) {
-                                                writeErrors = 0
-                                                deadRetries++
-                                                val rebuilt = rebuildDeadTrack() ?: break
-                                                lastCachedHeadFrames = 0L
-                                                lastHeadQueryNs = 0L
-                                                headOffsetFrames = 0L
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                                    lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
-                                                }
-                                                targetTrack = rebuilt
-                                                continue
-                                            }
-                                            if (writeErrors >= 10) {
-                                                throw IllegalStateException("AudioTrack write failed repeatedly (code=$res)")
-                                            }
-                                            continue
-                                        }
-                                        writeErrors = 0
-                                        if (res == 0) {
-                                            if (awaitingSyncedStart && prefillBytes > 0) {
-                                                notifySeekPrefillReadyIfNeeded()
-                                                break
-                                            }
-                                            // If AudioTrack buffer is full before play() was called, start playing immediately
-                                            // instead of waiting forever on a paused/stopped buffer that cannot drain.
-                                            if (!trackStartedFlag && !paused && !awaitingSyncedStart &&
-                                                (prefillBytes > 0 || framesWrittenSinceFlush > 0L)
-                                            ) {
-                                                val canStart = synchronized(lock) {
-                                                    !paused && !released && !awaitingSyncedStart && track === curTrack
-                                                }
-                                                var startGen: Long? = null
-                                                if (canStart) {
-                                                    val playOk = runCatching {
-                                                        if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
-                                                            throw IllegalStateException("AudioTrack uninitialized")
-                                                        }
-                                                        curTrack.setVolume(0f)
-                                                        curTrack.play()
-                                                        applyTrackPlaybackSpeed(curTrack, targetSpeed)
-                                                        true
-                                                    }.getOrDefault(false)
-                                                    if (playOk) {
-                                                        var rollbackPause = false
-                                                        startGen = synchronized(lock) {
-                                                            if (paused || released || awaitingSyncedStart || track !== curTrack) {
-                                                                rollbackPause = true
-                                                                null
-                                                            } else {
-                                                                currentTrackVolume = 0f
-                                                                trackStartedFlag = true
-                                                                ++volumeRampGeneration
-                                                            }
-                                                        }
-                                                        if (rollbackPause) {
-                                                            runCatching { curTrack.pause() }
-                                                        }
-                                                    }
-                                                }
-                                                if (startGen != null) {
-                                                    startTrackFadeIn(curTrack, 0f, startGen)
-                                                    notifyPlaybackStarted(currentPosMsInternal)
-                                                    zeroWriteStreak = 0
-                                                    continue
-                                                } else if (!paused && !released && !awaitingSyncedStart && deadRetries < 3) {
-                                                    deadRetries++
-                                                    val rebuilt = rebuildDeadTrack() ?: break
-                                                    lastCachedHeadFrames = 0L
-                                                    lastHeadQueryNs = 0L
-                                                    headOffsetFrames = 0L
-                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                                        lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
-                                                    }
-                                                    targetTrack = rebuilt
-                                                    continue
-                                                }
-                                            } else if (trackStartedFlag && !paused && !awaitingSyncedStart) {
-                                                if (zeroWriteStreak == 0) {
-                                                    zeroWriteRefHead = runCatching {
-                                                        curTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                                                    }.getOrDefault(0L)
-                                                }
-                                                zeroWriteStreak++
-                                                if (zeroWriteStreak % 5 == 0) {
-                                                    val state = runCatching { curTrack.state }.getOrDefault(AudioTrack.STATE_UNINITIALIZED)
-                                                    val playState = runCatching { curTrack.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
-                                                    if (state != AudioTrack.STATE_INITIALIZED) {
-                                                        if (paused) {
-                                                            synchronized(lock) {
-                                                                if (!released && !errored && !completed) {
-                                                                    needsTrackRebuild = true
-                                                                    trackStartedFlag = false
-                                                                    currentTrackVolume = 0f
-                                                                }
-                                                            }
-                                                            break
-                                                        }
-                                                        if (deadRetries < 3) {
-                                                            deadRetries++
-                                                            zeroWriteStreak = 0
-                                                            val rebuilt = rebuildDeadTrack() ?: break
-                                                            lastCachedHeadFrames = 0L
-                                                            lastHeadQueryNs = 0L
-                                                            headOffsetFrames = 0L
-                                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                                                lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
-                                                            }
-                                                            targetTrack = rebuilt
-                                                            continue
-                                                        }
-                                                    } else if (playState != AudioTrack.PLAYSTATE_PLAYING) {
-                                                        val canRecover = synchronized(lock) {
-                                                            !paused && !released && !awaitingSyncedStart && track === curTrack
-                                                        }
-                                                        var recoveredGen: Long? = null
-                                                        if (canRecover) {
-                                                            val ok = runCatching {
-                                                                curTrack.setVolume(0f)
-                                                                curTrack.play()
-                                                                applyTrackPlaybackSpeed(curTrack, targetSpeed)
-                                                                true
-                                                            }.getOrDefault(false)
-                                                            if (ok) {
-                                                                var rollbackPause = false
-                                                                recoveredGen = synchronized(lock) {
-                                                                    if (paused || released || awaitingSyncedStart || track !== curTrack) {
-                                                                        rollbackPause = true
-                                                                        null
-                                                                    } else {
-                                                                        currentTrackVolume = 0f
-                                                                        ++volumeRampGeneration
-                                                                    }
-                                                                }
-                                                                if (rollbackPause) {
-                                                                    runCatching { curTrack.pause() }
-                                                                }
-                                                            }
-                                                        }
-                                                        if (recoveredGen != null) {
-                                                            startTrackFadeIn(curTrack, 0f, recoveredGen)
-                                                            zeroWriteStreak = 0
-                                                            continue
-                                                        }
-                                                    } else if (zeroWriteStreak >= STUCK_ZERO_WRITE_LIMIT) {
-                                                        if (paused) {
-                                                            zeroWriteStreak = 0
-                                                            break
-                                                        }
-                                                        val curHead = runCatching {
-                                                            curTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                                                        }.getOrDefault(zeroWriteRefHead)
-                                                        zeroWriteStreak = 0
-                                                        if (curHead == zeroWriteRefHead && deadRetries < 3) {
-                                                            deadRetries++
-                                                            val rebuilt = rebuildDeadTrack() ?: break
-                                                            lastCachedHeadFrames = 0L
-                                                            lastHeadQueryNs = 0L
-                                                            headOffsetFrames = 0L
-                                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                                                lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
-                                                            }
-                                                            targetTrack = rebuilt
-                                                            continue
-                                                        }
-                                                        zeroWriteRefHead = curHead
-                                                    }
-                                                }
-                                            }
-                                            synchronized(lock) {
-                                                if (!paused && !released && !hasPendingSeek) {
-                                                    try {
-                                                        lock.wait(if (videoSyncMode) 4L else 16L)
-                                                    } catch (_: InterruptedException) {
-                                                        break
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            zeroWriteStreak = 0
-                                            written += res
-                                            framesWrittenSinceFlush += (res / 2).toLong()
-                                        }
-                                        // Prefill cleanly and either notify seek barrier or fade in immediately
-                                        if (!trackStartedFlag && !released) {
-                                            prefillBytes += res * 2
-                                            val extraPrefillMs = underrunMonitor.adaptiveExtraPrefillMs
-                                            val prefillThreshold = if (videoSyncMode) {
-                                                // Tight prefill absorbs H.264/HEVC decode bursts while keeping seek barrier snappy
-                                                ((sampleRate.toLong() * 4L * (VIDEO_PREFILL_MS + extraPrefillMs)) / 1000L).toInt()
-                                                    .coerceAtLeast(DSP_BLOCK_FRAMES * 4 * 2)
-                                                    .coerceAtMost(trackBufferBytes / 2)
-                                            } else {
-                                                ((sampleRate.toLong() * 4L * (AUDIO_PREFILL_MS + extraPrefillMs)) / 1000L).toInt()
-                                                    .coerceAtLeast(DSP_BLOCK_FRAMES * 4 * 4)
-                                                    .coerceAtMost((trackBufferBytes * 2) / 3)
-                                            }
-                                            if (prefillBytes >= prefillThreshold) {
-                                                if (awaitingSyncedStart) {
-                                                    notifySeekPrefillReadyIfNeeded()
-                                                    if (paused) break
-                                                } else if (!paused) {
-                                                    val canStart = synchronized(lock) {
-                                                        !paused && !released && !awaitingSyncedStart && track === curTrack
-                                                    }
-                                                    var startGen: Long? = null
-                                                    if (canStart) {
-                                                        val playOk = runCatching {
-                                                            if (curTrack.state != AudioTrack.STATE_INITIALIZED) {
-                                                                throw IllegalStateException("AudioTrack uninitialized")
-                                                            }
-                                                            curTrack.setVolume(0f)
-                                                            curTrack.play()
-                                                            applyTrackPlaybackSpeed(curTrack, targetSpeed)
-                                                            true
-                                                        }.getOrDefault(false)
-                                                        if (playOk) {
-                                                            var rollbackPause = false
-                                                            startGen = synchronized(lock) {
-                                                                if (paused || released || awaitingSyncedStart || track !== curTrack) {
-                                                                    rollbackPause = true
-                                                                    null
-                                                                } else {
-                                                                    currentTrackVolume = 0f
-                                                                    trackStartedFlag = true
-                                                                    ++volumeRampGeneration
-                                                                }
-                                                            }
-                                                            if (rollbackPause) {
-                                                                runCatching { curTrack.pause() }
-                                                            }
-                                                        }
-                                                    }
-                                                    if (startGen != null) {
-                                                        startTrackFadeIn(curTrack, 0f, startGen)
-                                                        notifyPlaybackStarted(currentPosMsInternal)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    val activeTrackForPos = track
-                                    val headFrames = if (trackStartedFlag && activeTrackForPos != null && !hasPendingSeek) {
-                                        val nowNs = System.nanoTime()
-                                        val headIntervalNs = if (videoSyncMode) HEAD_QUERY_INTERVAL_NS else HEAD_QUERY_INTERVAL_AUDIO_NS
-                                        if (nowNs - lastHeadQueryNs >= headIntervalNs) {
-                                            lastHeadQueryNs = nowNs
-                                            val rawHead = runCatching {
-                                                activeTrackForPos.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                                            }.getOrDefault(framesWrittenSinceFlush + headOffsetFrames)
-                                            if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
-                                                headOffsetFrames = rawHead
-                                            } else if (rawHead < headOffsetFrames) {
-                                                // HAL finally reset its playback head asynchronously after flush
-                                                headOffsetFrames = 0L
-                                            }
-                                            val halConsumedFrames = (rawHead - headOffsetFrames).coerceAtLeast(0L)
-                                            // Only query expensive AudioTimestamp HAL IPC in video sync mode where tight A/V lip-sync matters.
-                                            val sinkPresentedFrames = if (videoSyncMode &&
-                                                runCatching { activeTrackForPos.getTimestamp(audioTimestamp) }.getOrDefault(false)
-                                            ) {
-                                                val tsAgeNs = nowNs - audioTimestamp.nanoTime
-                                                val relTsFrame = audioTimestamp.framePosition - headOffsetFrames
-                                                if (tsAgeNs in 0L..250_000_000L && relTsFrame in 0L..framesWrittenSinceFlush) {
-                                                    val effSpeedForTs = (targetSpeed * driftCompensationRatio).coerceIn(0.25f, 3.0f)
-                                                    val elapsedAudioFrames = ((tsAgeNs.toDouble() * activeSampleRate * effSpeedForTs) / 1_000_000_000.0).toLong()
-                                                    val rawSinkFrames = (relTsFrame + elapsedAudioFrames).coerceIn(0L, halConsumedFrames)
-                                                    maxOf(lastCachedHeadFrames.coerceAtMost(halConsumedFrames), rawSinkFrames)
-                                                } else {
-                                                    maxOf(lastCachedHeadFrames.coerceAtMost(halConsumedFrames), halConsumedFrames)
-                                                }
-                                            } else {
-                                                maxOf(lastCachedHeadFrames.coerceAtMost(halConsumedFrames), halConsumedFrames)
-                                            }
-                                            lastCachedHeadFrames = sinkPresentedFrames
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
-                                                nowNs - lastUnderrunQueryNs >= UNDERRUN_QUERY_INTERVAL_NS
-                                            ) {
-                                                lastUnderrunQueryNs = nowNs
-                                                val underruns = runCatching { activeTrackForPos.underrunCount }.getOrDefault(lastUnderrunCount)
-                                                if (underruns > lastUnderrunCount) {
-                                                    val delta = underruns - lastUnderrunCount
-                                                    lastUnderrunCount = underruns
-                                                    underrunCountObserved = underruns
-                                                    if (underrunMonitor.recordUnderruns(delta)) {
-                                                        underrunRecoveryCount = underrunMonitor.recoveryCount
-                                                        val queuedFrames = (framesWrittenSinceFlush - lastCachedHeadFrames).coerceAtLeast(0L)
-                                                        val minSafeFrames = (activeSampleRate.toLong() * REBUFFER_MIN_SAFE_MS) / 1000L
-                                                        val isPlayingState = runCatching {
-                                                            activeTrackForPos.playState == AudioTrack.PLAYSTATE_PLAYING
-                                                        }.getOrDefault(true)
-                                                        val bufferCapacityFrames = (trackBufferBytes / 4L).coerceAtLeast(1L)
-                                                        if (!videoSyncMode && !outputEos && !paused && !released &&
-                                                            underrunMonitor.shouldPauseAndRebuffer(
-                                                                nowMs = nowNs / 1_000_000L,
-                                                                delta = delta,
-                                                                queuedFrames = queuedFrames,
-                                                                minSafeFrames = minSafeFrames,
-                                                                bufferCapacityFrames = bufferCapacityFrames,
-                                                                isPlayingState = isPlayingState,
-                                                            )
-                                                        ) {
-                                                            val didTransition = synchronized(lock) {
-                                                                if (!paused && !released && track === activeTrackForPos) {
-                                                                    ++volumeRampGeneration
-                                                                    currentTrackVolume = 0f
-                                                                    trackStartedFlag = false
-                                                                    prefillBytes = (queuedFrames * 4L)
-                                                                        .coerceIn(0L, (trackBufferBytes / 2).toLong())
-                                                                        .toInt()
-                                                                    true
-                                                                } else {
-                                                                    false
-                                                                }
-                                                            }
-                                                            // Binder IPC outside lock so pause/resume/seek/release never stall on HAL
-                                                            if (didTransition) {
-                                                                inputEnvelope.resetSilent()
-                                                                runCatching {
-                                                                    activeTrackForPos.setVolume(0f)
-                                                                    activeTrackForPos.pause()
-                                                                }
-                                                            }
-                                                        } else {
-                                                            runCatching {
-                                                                if (!paused && activeTrackForPos.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                                                                    inputEnvelope.beginFadeIn()
-                                                                    activeTrackForPos.setVolume(0f)
-                                                                    activeTrackForPos.play()
-                                                                    applyTrackPlaybackSpeed(activeTrackForPos, targetSpeed)
-                                                                    startTrackFadeIn(activeTrackForPos, 0f, synchronized(lock) { ++volumeRampGeneration })
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        lastCachedHeadFrames
-                                    } else {
-                                        framesWrittenSinceFlush
-                                    }
-
-                                    // Update audible timestamp per chunk (bufferInfo.presentationTimeUs is relative to frame 0)
-                                    val chunkEndPtsMs = if (bufferInfo.presentationTimeUs >= 0L) {
-                                        (bufferInfo.presentationTimeUs / 1000L) +
-                                            (((frameOffset + chunkFrames).toLong() * 1000L) /
-                                                activeSampleRate.coerceAtLeast(8_000))
+                                    val packetFirstPtsUs = if (bufferInfo.presentationTimeUs >= 0L) {
+                                        bufferInfo.presentationTimeUs +
+                                            ((startFrameOffset.toLong() * 1_000_000L) / decoderSr.coerceAtLeast(8_000))
                                     } else {
                                         -1L
                                     }
-                                    if (chunkEndPtsMs >= 0L && !hasPendingSeek && trackStartedFlag) {
-                                        val audibleMs = PlayFiVideoAudioSync.computeAudiblePositionMs(
-                                            chunkPtsMs = chunkEndPtsMs,
-                                            framesWrittenSinceFlush = framesWrittenSinceFlush,
-                                            playbackHeadFrames = headFrames,
-                                            bufferCapacityFrames = (trackBufferBytes / 4).toLong(),
-                                            sampleRate = activeSampleRate,
-                                            basePtsMsAtFlush = basePtsMsAtFlush,
-                                            durationMs = durationMsInternal.toLong(),
-                                            trackStarted = trackStartedFlag,
+                                    var pushedOffset = 0
+                                    while (pushedOffset < framesRemaining && !released && decoderExecSeq == requestedSeekSeq) {
+                                        val chunkPtsUs = if (packetFirstPtsUs >= 0L) {
+                                            packetFirstPtsUs +
+                                                ((pushedOffset.toLong() * 1_000_000L) / decoderSr.coerceAtLeast(8_000))
+                                        } else {
+                                            -1L
+                                        }
+                                        val pushed = ring.pushFrames(
+                                            src = decoderFloatScratch,
+                                            srcFrameOffset = pushedOffset,
+                                            frameCount = framesRemaining - pushedOffset,
+                                            firstFramePtsUs = chunkPtsUs,
+                                            sampleRate = decoderSr,
+                                            expectedGen = curGen,
                                         )
-                                        currentPosMsInternal = audibleMs
+                                        if (pushed < 0) break // Seek fenced generation
+                                        if (pushed == 0) {
+                                            ring.waitForSpace(curGen, 20L) {
+                                                released || decoderExecSeq != requestedSeekSeq || ring.freeFramesFor(curGen) > 0
+                                            }
+                                        } else {
+                                            pushedOffset += pushed
+                                        }
                                     }
-                                    frameOffset += chunkFrames
+                                } else {
+                                    codec.releaseOutputBuffer(outIndex, false)
                                 }
+                            } else {
+                                codec.releaseOutputBuffer(outIndex, false)
                             }
+                        } else {
+                            codec.releaseOutputBuffer(outIndex, false)
                         }
-                        codec.releaseOutputBuffer(outIndex, false)
+                        if (isEndFlag && decoderExecSeq == requestedSeekSeq) {
+                            outputEos = true
+                            ring.markEndOfStream(curGen)
+                        }
                     }
                 }
             }
-
-            completedNormally = outputEos && !released && !videoSyncMode
-            if (completedNormally) {
-                completed = true
-            }
+        } catch (_: InterruptedException) {
         } catch (t: Throwable) {
-            errored = true
             if (!released) {
-                mainHandler.post {
-                    if (!released) onError(t)
-                }
-            }
-        } finally {
-            workerAlive = false
-            audioTrackRef = null
-            trackStartedFlag = false
-            currentTrackVolume = 0f
-            runCatching {
-                track?.setVolume(0f)
-                track?.pause()
-                track?.flush()
-                track?.release()
-            }
-            runCatching {
-                codec?.stop()
-                codec?.release()
-            }
-            runCatching {
-                extractor?.release()
-            }
-            if (completedNormally && !released) {
-                mainHandler.post {
-                    if (!released) onCompletion()
-                }
+                decoderFailure.compareAndSet(null, t)
+                ring.wakeConsumer()
             }
         }
     }
@@ -1911,13 +2442,13 @@ class PlayFiPcmAudioPlayer(
 
     private fun applyTrackPlaybackSpeed(track: AudioTrack, speed: Float) {
         val effective = (speed * driftCompensationRatio).coerceIn(0.25f, 3.0f)
+        val params = reusablePlaybackParams ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
             kotlin.math.abs(effective - lastAppliedTrackSpeed) > 1e-4f
         ) {
             runCatching {
-                track.playbackParams = PlaybackParams()
-                    .setSpeed(effective)
-                    .setPitch(1.0f)
+                params.setSpeed(effective).setPitch(1.0f)
+                track.playbackParams = params
                 lastAppliedTrackSpeed = effective
                 lastPlaybackParamsUpdateNs = System.nanoTime()
                 pendingSpeedUpdate = false
@@ -1929,6 +2460,8 @@ class PlayFiPcmAudioPlayer(
     companion object {
         // 1024 frames (~21.3 ms at 48 kHz) halves scheduler wakeups & Binder overhead on Android 9+ low-end CPUs
         private const val DSP_BLOCK_FRAMES = 1024
+        private const val AUDIO_LOOKAHEAD_RING_MS = 2_500L
+        private const val VIDEO_LOOKAHEAD_RING_MS = 900L
         private const val IDLE_WAIT_US = 6_000L
         private const val INPUT_FADE_IN_MS = 18f
         private const val START_FADE_IN_MS = 24
@@ -1939,12 +2472,13 @@ class PlayFiPcmAudioPlayer(
         private const val HEAD_QUERY_INTERVAL_NS = 50_000_000L
         private const val HEAD_QUERY_INTERVAL_AUDIO_NS = 120_000_000L
         private const val UNDERRUN_QUERY_INTERVAL_NS = 250_000_000L
+        private const val STUCK_CHECK_INTERVAL_NS = 1_500_000_000L
+        private const val STUCK_HEAD_TIMEOUT_NS = 3_500_000_000L
         private const val PLAYBACK_PARAMS_MIN_INTERVAL_NS = 450_000_000L
         private const val DRIFT_UPDATE_MIN_DELTA = 0.005f
         private const val MAX_TRIM_SECONDS = 15L
         private const val EOS_STALL_LIMIT = 350
         private const val CODEC_STALL_LIMIT = 850
-        private const val STUCK_ZERO_WRITE_LIMIT = 200
         private const val ENCODING_PCM_24BIT_PACKED_COMPAT = 21
         private const val ENCODING_PCM_32BIT_COMPAT = 22
         private const val INV_INT16 = 1f / 32768f
@@ -1963,6 +2497,7 @@ class PlayFiPcmAudioPlayer(
         }
     }
 }
+
 
 /**
  * Pure, testable helpers for sample-accurate video audio trimming and A/V drift correction.

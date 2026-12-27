@@ -1147,44 +1147,79 @@ object PlayFiPlaybackController {
      * position saved so it can restore/resume without restarting or leaking playback sessions.
      */
     fun onAppPaused() {
+        var shouldPersistAudio = false
+        var vidToSave: String? = null
+        var vidLivePos = 0L
+        var vidDurMs = 0L
         synchronized(playbackLock) {
             val s = _state.value
             if (s.activeVideoOverlayId == null) {
                 captureLiveAudioPositionLocked()
-                persistSession(synchronous = true)
+                shouldPersistAudio = true
             } else {
                 val vidId = s.activeVideoOverlayId
                 val livePos = if (lastLiveVideoId == vidId) lastLiveVideoPositionMs else s.positionMs
                 val durMs = (s.activeMediaItem?.durationSeconds ?: 0).toLong() * 1000L
                 if (livePos > 0L) {
-                    saveVideoResumePositionMs(vidId, livePos, durMs, synchronous = true)
+                    vidToSave = vidId
+                    vidLivePos = livePos
+                    vidDurMs = durMs
                 }
             }
+        }
+        if (shouldPersistAudio) {
+            // Update SharedPreferences in-memory state synchronously without Main-thread flash fsync().
+            persistSession(synchronous = true, flushToDisk = false)
+        } else if (vidToSave != null) {
+            saveVideoResumePositionMs(
+                vidToSave!!,
+                vidLivePos,
+                vidDurMs,
+                synchronous = true,
+                flushToDisk = false,
+            )
         }
     }
 
     fun onVideoAppBackgrounded(isInPip: Boolean, isConfigChange: Boolean) {
         if (isInPip || isConfigChange) return
+        var shouldPersistAudio = false
+        var vidToSave: String? = null
+        var vidLivePos = 0L
+        var vidDurMs = 0L
         synchronized(playbackLock) {
             val s = _state.value
             if (s.activeVideoOverlayId == null) {
                 captureLiveAudioPositionLocked()
-                persistSession(synchronous = true)
-                return
+                shouldPersistAudio = true
+            } else {
+                val vidId = s.activeVideoOverlayId
+                val livePos = if (lastLiveVideoId == vidId) lastLiveVideoPositionMs else s.positionMs
+                val durMs = (s.activeMediaItem?.durationSeconds ?: 0).toLong() * 1000L
+                if (livePos > 0L) {
+                    vidToSave = vidId
+                    vidLivePos = livePos
+                    vidDurMs = durMs
+                }
+                if (s.isPlaying) {
+                    resumeOnFocusGain = false
+                    pausePlaybackInternal(
+                        fromUserStop = false,
+                        reason = PauseReason.LIFECYCLE_BACKGROUND,
+                    )
+                }
             }
-            val vidId = s.activeVideoOverlayId
-            val livePos = if (lastLiveVideoId == vidId) lastLiveVideoPositionMs else s.positionMs
-            val durMs = (s.activeMediaItem?.durationSeconds ?: 0).toLong() * 1000L
-            if (livePos > 0L) {
-                saveVideoResumePositionMs(vidId, livePos, durMs, synchronous = true)
-            }
-            if (s.isPlaying) {
-                resumeOnFocusGain = false
-                pausePlaybackInternal(
-                    fromUserStop = false,
-                    reason = PauseReason.LIFECYCLE_BACKGROUND,
-                )
-            }
+        }
+        if (shouldPersistAudio) {
+            persistSession(synchronous = true, flushToDisk = false)
+        } else if (vidToSave != null) {
+            saveVideoResumePositionMs(
+                vidToSave!!,
+                vidLivePos,
+                vidDurMs,
+                synchronous = true,
+                flushToDisk = false,
+            )
         }
     }
 
@@ -2168,6 +2203,17 @@ object PlayFiPlaybackController {
                     }
                     val posMs = if (maxDurMs > 0L) rawPosMs.coerceIn(0L, maxDurMs) else rawPosMs.coerceAtLeast(0L)
                     val posSec = (posMs / 1000L).toInt()
+                    val latestFast = _state.value
+                    if (latestFast.isPlaying &&
+                        latestFast.activeVideoOverlayId == s.activeVideoOverlayId &&
+                        latestFast.currentAudioId == s.currentAudioId &&
+                        latestFast.seekRequestSeq == s.seekRequestSeq &&
+                        posSec == latestFast.positionSeconds &&
+                        kotlin.math.abs(posMs - latestFast.positionMs) < 1_000L
+                    ) {
+                        savedAudioPositionMs = posMs
+                        continue
+                    }
                     var shouldPersist = false
                     synchronized(playbackLock) {
                         val latest = _state.value

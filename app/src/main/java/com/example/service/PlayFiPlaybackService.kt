@@ -184,9 +184,10 @@ class PlayFiPlaybackService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (isServiceDestroyed) return
         val current = PlayFiPlaybackController.state.value
-        // Persist position & queue synchronously when user clears Recent Apps / RAM
-        PlayFiPlaybackController.persistSession(synchronous = true)
-        if (current.isPlaying && current.isAudioBackgroundPlayback) {
+        val keepAudioAlive = current.isPlaying && current.isAudioBackgroundPlayback
+        // Update SharedPreferences synchronously without Main-thread fsync() stall while audio plays
+        PlayFiPlaybackController.persistSession(synchronous = true, flushToDisk = !keepAudioAlive)
+        if (keepAudioAlive) {
             // Keep foreground playback alive when the user swipes PlayFi away from Recents
             syncSessionAndNotification(current, forceForeground = true)
         } else if (current.isSessionStopped) {
