@@ -24,6 +24,7 @@ data class ReverbInternalParams(
     val decayTimeSeconds: Float = PlayFiReverbAlgorithm.CONCERT_STAGE.decaySeconds,
     val preDelayMs: Float = PlayFiSmoothReverbProcessor.PRE_DELAY_DEFAULT_MS,
     val diffusionPercent: Float = PlayFiSmoothReverbProcessor.DIFFUSION_DEFAULT_PCT,
+    val depthPercent: Float = PlayFiReverbAlgorithm.CONCERT_STAGE.depthPercent,
     val sizePercent: Float = PlayFiReverbAlgorithm.CONCERT_STAGE.roomSizePercent,
     val dampingPercent: Float = PlayFiReverbAlgorithm.CONCERT_STAGE.dampingPercent,
     val stereoWidthPercent: Float = PlayFiSmoothReverbProcessor.STEREO_WIDTH_DEFAULT_PCT,
@@ -50,7 +51,7 @@ data class ReverbInternalParams(
  *  - Unitary 8x8 Fast Walsh-Hadamard feedback matrix + orthogonal pairwise Givens rotation
  *  - Stereo cross-injection + Walsh-flat sign vector + `fastSoftBound` headroom guard
  *  - Decorrelated 8-channel stereo readout + depth/distance early/late balance + M/S spread
- *  - Click-free 12 ms wet crossfade-swap when switching algorithm or room size
+ *  - Click-free 65 ms dual-tank equal-power tail-preserving crossfade when switching algorithm or room size
  *  - Lock-free atomic snapshot publishing, wait-free reset, strictly zero audio-thread allocations
  */
 class PlayFiSmoothReverbProcessor(
@@ -72,17 +73,34 @@ class PlayFiSmoothReverbProcessor(
     private val earlyDiffuserCapacity: Int = nextPow2Cap(ceil(K_EARLY_DIFFUSER_CAPACITY_48K * capacityScale).toInt())
     private val tankDiffuserCapacity: Int = nextPow2Cap(ceil(K_TANK_DIFFUSER_CAPACITY_48K * capacityScale).toInt())
 
-    // Smoothing coefficients (exact PlayFi-7 constants: 18 ms general, 45 ms pre-delay, 12 ms geometry swap)
+    // Smoothing coefficients (exact PlayFi-7 constants: 18 ms general, 45 ms pre-delay; 65 ms tail crossfade)
     private val smoothCoeff: Float = computeSmoothingCoeff(sr, 18.0)
     private val preDelaySmoothCoeff: Float = computeSmoothingCoeff(sr, 45.0)
     private val smoothCoeff16: Float = computeBlockSmoothingCoeff(sr, 18.0, K_RAMP_SUB_BLOCK_FRAMES)
     private val preDelaySmoothCoeff16: Float = computeBlockSmoothingCoeff(sr, 45.0, K_RAMP_SUB_BLOCK_FRAMES)
-    private val swapRampStep: Float = 1.0f / max(1.0f, 0.012f * fs)
+    private val tailCrossfadeTotalFrames: Int = max(64, (0.065 * sr).roundToInt())
     private val tankDampAlpha: Float = exp(-K_TWO_PI * K_TANK_DAMP_FILTER_HZ / fs)
     private val oneMinusDampAlpha: Float = 1.0f - tankDampAlpha
+    private val airLpExponent: Float = 48_000.0f / fs
+    private val isNative48k: Boolean = abs(airLpExponent - 1.0f) < 1.0e-4f
+    private var cachedAirLpAlpha48k: Float = -1.0f
+    private var cachedAirLpAlpha: Float = 0.0f
+    private val bloomLpKeep: Float = if (isNative48k) 0.72f else 0.72f.pow(airLpExponent)
+    private val bloomLpMix: Float = 1.0f - bloomLpKeep
+
+    private fun scaleAlphaFrom48k(alpha48k: Float): Float {
+        if (isNative48k) return alpha48k
+        if (abs(alpha48k - cachedAirLpAlpha48k) < 1.0e-4f) return cachedAirLpAlpha
+        val scaled = alpha48k.pow(airLpExponent)
+        cachedAirLpAlpha48k = alpha48k
+        cachedAirLpAlpha = scaled
+        return scaled
+    }
 
     /**
-     * Original PlayFi-7 algorithm profile definition (field order matches `kAlgorithmProfiles`).
+     * PlayFi reverb algorithm profile definition.
+     * Exact PlayFi-7 acoustic arrays/coefficients are preserved verbatim; Part 2 adds
+     * per-algorithm starting [spreadPercent] and [distancePercent] defaults.
      */
     internal data class AlgorithmProfile(
         val id: Int,
@@ -90,6 +108,8 @@ class PlayFiSmoothReverbProcessor(
         val roomSizePercent: Float,
         val decaySeconds: Float,
         val dampingPercent: Float,
+        val spreadPercent: Float,
+        val distancePercent: Float,
         val fdnLengths48k: FloatArray,
         val earlyTimesMsL: FloatArray,
         val earlyTimesMsR: FloatArray,
@@ -274,8 +294,8 @@ class PlayFiSmoothReverbProcessor(
         dryPercent = 100f,
         distancePercent = ReverbState.DEFAULT_DISTANCE_PERCENT,
         spreadPercent = ReverbState.DEFAULT_SPREAD_PERCENT,
-        depthPercentRaw = -1f,
-        diffusionPercentRaw = -1f,
+        depthPercentRaw = initialAlgo.depthPercent,
+        diffusionPercentRaw = initialAlgo.diffusionPercent,
         overridePreDelayMs = -1f,
         overrideModDepthPercent = MOD_DEPTH_DEFAULT_PCT,
         overrideModRateHz = MOD_RATE_DEFAULT_HZ,
@@ -291,8 +311,8 @@ class PlayFiSmoothReverbProcessor(
             dryPercent = 100f,
             distancePercent = ReverbState.DEFAULT_DISTANCE_PERCENT,
             spreadPercent = ReverbState.DEFAULT_SPREAD_PERCENT,
-            depthPercentRaw = -1f,
-            diffusionPercentRaw = -1f,
+            depthPercentRaw = initialAlgo.depthPercent,
+            diffusionPercentRaw = initialAlgo.diffusionPercent,
             overridePreDelayMs = -1f,
             overrideModDepthPercent = MOD_DEPTH_DEFAULT_PCT,
             overrideModRateHz = MOD_RATE_DEFAULT_HZ,
@@ -300,6 +320,15 @@ class PlayFiSmoothReverbProcessor(
     )
     private val paramVersion = AtomicLong(1L)
     private val pendingReset = AtomicBoolean(false)
+    private val nativeHandle = AtomicLong(
+        if (PlayFiNativeReverbBridge.isAvailable) PlayFiNativeReverbBridge.create(sr) else 0L,
+    )
+    @Volatile private var nativeInitialized: Boolean = false
+    @Volatile private var nativeLastEnabled: Boolean = false
+    @Volatile private var nativeLastAlgoId: Int = initialAlgo.id
+    @Volatile private var nativeLastVolume: Float = ReverbState.DEFAULT_VOLUME_PERCENT
+    @Volatile private var nativeLastDistance: Float = ReverbState.DEFAULT_DISTANCE_PERCENT
+    @Volatile private var nativeLastSpread: Float = ReverbState.DEFAULT_SPREAD_PERCENT
     private var lastAppliedVersion: Long = 0L
     private var paramsSettledCached: Boolean = false
     private var steadyConstantsDirty: Boolean = true
@@ -337,21 +366,45 @@ class PlayFiSmoothReverbProcessor(
     private val inputDiffusersR = Array(K_NUM_INPUT_DIFFUSERS) { AllPassDiffuser(inputDiffuserCapacity) }
     private val bloomDiffusersL = Array(K_NUM_BLOOM_DIFFUSERS) { AllPassDiffuser(inputDiffuserCapacity) }
     private val bloomDiffusersR = Array(K_NUM_BLOOM_DIFFUSERS) { AllPassDiffuser(inputDiffuserCapacity) }
-    private val tankDiffusers = Array(K_FDN_ORDER) { AllPassDiffuser(tankDiffuserCapacity) }
+    private var tankDiffusers = Array(K_FDN_ORDER) { AllPassDiffuser(tankDiffuserCapacity) }
 
     private var bloomStateL = 0f
     private var bloomStateR = 0f
 
-    private val fdnLines = Array(K_FDN_ORDER) { FloatArray(fdnCapacity) }
-    private val fdnWriteIdx = IntArray(K_FDN_ORDER)
-    private val fdnDampState = FloatArray(K_FDN_ORDER)
-    private val fdnDcStateX = FloatArray(K_FDN_ORDER)
-    private val fdnDcStateY = FloatArray(K_FDN_ORDER)
+    private var fdnLines = Array(K_FDN_ORDER) { FloatArray(fdnCapacity) }
+    private var fdnWriteIdx = IntArray(K_FDN_ORDER)
+    private var fdnDampState = FloatArray(K_FDN_ORDER)
+    private var fdnDcStateX = FloatArray(K_FDN_ORDER)
+    private var fdnDcStateY = FloatArray(K_FDN_ORDER)
 
-    private val fdnLfoCos = FloatArray(K_FDN_ORDER)
-    private val fdnLfoSin = FloatArray(K_FDN_ORDER)
+    private var fdnLfoCos = FloatArray(K_FDN_ORDER)
+    private var fdnLfoSin = FloatArray(K_FDN_ORDER)
     private val fdnLfoStepCos = FloatArray(K_FDN_ORDER)
     private val fdnLfoStepSin = FloatArray(K_FDN_ORDER)
+
+    // Pre-allocated secondary free-decay FDN tank for tail-preserving algorithm crossfades
+    // (O(1) reference swap on switch, zero allocation on audio thread, zero steady-state overhead).
+    private var fadeTankDiffusers = Array(K_FDN_ORDER) { AllPassDiffuser(tankDiffuserCapacity) }
+    private var fadeFdnLines = Array(K_FDN_ORDER) { FloatArray(fdnCapacity) }
+    private var fadeFdnWriteIdx = IntArray(K_FDN_ORDER)
+    private var fadeFdnDampState = FloatArray(K_FDN_ORDER)
+    private var fadeFdnDcStateX = FloatArray(K_FDN_ORDER)
+    private var fadeFdnDcStateY = FloatArray(K_FDN_ORDER)
+    private var fadeFdnLfoCos = FloatArray(K_FDN_ORDER)
+    private var fadeFdnLfoSin = FloatArray(K_FDN_ORDER)
+    private val fadeFdnLengths = FloatArray(K_FDN_ORDER)
+    private val fadeFdnFeedback = FloatArray(K_FDN_ORDER)
+    private var fadeTankDiffCoeff = 0.46f
+    private var fadeBaseDampMix = 0.35f
+    private var fadeGivensCos = cos(0.30f)
+    private var fadeGivensSin = sin(0.30f)
+    private var fadeFdnModDepth = 4.4f
+    private var fadeLateWeight = 0.78f
+    private var fadeDepthGain = 1.0f
+    private var fadeSpreadFactor = 1.0f
+    private var fadeWet = 0.30f
+    private var fadeEnabledMix = 0.0f
+    private var tailCrossfadeRemaining = 0
 
     // Pre-allocated per-sample & L1-cache-resident sub-block scratch arrays (strictly zero heap allocation)
     private val tapOut = FloatArray(K_FDN_ORDER)
@@ -369,17 +422,16 @@ class PlayFiSmoothReverbProcessor(
     private val subBloomR = FloatArray(K_SUB_BLOCK_FRAMES)
     private val subFdnOutL = FloatArray(K_SUB_BLOCK_FRAMES)
     private val subFdnOutR = FloatArray(K_SUB_BLOCK_FRAMES)
+    private val subFadeOutL = FloatArray(K_RAMP_SUB_BLOCK_FRAMES)
+    private val subFadeOutR = FloatArray(K_RAMP_SUB_BLOCK_FRAMES)
     private val subFdnBuf = Array(K_FDN_ORDER) { FloatArray(K_SUB_BLOCK_FRAMES) }
+    private val subFadeBuf = Array(K_FDN_ORDER) { FloatArray(K_RAMP_SUB_BLOCK_FRAMES) }
 
     // Algorithm & geometry state
     private var activeAlgorithmId = initialAlgo.id
-    private var pendingAlgorithmId = initialAlgo.id
     private var roomSize = initialAlgo.roomSizePercent * 0.01f
-    private var pendingRoomSize = initialAlgo.roomSizePercent * 0.01f
     private var decaySeconds = initialAlgo.decaySeconds
     private var wasActive = false
-    private var pendingGeometrySwap = false
-    private var geometrySwapGain = 1.0f
     private var lfoRenormCounter = 0
 
     // Target geometry & parameters
@@ -473,7 +525,9 @@ class PlayFiSmoothReverbProcessor(
             bloomDiffusersR[d].setDelay((K_BLOOM_DIFFUSER_LENGTHS_R_48K[d] * rateScale).roundToInt())
         }
         for (c in 0 until K_FDN_ORDER) {
-            tankDiffusers[c].setDelay((K_TANK_DIFFUSER_LENGTHS_48K[c] * rateScale).roundToInt())
+            val len = (K_TANK_DIFFUSER_LENGTHS_48K[c] * rateScale).roundToInt()
+            tankDiffusers[c].setDelay(len)
+            fadeTankDiffusers[c].setDelay(len)
         }
 
         updateAlgorithmGeometry(targetSnapshotRef.get())
@@ -482,13 +536,78 @@ class PlayFiSmoothReverbProcessor(
         resetInternal()
     }
 
-    private inline fun updateSnapshot(transform: (ReverbTargetSnapshot) -> ReverbTargetSnapshot) {
+    /**
+     * Releases the native C++17 reverb engine handle if one was created. Idempotent.
+     */
+    fun release() {
+        val handle = nativeHandle.getAndSet(0L)
+        if (handle != 0L) {
+            nativeInitialized = false
+            PlayFiNativeReverbBridge.destroy(handle)
+        }
+    }
+
+    internal fun isUsingNativeEngine(): Boolean = nativeHandle.get() != 0L
+
+    private fun syncNativeControls(
+        enabled: Boolean,
+        algorithmId: Int,
+        volumePercent: Float,
+        distancePercent: Float,
+        spreadPercent: Float,
+        depthPercent: Float,
+        diffusionPercent: Float,
+        forceAlgorithm: Boolean = false,
+    ) {
+        val handle = nativeHandle.get()
+        if (handle == 0L) return
+        val needsAlgorithm = !nativeInitialized || forceAlgorithm || algorithmId != nativeLastAlgoId
+        if (needsAlgorithm) {
+            PlayFiNativeReverbBridge.setParamsWithPreset(
+                handle = handle,
+                enabled = enabled,
+                volumePercent = volumePercent,
+                distancePercent = distancePercent,
+                spreadPercent = spreadPercent,
+                algorithmId = algorithmId,
+                depthPercent = depthPercent,
+                diffusionPercent = diffusionPercent,
+            )
+            nativeInitialized = true
+            nativeLastEnabled = enabled
+            nativeLastAlgoId = algorithmId
+            nativeLastVolume = volumePercent
+            nativeLastDistance = distancePercent
+            nativeLastSpread = spreadPercent
+            return
+        }
+        val controlsChanged =
+            enabled != nativeLastEnabled ||
+                volumePercent != nativeLastVolume ||
+                distancePercent != nativeLastDistance ||
+                spreadPercent != nativeLastSpread
+        if (controlsChanged) {
+            PlayFiNativeReverbBridge.setParams(
+                handle = handle,
+                enabled = enabled,
+                volumePercent = volumePercent,
+                distancePercent = distancePercent,
+                spreadPercent = spreadPercent,
+            )
+            nativeLastEnabled = enabled
+            nativeLastVolume = volumePercent
+            nativeLastDistance = distancePercent
+            nativeLastSpread = spreadPercent
+        }
+    }
+
+    private inline fun updateSnapshot(transform: (ReverbTargetSnapshot) -> ReverbTargetSnapshot): ReverbTargetSnapshot {
         while (true) {
             val current = targetSnapshotRef.get()
             val next = transform(current)
             if (targetSnapshotRef.compareAndSet(current, next)) {
                 paramVersion.incrementAndGet()
-                return
+                return next
             }
         }
     }
@@ -514,13 +633,22 @@ class PlayFiSmoothReverbProcessor(
         d.dryPercent = 100f
         d.distancePercent = clampedDist
         d.spreadPercent = clampedSpread
-        d.depthPercentRaw = -1f
-        d.diffusionPercentRaw = -1f
+        d.depthPercentRaw = algo.depthPercent
+        d.diffusionPercentRaw = algo.diffusionPercent
         d.overridePreDelayMs = -1f
         d.overrideModDepthPercent = MOD_DEPTH_DEFAULT_PCT
         d.overrideModRateHz = MOD_RATE_DEFAULT_HZ
         targetSnapshotRef.lazySet(d)
         paramVersion.incrementAndGet()
+        syncNativeControls(
+            enabled = effectiveEnabled,
+            algorithmId = algo.id,
+            volumePercent = clampedVol,
+            distancePercent = clampedDist,
+            spreadPercent = clampedSpread,
+            depthPercent = algo.depthPercent,
+            diffusionPercent = algo.diffusionPercent,
+        )
     }
 
     /**
@@ -532,7 +660,7 @@ class PlayFiSmoothReverbProcessor(
      *  - spreadPercent -> stereo spread parameter (0..100%)
      *  - algorithmId -> original PlayFi-7 algorithm profile (roomSize, decay, damping,
      *                   FDN lengths, ER taps, diffusion coeffs, mod depth, bloom, levels,
-     *                   defaultDepth, defaultDiffusion)
+     *                   exact Depth and Diffusion)
      */
     fun applyState(state: ReverbState, masterEnabled: Boolean = true) {
         val algo = PlayFiReverbAlgorithm.fromId(state.algorithmId)
@@ -540,7 +668,7 @@ class PlayFiSmoothReverbProcessor(
         val clampedVol = sanitizeClamp(state.volumePercent, ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT)
         val clampedDist = sanitizeClamp(state.distancePercent, ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT)
         val clampedSpread = sanitizeClamp(state.spreadPercent, ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT)
-        updateSnapshot {
+        val next = updateSnapshot {
             ReverbTargetSnapshot(
                 mechanismEnabled = effectiveEnabled,
                 algorithmId = algo.id,
@@ -551,18 +679,27 @@ class PlayFiSmoothReverbProcessor(
                 dryPercent = 100f,
                 distancePercent = clampedDist,
                 spreadPercent = clampedSpread,
-                depthPercentRaw = -1f, // use exact PlayFi-7 profile defaultDepth
-                diffusionPercentRaw = -1f, // use exact PlayFi-7 profile defaultDiffusion
+                depthPercentRaw = algo.depthPercent,
+                diffusionPercentRaw = algo.diffusionPercent,
                 overridePreDelayMs = -1f,
                 overrideModDepthPercent = MOD_DEPTH_DEFAULT_PCT,
                 overrideModRateHz = MOD_RATE_DEFAULT_HZ,
             )
         }
+        syncNativeControls(
+            enabled = next.mechanismEnabled,
+            algorithmId = next.algorithmId,
+            volumePercent = next.volumePercent,
+            distancePercent = next.distancePercent,
+            spreadPercent = next.spreadPercent,
+            depthPercent = next.depthPercentRaw,
+            diffusionPercent = next.diffusionPercentRaw,
+        )
     }
 
     fun setAlgorithm(algorithmId: Int) {
         val algo = PlayFiReverbAlgorithm.fromId(algorithmId)
-        updateSnapshot { p ->
+        val next = updateSnapshot { p ->
             ReverbTargetSnapshot(
                 mechanismEnabled = p.mechanismEnabled,
                 algorithmId = algo.id,
@@ -571,21 +708,31 @@ class PlayFiSmoothReverbProcessor(
                 dampingPercent = algo.dampingPercent,
                 volumePercent = p.volumePercent,
                 dryPercent = p.dryPercent,
-                distancePercent = p.distancePercent,
-                spreadPercent = p.spreadPercent,
-                depthPercentRaw = -1f,
-                diffusionPercentRaw = -1f,
+                distancePercent = algo.distancePercent,
+                spreadPercent = algo.spreadPercent,
+                depthPercentRaw = algo.depthPercent,
+                diffusionPercentRaw = algo.diffusionPercent,
                 overridePreDelayMs = -1f,
                 overrideModDepthPercent = p.overrideModDepthPercent,
                 overrideModRateHz = p.overrideModRateHz,
             )
         }
+        syncNativeControls(
+            enabled = next.mechanismEnabled,
+            algorithmId = next.algorithmId,
+            volumePercent = next.volumePercent,
+            distancePercent = next.distancePercent,
+            spreadPercent = next.spreadPercent,
+            depthPercent = next.depthPercentRaw,
+            diffusionPercent = next.diffusionPercentRaw,
+            forceAlgorithm = true,
+        )
     }
 
     fun getAlgorithmId(): Int = targetSnapshotRef.get().algorithmId
 
     fun setMechanismEnabled(enabled: Boolean) {
-        updateSnapshot { p ->
+        val next = updateSnapshot { p ->
             ReverbTargetSnapshot(
                 mechanismEnabled = enabled,
                 algorithmId = p.algorithmId,
@@ -603,11 +750,20 @@ class PlayFiSmoothReverbProcessor(
                 overrideModRateHz = p.overrideModRateHz,
             )
         }
+        syncNativeControls(
+            enabled = next.mechanismEnabled,
+            algorithmId = next.algorithmId,
+            volumePercent = next.volumePercent,
+            distancePercent = next.distancePercent,
+            spreadPercent = next.spreadPercent,
+            depthPercent = next.depthPercentRaw,
+            diffusionPercent = next.diffusionPercentRaw,
+        )
     }
 
     fun setVolumePercent(percent: Float) {
         val clamped = sanitizeClamp(percent, ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT)
-        updateSnapshot { p ->
+        val next = updateSnapshot { p ->
             ReverbTargetSnapshot(
                 mechanismEnabled = p.mechanismEnabled,
                 algorithmId = p.algorithmId,
@@ -625,11 +781,20 @@ class PlayFiSmoothReverbProcessor(
                 overrideModRateHz = p.overrideModRateHz,
             )
         }
+        syncNativeControls(
+            enabled = next.mechanismEnabled,
+            algorithmId = next.algorithmId,
+            volumePercent = next.volumePercent,
+            distancePercent = next.distancePercent,
+            spreadPercent = next.spreadPercent,
+            depthPercent = next.depthPercentRaw,
+            diffusionPercent = next.diffusionPercentRaw,
+        )
     }
 
     fun setDistancePercent(percent: Float) {
         val clamped = sanitizeClamp(percent, ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT)
-        updateSnapshot { p ->
+        val next = updateSnapshot { p ->
             ReverbTargetSnapshot(
                 mechanismEnabled = p.mechanismEnabled,
                 algorithmId = p.algorithmId,
@@ -647,11 +812,20 @@ class PlayFiSmoothReverbProcessor(
                 overrideModRateHz = p.overrideModRateHz,
             )
         }
+        syncNativeControls(
+            enabled = next.mechanismEnabled,
+            algorithmId = next.algorithmId,
+            volumePercent = next.volumePercent,
+            distancePercent = next.distancePercent,
+            spreadPercent = next.spreadPercent,
+            depthPercent = next.depthPercentRaw,
+            diffusionPercent = next.diffusionPercentRaw,
+        )
     }
 
     fun setSpreadPercent(percent: Float) {
         val clamped = sanitizeClamp(percent, ReverbState.MIN_PERCENT, ReverbState.MAX_PERCENT)
-        updateSnapshot { p ->
+        val next = updateSnapshot { p ->
             ReverbTargetSnapshot(
                 mechanismEnabled = p.mechanismEnabled,
                 algorithmId = p.algorithmId,
@@ -669,6 +843,15 @@ class PlayFiSmoothReverbProcessor(
                 overrideModRateHz = p.overrideModRateHz,
             )
         }
+        syncNativeControls(
+            enabled = next.mechanismEnabled,
+            algorithmId = next.algorithmId,
+            volumePercent = next.volumePercent,
+            distancePercent = next.distancePercent,
+            spreadPercent = next.spreadPercent,
+            depthPercent = next.depthPercentRaw,
+            diffusionPercent = next.diffusionPercentRaw,
+        )
     }
 
     fun setDecayTimeSeconds(seconds: Float) {
@@ -730,6 +913,28 @@ class PlayFiSmoothReverbProcessor(
                 spreadPercent = p.spreadPercent,
                 depthPercentRaw = p.depthPercentRaw,
                 diffusionPercentRaw = clamped,
+                overridePreDelayMs = p.overridePreDelayMs,
+                overrideModDepthPercent = p.overrideModDepthPercent,
+                overrideModRateHz = p.overrideModRateHz,
+            )
+        }
+    }
+
+    fun setDepthPercent(percent: Float) {
+        val clamped = sanitizeClamp(percent, 0f, 100f)
+        updateSnapshot { p ->
+            ReverbTargetSnapshot(
+                mechanismEnabled = p.mechanismEnabled,
+                algorithmId = p.algorithmId,
+                roomSizePercent = p.roomSizePercent,
+                decaySeconds = p.decaySeconds,
+                dampingPercent = p.dampingPercent,
+                volumePercent = p.volumePercent,
+                dryPercent = p.dryPercent,
+                distancePercent = p.distancePercent,
+                spreadPercent = p.spreadPercent,
+                depthPercentRaw = clamped,
+                diffusionPercentRaw = p.diffusionPercentRaw,
                 overridePreDelayMs = p.overridePreDelayMs,
                 overrideModDepthPercent = p.overrideModDepthPercent,
                 overrideModRateHz = p.overrideModRateHz,
@@ -860,11 +1065,17 @@ class PlayFiSmoothReverbProcessor(
         } else {
             profile.defaultDiffusion * 100f
         }
+        val computedDepthPct = if (p.depthPercentRaw >= 0f) {
+            p.depthPercentRaw
+        } else {
+            profile.defaultDepth * 100f
+        }
         return ReverbInternalParams(
             algorithmId = p.algorithmId,
             decayTimeSeconds = p.decaySeconds,
             preDelayMs = computedPreDelayMs,
             diffusionPercent = computedDiffPct,
+            depthPercent = computedDepthPct,
             sizePercent = p.roomSizePercent,
             dampingPercent = p.dampingPercent,
             stereoWidthPercent = (p.spreadPercent * 2f).coerceIn(STEREO_WIDTH_MIN_PCT, STEREO_WIDTH_MAX_PCT),
@@ -879,7 +1090,39 @@ class PlayFiSmoothReverbProcessor(
      * Buffer clearing executes safely on the audio thread at the start of the next block.
      */
     fun reset() {
+        val handle = nativeHandle.get()
+        if (handle != 0L) {
+            PlayFiNativeReverbBridge.reset(handle)
+        }
         pendingReset.set(true)
+    }
+
+    private fun clearPrimaryTank() {
+        for (c in 0 until K_FDN_ORDER) {
+            fdnLines[c].fill(0f)
+            tankDiffusers[c].clear()
+            fdnWriteIdx[c] = 0
+            fdnDampState[c] = 0f
+            fdnDcStateX[c] = 0f
+            fdnDcStateY[c] = 0f
+            val phase = K_TWO_PI * (c.toFloat() / K_FDN_ORDER.toFloat())
+            fdnLfoCos[c] = cos(phase)
+            fdnLfoSin[c] = sin(phase)
+        }
+    }
+
+    private fun clearFadeTank() {
+        for (c in 0 until K_FDN_ORDER) {
+            fadeFdnLines[c].fill(0f)
+            fadeTankDiffusers[c].clear()
+            fadeFdnWriteIdx[c] = 0
+            fadeFdnDampState[c] = 0f
+            fadeFdnDcStateX[c] = 0f
+            fadeFdnDcStateY[c] = 0f
+            fadeFdnLfoCos[c] = 1f
+            fadeFdnLfoSin[c] = 0f
+        }
+        tailCrossfadeRemaining = 0
     }
 
     private fun resetDelayStates() {
@@ -907,35 +1150,56 @@ class PlayFiSmoothReverbProcessor(
         bloomStateL = 0f
         bloomStateR = 0f
 
-        for (c in 0 until K_FDN_ORDER) {
-            fdnLines[c].fill(0f)
-            tankDiffusers[c].clear()
-            fdnWriteIdx[c] = 0
-            fdnDampState[c] = 0f
-            fdnDcStateX[c] = 0f
-            fdnDcStateY[c] = 0f
-            val phase = K_TWO_PI * (c.toFloat() / K_FDN_ORDER.toFloat())
-            fdnLfoCos[c] = cos(phase)
-            fdnLfoSin[c] = sin(phase)
-        }
+        clearPrimaryTank()
+        clearFadeTank()
         lfoRenormCounter = 0
+    }
+
+    private fun startTailCrossfade(snap: ReverbTargetSnapshot, newAlgorithmId: Int, newRoomSize: Float) {
+        // Snapshot outgoing primary tank acoustic parameters for smooth free-decay tail.
+        for (c in 0 until K_FDN_ORDER) {
+            fadeFdnLengths[c] = currentFdnLengths[c]
+            fadeFdnFeedback[c] = currentFdnFeedback[c]
+        }
+        fadeTankDiffCoeff = currentTankDiffCoeff
+        fadeBaseDampMix = currentDamping * currentHfDampScale
+        fadeGivensCos = cachedGivensCos
+        fadeGivensSin = cachedGivensSin
+        fadeFdnModDepth = currentFdnModDepth
+        val depthErScale = 1.08f - 0.24f * currentDepth // kept for readability symmetry
+        @Suppress("UNUSED_VARIABLE") val unusedErScale = depthErScale
+        val depthLateScale = 0.56f + 0.74f * currentDepth
+        fadeDepthGain = 0.76f + 0.44f * currentDepth
+        fadeLateWeight = currentLateLevel * (0.68f + 0.62f * currentDistance) * depthLateScale
+        fadeSpreadFactor = 1.28f * currentSpread
+        fadeWet = currentWet
+        fadeEnabledMix = currentEnabledMix
+
+        // O(1) swap of active primary tank arrays into the secondary free-decay fade tank.
+        val tmpDiff = tankDiffusers; tankDiffusers = fadeTankDiffusers; fadeTankDiffusers = tmpDiff
+        val tmpLines = fdnLines; fdnLines = fadeFdnLines; fadeFdnLines = tmpLines
+        val tmpWrite = fdnWriteIdx; fdnWriteIdx = fadeFdnWriteIdx; fadeFdnWriteIdx = tmpWrite
+        val tmpDamp = fdnDampState; fdnDampState = fadeFdnDampState; fadeFdnDampState = tmpDamp
+        val tmpDcX = fdnDcStateX; fdnDcStateX = fadeFdnDcStateX; fadeFdnDcStateX = tmpDcX
+        val tmpDcY = fdnDcStateY; fdnDcStateY = fadeFdnDcStateY; fadeFdnDcStateY = tmpDcY
+        val tmpCos = fdnLfoCos; fdnLfoCos = fadeFdnLfoCos; fadeFdnLfoCos = tmpCos
+        val tmpSin = fdnLfoSin; fdnLfoSin = fadeFdnLfoSin; fadeFdnLfoSin = tmpSin
+
+        // Prepare fresh primary tank on the target algorithm immediately (zero Doppler chirp).
+        clearPrimaryTank()
+        activeAlgorithmId = newAlgorithmId
+        roomSize = newRoomSize
+        updateAlgorithmGeometry(snap)
+        computeFdnFeedbacks()
+        copyTargetsToCurrentGeometry()
+        tailCrossfadeRemaining = tailCrossfadeTotalFrames
     }
 
     private fun resetInternal() {
         resetDelayStates()
         wasActive = false
-        pendingGeometrySwap = false
-        geometrySwapGain = 1.0f
         lastAppliedVersion = 0L
         syncParameters()
-
-        if (pendingGeometrySwap) {
-            activeAlgorithmId = pendingAlgorithmId
-            roomSize = pendingRoomSize
-            pendingGeometrySwap = false
-            updateAlgorithmGeometry(targetSnapshotRef.get())
-            computeFdnFeedbacks()
-        }
 
         currentEnabledMix = targetEnabledMix
         currentWet = targetWet
@@ -1004,6 +1268,21 @@ class PlayFiSmoothReverbProcessor(
                 fdnLfoSin[c] = 0.0f
             }
         }
+        if (tailCrossfadeRemaining > 0) {
+            for (c in 0 until K_FDN_ORDER) {
+                val cc = fadeFdnLfoCos[c]
+                val ss = fadeFdnLfoSin[c]
+                val n2 = cc * cc + ss * ss
+                if (n2 > 1.0e-6f && n2.isFinite()) {
+                    val inv = 1.0f / sqrt(n2)
+                    fadeFdnLfoCos[c] = cc * inv
+                    fadeFdnLfoSin[c] = ss * inv
+                } else {
+                    fadeFdnLfoCos[c] = 1.0f
+                    fadeFdnLfoSin[c] = 0.0f
+                }
+            }
+        }
     }
 
     private fun updateAlgorithmGeometry(snap: ReverbTargetSnapshot) {
@@ -1013,7 +1292,7 @@ class PlayFiSmoothReverbProcessor(
         val resolvedDepth = if (snap.depthPercentRaw >= 0f) {
             (snap.depthPercentRaw * 0.01f).coerceIn(0f, 1f)
         } else {
-            (profile.defaultDepth + (roomSize - 0.5f) * 0.16f).coerceIn(0.15f, 0.95f)
+            profile.defaultDepth
         }
         targetDepth = resolvedDepth
 
@@ -1095,25 +1374,15 @@ class PlayFiSmoothReverbProcessor(
             if (!wasActive || currentEnabledMix < 1.0e-4f) {
                 activeAlgorithmId = newAlgorithmId
                 roomSize = newRoomSize
-                pendingAlgorithmId = newAlgorithmId
-                pendingRoomSize = newRoomSize
-                pendingGeometrySwap = false
-                geometrySwapGain = 1.0f
+                tailCrossfadeRemaining = 0
                 updateAlgorithmGeometry(snap)
                 computeFdnFeedbacks()
                 copyTargetsToCurrentGeometry()
             } else {
-                // Click-free, zero-Doppler 12 ms wet fade-swap while dry audio passes untouched
-                pendingAlgorithmId = newAlgorithmId
-                pendingRoomSize = newRoomSize
-                pendingGeometrySwap = true
+                // Click-free, zero-Doppler 65 ms equal-power dual-tank crossfade preserving the old reverb tail.
+                startTailCrossfade(snap, newAlgorithmId, newRoomSize)
             }
         } else {
-            if (pendingGeometrySwap) {
-                pendingAlgorithmId = activeAlgorithmId
-                pendingRoomSize = roomSize
-                pendingGeometrySwap = false
-            }
             updateAlgorithmGeometry(snap)
             if (decayChanged) {
                 computeFdnFeedbacks()
@@ -1171,7 +1440,7 @@ class PlayFiSmoothReverbProcessor(
     }
 
     private fun isAllParamsSettled(): Boolean {
-        if (pendingGeometrySwap || geometrySwapGain < 1.0f) return false
+        if (tailCrossfadeRemaining > 0) return false
         val sC = smoothCoeff
         val pC = preDelaySmoothCoeff
         val sEps = settleEps(1.0f, sC, 2.0e-5f)
@@ -1216,6 +1485,13 @@ class PlayFiSmoothReverbProcessor(
             val fMax = (currentFdnLengths[c] - modDepth - 2.0f).toInt()
             if (fMax < maxLen) maxLen = fMax
         }
+        if (tailCrossfadeRemaining > 0) {
+            val fadeMod = abs(fadeFdnModDepth)
+            for (c in 0 until K_FDN_ORDER) {
+                val fMax = (fadeFdnLengths[c] - fadeMod - 2.0f).toInt()
+                if (fMax < maxLen) maxLen = fMax
+            }
+        }
         return maxLen
     }
 
@@ -1235,13 +1511,19 @@ class PlayFiSmoothReverbProcessor(
         interleavedStereo: FloatArray,
         offsetFrames: Int,
         frameCount: Int,
-        @Suppress("UNUSED_PARAMETER") applyOutputCeiling: Boolean = true,
+        applyOutputCeiling: Boolean = true,
     ) {
         if (offsetFrames < 0 || frameCount <= 0) return
         val maxFrames = interleavedStereo.size / 2
         if (offsetFrames >= maxFrames) return
         val safeFrames = min(frameCount, maxFrames - offsetFrames)
         if (safeFrames <= 0) return
+
+        val handle = nativeHandle.get()
+        if (handle != 0L) {
+            PlayFiNativeReverbBridge.processBlockRange(handle, interleavedStereo, offsetFrames, safeFrames)
+            return
+        }
 
         if (pendingReset.getAndSet(false)) {
             resetInternal()
@@ -1257,19 +1539,9 @@ class PlayFiSmoothReverbProcessor(
             if (wasActive) {
                 resetDelayStates()
                 wasActive = false
-                pendingGeometrySwap = false
-                geometrySwapGain = 1.0f
                 currentEnabledMix = 0f
                 paramsSettledCached = false
                 steadyConstantsDirty = true
-                // Sanitize pending state cleanly without dropping current targets
-                if (activeAlgorithmId != pendingAlgorithmId || abs(roomSize - pendingRoomSize) > 0.005f) {
-                    activeAlgorithmId = pendingAlgorithmId
-                    roomSize = pendingRoomSize
-                    updateAlgorithmGeometry(targetSnapshotRef.get())
-                    computeFdnFeedbacks()
-                    copyTargetsToCurrentGeometry()
-                }
             }
             return
         }
@@ -1286,9 +1558,9 @@ class PlayFiSmoothReverbProcessor(
             if (steadyConstantsDirty) {
                 refreshSteadyBlockConstants()
             }
-            processBlockSteady(interleavedStereo, offsetFrames, safeFrames)
+            processBlockSteady(interleavedStereo, offsetFrames, safeFrames, applyOutputCeiling)
         } else {
-            processBlockRamping(interleavedStereo, offsetFrames, safeFrames)
+            processBlockRamping(interleavedStereo, offsetFrames, safeFrames, applyOutputCeiling)
         }
         flushScalarDenormals()
     }
@@ -1324,7 +1596,8 @@ class PlayFiSmoothReverbProcessor(
         }
 
         cachedPocketDip = 0.28f * depth
-        val inputLpAlpha = (0.08f + 0.44f * distance + 0.20f * damping * hfDampScale).coerceIn(0.06f, 0.78f)
+        val inputLpAlpha48k = (0.08f + 0.44f * distance + 0.20f * damping * hfDampScale).coerceIn(0.06f, 0.78f)
+        val inputLpAlpha = scaleAlphaFrom48k(inputLpAlpha48k)
         cachedInputLpAlpha = inputLpAlpha
         cachedOneMinusLp = 1.0f - inputLpAlpha
         cachedSendWidth = 0.15f + 0.85f * spread
@@ -1379,6 +1652,7 @@ class PlayFiSmoothReverbProcessor(
         interleavedStereo: FloatArray,
         offsetFrames: Int,
         safeFrames: Int,
+        applyOutputCeiling: Boolean,
     ) {
         val wet = currentWet
         val dry = currentDry
@@ -1488,6 +1762,7 @@ class PlayFiSmoothReverbProcessor(
                 wetSpreadFactor = wetSpreadFactor,
                 dry = dry,
                 wet = wet,
+                applyOutputCeiling = applyOutputCeiling,
             )
 
             framePos += chunk
@@ -1754,8 +2029,8 @@ class PlayFiSmoothReverbProcessor(
             bdR1b[bdR1i] = vn; if (++bdR1i >= bdR1len) bdR1i = 0
             blR = dd - vn * bloomDiffC1
 
-            bStL = cleanFloatBitwise(blL * 0.28f + bStL * 0.72f)
-            bStR = cleanFloatBitwise(blR * 0.28f + bStR * 0.72f)
+            bStL = cleanFloatBitwise(blL * bloomLpMix + bStL * bloomLpKeep)
+            bStR = cleanFloatBitwise(blR * bloomLpMix + bStR * bloomLpKeep)
 
             outL[i] = inL + (bStL - inL) * effBloomMix
             outR[i] = inR + (bStR - inR) * effBloomMix
@@ -1914,6 +2189,7 @@ class PlayFiSmoothReverbProcessor(
         wetSpreadFactor: Float,
         dry: Float,
         wet: Float,
+        applyOutputCeiling: Boolean,
     ) {
         val dL = subDryL
         val dR = subDryR
@@ -1922,28 +2198,164 @@ class PlayFiSmoothReverbProcessor(
         val fdnL = subFdnOutL
         val fdnR = subFdnOutR
         var bi = sampleOffset
+        if (applyOutputCeiling) {
+            for (i in 0 until count) {
+                val rwL0 = (erL[i] * erWeight + fdnL[i] * lateWeight) * depthGain
+                val arwL = abs(rwL0)
+                val rawWetL = if (arwL <= 0.90f) rwL0 else {
+                    val e = arwL - 0.90f
+                    val b = 0.90f + 0.30f * (e / (0.30f + e))
+                    if (rwL0 >= 0f) b else -b
+                }
+                val rwR0 = (erR[i] * erWeight + fdnR[i] * lateWeight) * depthGain
+                val arwR = abs(rwR0)
+                val rawWetR = if (arwR <= 0.90f) rwR0 else {
+                    val e = arwR - 0.90f
+                    val b = 0.90f + 0.30f * (e / (0.30f + e))
+                    if (rwR0 >= 0f) b else -b
+                }
+                val wetMid = 0.5f * (rawWetL + rawWetR)
+                val wetSide = 0.5f * (rawWetL - rawWetR) * wetSpreadFactor
+                val outL = dL[i] * dry + (wetMid + wetSide) * wet
+                val outR = dR[i] * dry + (wetMid - wetSide) * wet
+                val aol = abs(outL)
+                val boundedL = if (aol <= 0.85f) outL else {
+                    val e = aol - 0.85f
+                    val b = 0.85f + 0.145f * (e / (0.145f + e))
+                    if (outL >= 0f) b else -b
+                }
+                val aor = abs(outR)
+                val boundedR = if (aor <= 0.85f) outR else {
+                    val e = aor - 0.85f
+                    val b = 0.85f + 0.145f * (e / (0.145f + e))
+                    if (outR >= 0f) b else -b
+                }
+                interleavedStereo[bi] = cleanFloatBitwise(boundedL)
+                interleavedStereo[bi + 1] = cleanFloatBitwise(boundedR)
+                bi += 2
+            }
+        } else {
+            for (i in 0 until count) {
+                val rwL0 = (erL[i] * erWeight + fdnL[i] * lateWeight) * depthGain
+                val arwL = abs(rwL0)
+                val rawWetL = if (arwL <= 0.90f) rwL0 else {
+                    val e = arwL - 0.90f
+                    val b = 0.90f + 0.30f * (e / (0.30f + e))
+                    if (rwL0 >= 0f) b else -b
+                }
+                val rwR0 = (erR[i] * erWeight + fdnR[i] * lateWeight) * depthGain
+                val arwR = abs(rwR0)
+                val rawWetR = if (arwR <= 0.90f) rwR0 else {
+                    val e = arwR - 0.90f
+                    val b = 0.90f + 0.30f * (e / (0.30f + e))
+                    if (rwR0 >= 0f) b else -b
+                }
+                val wetMid = 0.5f * (rawWetL + rawWetR)
+                val wetSide = 0.5f * (rawWetL - rawWetR) * wetSpreadFactor
+                interleavedStereo[bi] = cleanFloatBitwise(dL[i] * dry + (wetMid + wetSide) * wet)
+                interleavedStereo[bi + 1] = cleanFloatBitwise(dR[i] * dry + (wetMid - wetSide) * wet)
+                bi += 2
+            }
+        }
+    }
+
+    private fun stageFadeTankFreeDecaySubBlock(count: Int) {
+        val fCap = fdnCapacity
+        val fMask = fdnMask
+        val maxFdnDelay = (fCap - 4).toFloat()
+        val tankDiffC = fadeTankDiffCoeff
+        val baseDampMix = fadeBaseDampMix
+        val modDepth = fadeFdnModDepth
+
+        for (c in 0 until K_FDN_ORDER) {
+            val line = fadeFdnLines[c]
+            val outBuf = subFadeBuf[c]
+            val baseLen = fadeFdnLengths[c]
+            var lc = fadeFdnLfoCos[c]
+            var ls = fadeFdnLfoSin[c]
+            val sc = fdnLfoStepCos[c]
+            val ss = fdnLfoStepSin[c]
+            var w = fadeFdnWriteIdx[c]
+            for (i in 0 until count) {
+                val nc = lc * sc - ls * ss
+                val ns = ls * sc + lc * ss
+                lc = nc
+                ls = ns
+                val exD = (baseLen + ns * modDepth).coerceIn(32.0f, maxFdnDelay)
+                val iD = exD.toInt()
+                val fr = exD - iD.toFloat()
+                val r0 = (w + fCap - iD) and fMask
+                val s0 = line[r0]
+                outBuf[i] = s0 + (line[(r0 - 1) and fMask] - s0) * fr
+                w = (w + 1) and fMask
+            }
+            fadeFdnLfoCos[c] = lc
+            fadeFdnLfoSin[c] = ls
+
+            val td = fadeTankDiffusers[c]
+            td.index = processAllPassSubBlock(td.buffer, td.delaySamples, td.index, outBuf, count, tankDiffC)
+
+            val lineDampMix = (baseDampMix * (0.82f + 0.045f * c.toFloat())).coerceIn(0.02f, 0.90f)
+            val fb = fadeFdnFeedback[c]
+            var dmState = fadeFdnDampState[c]
+            var dxState = fadeFdnDcStateX[c]
+            var dyState = fadeFdnDcStateY[c]
+            for (i in 0 until count) {
+                val dt = outBuf[i]
+                val lp = dt * oneMinusDampAlpha + dmState * tankDampAlpha
+                dmState = lp
+                val dm = dt + (lp - dt) * lineDampMix
+                val dcIn = dm * fb
+                val dcOut = cleanFloatBitwise(K_DC_BLOCK_NORM * (dcIn - dxState) + K_DC_BLOCK_COEFF * dyState)
+                dxState = dcIn
+                dyState = dcOut
+                outBuf[i] = dcOut
+            }
+            fadeFdnDampState[c] = cleanFloatBitwise(dmState)
+            fadeFdnDcStateX[c] = cleanFloatBitwise(dxState)
+            fadeFdnDcStateY[c] = cleanFloatBitwise(dyState)
+        }
+
+        val b0 = subFadeBuf[0]; val b1 = subFadeBuf[1]; val b2 = subFadeBuf[2]; val b3 = subFadeBuf[3]
+        val b4 = subFadeBuf[4]; val b5 = subFadeBuf[5]; val b6 = subFadeBuf[6]; val b7 = subFadeBuf[7]
+        val outL = subFadeOutL
+        val outR = subFadeOutR
+        val cosG = fadeGivensCos
+        val sinG = fadeGivensSin
         for (i in 0 until count) {
-            val rwL0 = (erL[i] * erWeight + fdnL[i] * lateWeight) * depthGain
-            val arwL = abs(rwL0)
-            val rawWetL = if (arwL <= 0.90f) rwL0 else {
-                val e = arwL - 0.90f
-                val b = 0.90f + 0.30f * (e / (0.30f + e))
-                if (rwL0 >= 0f) b else -b
-            }
-            val rwR0 = (erR[i] * erWeight + fdnR[i] * lateWeight) * depthGain
-            val arwR = abs(rwR0)
-            val rawWetR = if (arwR <= 0.90f) rwR0 else {
-                val e = arwR - 0.90f
-                val b = 0.90f + 0.30f * (e / (0.30f + e))
-                if (rwR0 >= 0f) b else -b
-            }
-            val wetMid = 0.5f * (rawWetL + rawWetR)
-            val wetSide = 0.5f * (rawWetL - rawWetR) * wetSpreadFactor
-            val dryL = dL[i]
-            val dryR = dR[i]
-            interleavedStereo[bi] = cleanFloatBitwise(dryL * dry + (wetMid + wetSide) * wet)
-            interleavedStereo[bi + 1] = cleanFloatBitwise(dryR * dry + (wetMid - wetSide) * wet)
-            bi += 2
+            val t0 = b0[i]; val t1 = b1[i]; val t2 = b2[i]; val t3 = b3[i]
+            val t4 = b4[i]; val t5 = b5[i]; val t6 = b6[i]; val t7 = b7[i]
+
+            outL[i] = 0.55f * ((t0 - t2 + t4 - t6) + 0.25f * (t1 - t5))
+            outR[i] = 0.55f * ((t1 - t3 + t5 - t7) + 0.25f * (t0 - t4))
+
+            val s1_0 = t0 + t1; val s1_1 = t0 - t1
+            val s1_2 = t2 + t3; val s1_3 = t2 - t3
+            val s1_4 = t4 + t5; val s1_5 = t4 - t5
+            val s1_6 = t6 + t7; val s1_7 = t6 - t7
+
+            val s2_0 = s1_0 + s1_2; val s2_1 = s1_1 + s1_3
+            val s2_2 = s1_0 - s1_2; val s2_3 = s1_1 - s1_3
+            val s2_4 = s1_4 + s1_6; val s2_5 = s1_5 + s1_7
+            val s2_6 = s1_4 - s1_6; val s2_7 = s1_5 - s1_7
+
+            val h0 = (s2_0 + s2_4) * K_FDN_NORM; val h4 = (s2_0 - s2_4) * K_FDN_NORM
+            val h1 = (s2_1 + s2_5) * K_FDN_NORM; val h5 = (s2_1 - s2_5) * K_FDN_NORM
+            val h2 = (s2_2 + s2_6) * K_FDN_NORM; val h6 = (s2_2 - s2_6) * K_FDN_NORM
+            val h3 = (s2_3 + s2_7) * K_FDN_NORM; val h7 = (s2_3 - s2_7) * K_FDN_NORM
+
+            // Free decay only: zero new input injected into outgoing tank.
+            b0[i] = h0 * cosG - h1 * sinG
+            b1[i] = h0 * sinG + h1 * cosG
+            b2[i] = h2 * cosG - h3 * sinG
+            b3[i] = h2 * sinG + h3 * cosG
+            b4[i] = h4 * cosG - h5 * sinG
+            b5[i] = h4 * sinG + h5 * cosG
+            b6[i] = h6 * cosG - h7 * sinG
+            b7[i] = h6 * sinG + h7 * cosG
+        }
+        for (c in 0 until K_FDN_ORDER) {
+            fadeFdnWriteIdx[c] = writeFdnChannelBounded(fadeFdnLines[c], fadeFdnWriteIdx[c], subFadeBuf[c], count)
         }
     }
 
@@ -1960,10 +2372,14 @@ class PlayFiSmoothReverbProcessor(
         stepDry: Float,
         startWet: Float,
         stepWet: Float,
-        startSwap: Float,
-        stepSwap: Float,
         startMix: Float,
         stepMix: Float,
+        hasFadeTail: Boolean,
+        startFadeOutGain: Float,
+        stepFadeOutGain: Float,
+        startFadeInGain: Float,
+        stepFadeInGain: Float,
+        applyOutputCeiling: Boolean,
     ) {
         val dL = subDryL
         val dR = subDryR
@@ -1971,12 +2387,18 @@ class PlayFiSmoothReverbProcessor(
         val erR = subErR
         val fdnL = subFdnOutL
         val fdnR = subFdnOutR
+        val oldL = subFadeOutL
+        val oldR = subFadeOutR
+        val oldScale = fadeLateWeight * fadeDepthGain
+        val oldSpread = fadeSpreadFactor
+        val oldWetMix = fadeWet * fadeEnabledMix
         var bi = sampleOffset
         var spreadF = startSpreadFactor
         var dry = startDry
         var wet = startWet
-        var swap = startSwap
         var mix = startMix
+        var fOut = startFadeOutGain
+        var fIn = startFadeInGain
         for (i in 0 until count) {
             val rwL0 = (erL[i] * erWeight + fdnL[i] * lateWeight) * depthGain
             val arwL = abs(rwL0)
@@ -1992,21 +2414,64 @@ class PlayFiSmoothReverbProcessor(
                 val b = 0.90f + 0.30f * (e / (0.30f + e))
                 if (rwR0 >= 0f) b else -b
             }
-            val rawWetL = boundedL * swap
-            val rawWetR = boundedR * swap
-            val wetMid = 0.5f * (rawWetL + rawWetR)
-            val wetSide = 0.5f * (rawWetL - rawWetR) * spreadF
+            val wetMid = 0.5f * (boundedL + boundedR)
+            val wetSide = 0.5f * (boundedL - boundedR) * spreadF
+            val newWetL = (wetMid + wetSide) * wet * mix * fIn
+            val newWetR = (wetMid - wetSide) * wet * mix * fIn
+
+            var totalWetL = newWetL
+            var totalWetR = newWetR
+            if (hasFadeTail) {
+                val fwL0 = oldL[i] * oldScale
+                val afwL = abs(fwL0)
+                val bOldL = if (afwL <= 0.90f) fwL0 else {
+                    val e = afwL - 0.90f
+                    val b = 0.90f + 0.30f * (e / (0.30f + e))
+                    if (fwL0 >= 0f) b else -b
+                }
+                val fwR0 = oldR[i] * oldScale
+                val afwR = abs(fwR0)
+                val bOldR = if (afwR <= 0.90f) fwR0 else {
+                    val e = afwR - 0.90f
+                    val b = 0.90f + 0.30f * (e / (0.30f + e))
+                    if (fwR0 >= 0f) b else -b
+                }
+                val fMid = 0.5f * (bOldL + bOldR)
+                val fSide = 0.5f * (bOldL - bOldR) * oldSpread
+                totalWetL += (fMid + fSide) * oldWetMix * fOut
+                totalWetR += (fMid - fSide) * oldWetMix * fOut
+            }
+
             val dryL = dL[i]
             val dryR = dR[i]
-            val outL = dryL * dry + (wetMid + wetSide) * wet
-            val outR = dryR * dry + (wetMid - wetSide) * wet
-            interleavedStereo[bi] = cleanFloatBitwise(dryL + (outL - dryL) * mix)
-            interleavedStereo[bi + 1] = cleanFloatBitwise(dryR + (outR - dryR) * mix)
+            val dryGain = 1.0f + (dry - 1.0f) * mix
+            val mixedL = dryL * dryGain + totalWetL
+            val mixedR = dryR * dryGain + totalWetR
+            if (applyOutputCeiling) {
+                val aml = abs(mixedL)
+                val cL = if (aml <= 0.85f) mixedL else {
+                    val e = aml - 0.85f
+                    val b = 0.85f + 0.145f * (e / (0.145f + e))
+                    if (mixedL >= 0f) b else -b
+                }
+                val amr = abs(mixedR)
+                val cR = if (amr <= 0.85f) mixedR else {
+                    val e = amr - 0.85f
+                    val b = 0.85f + 0.145f * (e / (0.145f + e))
+                    if (mixedR >= 0f) b else -b
+                }
+                interleavedStereo[bi] = cleanFloatBitwise(cL)
+                interleavedStereo[bi + 1] = cleanFloatBitwise(cR)
+            } else {
+                interleavedStereo[bi] = cleanFloatBitwise(mixedL)
+                interleavedStereo[bi + 1] = cleanFloatBitwise(mixedR)
+            }
             spreadF += stepSpreadFactor
             dry += stepDry
             wet += stepWet
-            swap += stepSwap
             mix += stepMix
+            fOut += stepFadeOutGain
+            fIn += stepFadeInGain
             bi += 2
         }
     }
@@ -2072,17 +2537,19 @@ class PlayFiSmoothReverbProcessor(
     }
 
     /**
-     * Unified L1-cache-resident sub-block ramping and 12 ms click-free geometry-swap path.
+     * Unified L1-cache-resident sub-block ramping and 65 ms tail-preserving dual-tank crossfade path.
      * Executes the exact same 6 JIT-warmed sub-block stages as [processBlockSteady] in
-     * compact 16-frame chunks while linearly interpolating dry/wet/spread/enable/swap output
-     * gains per sample (zero zippering, zero cold scalar JIT stalls).
+     * compact 16-frame chunks while linearly interpolating dry/wet/spread/enable/crossfade output
+     * gains per sample (zero zippering, zero tail cutoff, zero allocations).
      */
     private fun processBlockRamping(
         interleavedStereo: FloatArray,
         offsetFrames: Int,
         safeFrames: Int,
+        applyOutputCeiling: Boolean,
     ) {
-        val swapStep = swapRampStep
+        val invTotalFade = 1.0f / tailCrossfadeTotalFrames.toFloat()
+        val halfPi = (0.5 * PI).toFloat()
         var framePos = offsetFrames
         var remaining = safeFrames
 
@@ -2101,28 +2568,43 @@ class PlayFiSmoothReverbProcessor(
             val startDry = currentDry
             val startMix = currentEnabledMix
             val startSpreadFactor = 1.28f * currentSpread
-            val startSwap = geometrySwapGain
 
             advanceAndSnapSmoothing(chunk)
-
-            if (pendingGeometrySwap) {
-                geometrySwapGain = max(0.0f, geometrySwapGain - swapStep * chunk)
-            } else if (geometrySwapGain < 1.0f) {
-                geometrySwapGain = min(1.0f, geometrySwapGain + swapStep * chunk)
-            }
 
             val endWet = currentWet
             val endDry = currentDry
             val endMix = currentEnabledMix
             val endSpreadFactor = 1.28f * currentSpread
-            val endSwap = geometrySwapGain
 
             val invChunk = 1.0f / chunk.toFloat()
             val stepWet = (endWet - startWet) * invChunk
             val stepDry = (endDry - startDry) * invChunk
             val stepMix = (endMix - startMix) * invChunk
             val stepSpreadFactor = (endSpreadFactor - startSpreadFactor) * invChunk
-            val stepSwap = (endSwap - startSwap) * invChunk
+
+            val hasFadeTail = tailCrossfadeRemaining > 0
+            val startFadeOutGain: Float
+            val stepFadeOutGain: Float
+            val startFadeInGain: Float
+            val stepFadeInGain: Float
+            if (hasFadeTail) {
+                val remStart = tailCrossfadeRemaining
+                val remEnd = max(0, remStart - chunk)
+                tailCrossfadeRemaining = remEnd
+                val pStart = (1.0f - remStart * invTotalFade).coerceIn(0.0f, 1.0f)
+                val pEnd = (1.0f - remEnd * invTotalFade).coerceIn(0.0f, 1.0f)
+                val aStart = halfPi * pStart
+                val aEnd = halfPi * pEnd
+                startFadeOutGain = cos(aStart)
+                startFadeInGain = sin(aStart)
+                stepFadeOutGain = (cos(aEnd) - startFadeOutGain) * invChunk
+                stepFadeInGain = (sin(aEnd) - startFadeInGain) * invChunk
+            } else {
+                startFadeOutGain = 0.0f
+                stepFadeOutGain = 0.0f
+                startFadeInGain = 1.0f
+                stepFadeInGain = 0.0f
+            }
 
             val depth = currentDepth
             val damping = currentDamping
@@ -2131,7 +2613,8 @@ class PlayFiSmoothReverbProcessor(
             val diffusion = currentDiffusion
 
             val pocketDip = 0.28f * depth
-            val inputLpAlpha = (0.08f + 0.44f * distance + 0.20f * damping * hfDampScale).coerceIn(0.06f, 0.78f)
+            val inputLpAlpha48k = (0.08f + 0.44f * distance + 0.20f * damping * hfDampScale).coerceIn(0.06f, 0.78f)
+            val inputLpAlpha = scaleAlphaFrom48k(inputLpAlpha48k)
             val oneMinusLp = 1.0f - inputLpAlpha
             val sendWidth = 0.15f + 0.85f * currentSpread
             val bloomDiffC0 = (0.38f + 0.24f * diffusion).coerceIn(0.30f, 0.64f)
@@ -2205,6 +2688,9 @@ class PlayFiSmoothReverbProcessor(
             }
 
             stageWhtGivensAndWriteFdnSubBlock(chunk, cachedGivensCos, cachedGivensSin, effCrossInject)
+            if (hasFadeTail) {
+                stageFadeTankFreeDecaySubBlock(chunk)
+            }
 
             stageOutputMixSubBlockRamped(
                 interleavedStereo = interleavedStereo,
@@ -2219,21 +2705,18 @@ class PlayFiSmoothReverbProcessor(
                 stepDry = stepDry,
                 startWet = startWet,
                 stepWet = stepWet,
-                startSwap = startSwap,
-                stepSwap = stepSwap,
                 startMix = startMix,
                 stepMix = stepMix,
+                hasFadeTail = hasFadeTail,
+                startFadeOutGain = startFadeOutGain,
+                stepFadeOutGain = stepFadeOutGain,
+                startFadeInGain = startFadeInGain,
+                stepFadeInGain = stepFadeInGain,
+                applyOutputCeiling = applyOutputCeiling,
             )
 
-            if (pendingGeometrySwap && geometrySwapGain <= 1.0e-4f) {
-                geometrySwapGain = 0.0f
-                resetDelayStates()
-                activeAlgorithmId = pendingAlgorithmId
-                roomSize = pendingRoomSize
-                pendingGeometrySwap = false
-                updateAlgorithmGeometry(targetSnapshotRef.get())
-                computeFdnFeedbacks()
-                copyTargetsToCurrentGeometry()
+            if (hasFadeTail && tailCrossfadeRemaining == 0) {
+                clearFadeTank()
             }
 
             framePos += chunk
@@ -2318,7 +2801,7 @@ class PlayFiSmoothReverbProcessor(
 
         const val STEREO_WIDTH_MIN_PCT = 0f
         const val STEREO_WIDTH_MAX_PCT = 200f
-        const val STEREO_WIDTH_DEFAULT_PCT = 130f
+        const val STEREO_WIDTH_DEFAULT_PCT = 140f
 
         const val MOD_DEPTH_MIN_PCT = 0f
         const val MOD_DEPTH_MAX_PCT = 100f
@@ -2348,10 +2831,10 @@ class PlayFiSmoothReverbProcessor(
         private const val K_FDN_NORM = 0.35355339f // 1 / sqrt(8)
         private const val K_MAX_SAFE_FEEDBACK = 0.962f
         private const val K_EARLY_NORM_SCALE = 0.56f
-        private const val K_REVERB_SEND_HPF_HZ = 220.0f
-        private const val K_VOCAL_POCKET_HZ = 2050.0f
-        private const val K_VOCAL_POCKET_Q = 1.05f
-        private const val K_TANK_DAMP_FILTER_HZ = 3600.0f
+        internal const val K_REVERB_SEND_HPF_HZ = 220.0f
+        internal const val K_VOCAL_POCKET_HZ = 2050.0f
+        internal const val K_VOCAL_POCKET_Q = 1.05f
+        internal const val K_TANK_DAMP_FILTER_HZ = 3600.0f
         private const val K_DC_BLOCK_COEFF = 0.995f
         private const val K_DC_BLOCK_NORM = 0.5f * (1.0f + K_DC_BLOCK_COEFF)
         private const val K_DENORMAL_THRESHOLD = 1.0e-20f
@@ -2382,19 +2865,21 @@ class PlayFiSmoothReverbProcessor(
         )
 
         // 8 non-harmonic LFO rates (Hz)
-        private val K_LFO_RATES_HZ = floatArrayOf(
+        internal val K_LFO_RATES_HZ = floatArrayOf(
             0.31f, 0.41f, 0.53f, 0.67f, 0.79f, 0.94f, 1.09f, 1.27f,
         )
 
-        // Exact kAlgorithmProfiles copied verbatim from vis112/PlayFi-7 AudiaDSP/src/Reverb.cpp
+        // Exact PlayFi-7 acoustic arrays/coefficients preserved verbatim + Part 2 algorithm identities/spread/distance
         internal val K_ALGORITHM_PROFILES = arrayOf(
-            // 0: StudioChamber ("Intimate Studio") - Room 36%, Decay 0.85 s, Damping 50%
+            // 0: Intimate Studio - Room 36%, Decay 0.85 s, Damping 50%, Spread 76%, Distance 20%, Depth 38%, Diffusion 66%
             AlgorithmProfile(
                 id = 0,
                 name = "Intimate Studio",
                 roomSizePercent = 36f,
                 decaySeconds = 0.85f,
                 dampingPercent = 50f,
+                spreadPercent = 76f,
+                distancePercent = 20f,
                 fdnLengths48k = floatArrayOf(673.0f, 797.0f, 929.0f, 1061.0f, 1201.0f, 1361.0f, 1511.0f, 1699.0f),
                 earlyTimesMsL = floatArrayOf(4.7f, 8.1f, 11.9f, 15.8f, 19.7f, 23.9f, 28.1f, 32.7f),
                 earlyTimesMsR = floatArrayOf(5.3f, 9.1f, 13.1f, 17.2f, 21.1f, 25.4f, 29.7f, 34.9f),
@@ -2414,13 +2899,15 @@ class PlayFiSmoothReverbProcessor(
                 defaultDepth = 0.38f,
                 defaultDiffusion = 0.66f,
             ),
-            // 1: AcousticWood ("Acoustic Wood") - Room 54%, Decay 1.40 s, Damping 54%
+            // 1: Acoustic Wood - Room 54%, Decay 1.40 s, Damping 54%, Spread 86%, Distance 34%, Depth 50%, Diffusion 74%
             AlgorithmProfile(
                 id = 1,
                 name = "Acoustic Wood",
                 roomSizePercent = 54f,
                 decaySeconds = 1.40f,
                 dampingPercent = 54f,
+                spreadPercent = 86f,
+                distancePercent = 34f,
                 fdnLengths48k = floatArrayOf(821.0f, 967.0f, 1123.0f, 1297.0f, 1471.0f, 1663.0f, 1861.0f, 2179.0f),
                 earlyTimesMsL = floatArrayOf(5.9f, 10.3f, 15.1f, 20.1f, 25.1f, 30.2f, 35.4f, 42.1f),
                 earlyTimesMsR = floatArrayOf(6.7f, 11.5f, 16.3f, 21.6f, 26.8f, 31.9f, 37.3f, 44.5f),
@@ -2440,13 +2927,15 @@ class PlayFiSmoothReverbProcessor(
                 defaultDepth = 0.50f,
                 defaultDiffusion = 0.74f,
             ),
-            // 2: ConcertSanctuary ("Concert Stage") - Room 72%, Decay 2.10 s, Damping 40%
+            // 2: Concert Stage - Room 72%, Decay 2.10 s, Damping 40%, Spread 94%, Distance 48%, Depth 64%, Diffusion 80%
             AlgorithmProfile(
                 id = 2,
                 name = "Concert Stage",
                 roomSizePercent = 72f,
                 decaySeconds = 2.10f,
                 dampingPercent = 40f,
+                spreadPercent = 94f,
+                distancePercent = 48f,
                 fdnLengths48k = floatArrayOf(1031.0f, 1217.0f, 1409.0f, 1627.0f, 1867.0f, 2111.0f, 2357.0f, 2741.0f),
                 earlyTimesMsL = floatArrayOf(7.1f, 12.9f, 19.3f, 26.0f, 32.8f, 39.4f, 46.1f, 55.1f),
                 earlyTimesMsR = floatArrayOf(8.3f, 14.4f, 21.0f, 27.8f, 34.6f, 41.5f, 48.3f, 57.7f),
@@ -2466,13 +2955,15 @@ class PlayFiSmoothReverbProcessor(
                 defaultDepth = 0.64f,
                 defaultDiffusion = 0.80f,
             ),
-            // 3: CathedralAir ("Cathedral Air") - Room 88%, Decay 3.10 s, Damping 28%
+            // 3: Cathedral Air - Room 88%, Decay 3.10 s, Damping 28%, Spread 98%, Distance 68%, Depth 76%, Diffusion 86%
             AlgorithmProfile(
                 id = 3,
                 name = "Cathedral Air",
                 roomSizePercent = 88f,
                 decaySeconds = 3.10f,
                 dampingPercent = 28f,
+                spreadPercent = 98f,
+                distancePercent = 68f,
                 fdnLengths48k = floatArrayOf(1279.0f, 1511.0f, 1777.0f, 2039.0f, 2293.0f, 2557.0f, 2833.0f, 3251.0f),
                 earlyTimesMsL = floatArrayOf(9.1f, 16.3f, 24.1f, 31.8f, 39.7f, 47.9f, 55.7f, 66.3f),
                 earlyTimesMsR = floatArrayOf(10.3f, 18.0f, 26.0f, 34.1f, 42.3f, 50.4f, 58.3f, 69.5f),
@@ -2492,13 +2983,15 @@ class PlayFiSmoothReverbProcessor(
                 defaultDepth = 0.76f,
                 defaultDiffusion = 0.86f,
             ),
-            // 4: CinematicHorizon ("Cinematic Horizon") - Room 92%, Decay 3.85 s, Damping 32%
+            // 4: Cinematic Horizon - Room 92%, Decay 3.85 s, Damping 32%, Spread 100%, Distance 76%, Depth 84%, Diffusion 90%
             AlgorithmProfile(
                 id = 4,
                 name = "Cinematic Horizon",
                 roomSizePercent = 92f,
                 decaySeconds = 3.85f,
                 dampingPercent = 32f,
+                spreadPercent = 100f,
+                distancePercent = 76f,
                 fdnLengths48k = floatArrayOf(1151.0f, 1409.0f, 1693.0f, 1951.0f, 2221.0f, 2503.0f, 2791.0f, 3229.0f),
                 earlyTimesMsL = floatArrayOf(7.9f, 14.3f, 21.5f, 28.7f, 36.1f, 43.4f, 50.8f, 60.1f),
                 earlyTimesMsR = floatArrayOf(9.1f, 15.8f, 23.2f, 30.5f, 37.9f, 45.3f, 52.6f, 62.5f),
@@ -2518,13 +3011,15 @@ class PlayFiSmoothReverbProcessor(
                 defaultDepth = 0.84f,
                 defaultDiffusion = 0.90f,
             ),
-            // 5: VelvetBloom ("Velvet Bloom") - Room 76%, Decay 2.75 s, Damping 34%
+            // 5: Velvet Bloom - Room 76%, Decay 2.75 s, Damping 34%, Spread 100%, Distance 58%, Depth 90%, Diffusion 94%
             AlgorithmProfile(
                 id = 5,
                 name = "Velvet Bloom",
                 roomSizePercent = 76f,
                 decaySeconds = 2.75f,
                 dampingPercent = 34f,
+                spreadPercent = 100f,
+                distancePercent = 58f,
                 fdnLengths48k = floatArrayOf(977.0f, 1213.0f, 1453.0f, 1721.0f, 1999.0f, 2287.0f, 2593.0f, 3089.0f),
                 earlyTimesMsL = floatArrayOf(6.7f, 12.1f, 18.5f, 25.2f, 32.3f, 39.5f, 46.9f, 57.1f),
                 earlyTimesMsR = floatArrayOf(7.7f, 13.3f, 20.0f, 26.9f, 34.1f, 41.4f, 49.0f, 59.3f),

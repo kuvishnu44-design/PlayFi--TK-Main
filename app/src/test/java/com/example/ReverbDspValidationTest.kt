@@ -51,21 +51,21 @@ class ReverbDspValidationTest {
 
         val def = ReverbState()
         assertTrue(def.enabled)
-        assertEquals(30f, def.volumePercent, 0.001f)
-        assertEquals(50f, def.distancePercent, 0.001f)
-        assertEquals(65f, def.spreadPercent, 0.001f)
+        assertEquals(65f, def.volumePercent, 0.001f)
+        assertEquals(40f, def.distancePercent, 0.001f)
+        assertEquals(70f, def.spreadPercent, 0.001f)
 
         val dsp = PlayFiSmoothReverbProcessor(48_000f)
         val internal = dsp.getInternalParams()
         assertEquals(2.10f, internal.decayTimeSeconds, 0.05f)
-        assertEquals(30.67f, internal.preDelayMs, 0.5f)
+        assertEquals(29.23f, internal.preDelayMs, 0.5f)
         assertEquals(80.0f, internal.diffusionPercent, 0.5f)
         assertEquals(72.0f, internal.sizePercent, 0.5f)
         assertEquals(40.0f, internal.dampingPercent, 0.5f)
-        assertEquals(130.0f, internal.stereoWidthPercent, 0.5f)
+        assertEquals(140.0f, internal.stereoWidthPercent, 0.5f)
         assertEquals(40.0f, internal.modulationDepthPercent, 0.001f)
         assertEquals(0.67f, internal.modulationRateHz, 0.001f)
-        assertEquals(30.0f, internal.wetDryMixPercent, 0.01f)
+        assertEquals(65.0f, internal.wetDryMixPercent, 0.01f)
     }
 
     @Test

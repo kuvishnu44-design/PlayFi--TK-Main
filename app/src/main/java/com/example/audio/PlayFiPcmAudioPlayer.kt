@@ -1056,7 +1056,9 @@ class PlayFiPcmAudioPlayer(
                     applyConfig(initCfg)
                 }
                 lastAppliedDspConfig = initCfg
+                val previousDsp = processor
                 processor = dsp
+                previousDsp?.release()
                 inputEnvelope = TransportFadeEnvelope(sr.toFloat(), INPUT_FADE_IN_MS, PAUSE_FADE_OUT_MS.toFloat())
 
                 val (newTrack, targetBuf) = buildAudioTrack(sr)
@@ -2016,6 +2018,10 @@ class PlayFiPcmAudioPlayer(
             runCatching {
                 extractor?.release()
             }
+            runCatching {
+                processor?.release()
+            }
+            processor = null
             if (completedNormally && !released) {
                 mainHandler.post {
                     if (!released) onCompletion()

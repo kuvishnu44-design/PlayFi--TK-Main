@@ -1182,9 +1182,15 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectReverbAlgorithm(algorithmId: Int) {
-        val clamped = algorithmId.coerceIn(0, com.example.audio.PlayFiReverbAlgorithm.entries.lastIndex)
+        val algo = com.example.audio.PlayFiReverbAlgorithm.fromId(algorithmId)
         mutateActiveConfig { cfg ->
-            cfg.copy(reverb = cfg.reverb.copy(algorithmId = clamped))
+            cfg.copy(
+                reverb = cfg.reverb.copy(
+                    algorithmId = algo.id,
+                    spreadPercent = algo.spreadPercent,
+                    distancePercent = algo.distancePercent,
+                ),
+            )
         }
     }
 

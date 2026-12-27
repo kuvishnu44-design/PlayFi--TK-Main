@@ -1,6 +1,6 @@
 {
   "name": "PlayFi",
-  "description": "Android Jetpack Compose project scaffold for PlayFi, ready for imported source code or new features.",
+  "description": "PlayFi audio and video player with built-in equalizer, reverb, and subwoofer bass AudioFX.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

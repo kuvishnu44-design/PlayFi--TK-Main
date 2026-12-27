@@ -263,6 +263,14 @@ class PlayFiDspProcessor(
         pendingReset.set(true)
     }
 
+    /**
+     * Releases native DSP resources (if any) owned by the reverb engine. Idempotent.
+     * Call only after the audio thread has stopped invoking [processBlock].
+     */
+    fun release() {
+        reverbProcessor.release()
+    }
+
     private fun resetStatesInternal() {
         for (b in eqBands) b.reset()
         eqBandWasActive.fill(false)

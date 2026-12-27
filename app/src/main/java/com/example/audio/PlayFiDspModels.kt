@@ -125,7 +125,7 @@ data class AudioFxPreset(
 )
 
 /**
- * Original PlayFi-7 reverb algorithm presets restored verbatim from vis112/PlayFi-7.
+ * PlayFi-7 8-channel FDN reverb algorithm profiles with Part 2 starting parameters.
  */
 enum class PlayFiReverbAlgorithm(
     val id: Int,
@@ -133,6 +133,10 @@ enum class PlayFiReverbAlgorithm(
     val roomSizePercent: Float,
     val decaySeconds: Float,
     val dampingPercent: Float,
+    val spreadPercent: Float,
+    val distancePercent: Float,
+    val depthPercent: Float,
+    val diffusionPercent: Float,
 ) {
     INTIMATE_STUDIO(
         id = 0,
@@ -140,6 +144,10 @@ enum class PlayFiReverbAlgorithm(
         roomSizePercent = 36f,
         decaySeconds = 0.85f,
         dampingPercent = 50f,
+        spreadPercent = 76f,
+        distancePercent = 20f,
+        depthPercent = 38f,
+        diffusionPercent = 66f,
     ),
     ACOUSTIC_WOOD(
         id = 1,
@@ -147,6 +155,10 @@ enum class PlayFiReverbAlgorithm(
         roomSizePercent = 54f,
         decaySeconds = 1.40f,
         dampingPercent = 54f,
+        spreadPercent = 86f,
+        distancePercent = 34f,
+        depthPercent = 50f,
+        diffusionPercent = 74f,
     ),
     CONCERT_STAGE(
         id = 2,
@@ -154,6 +166,10 @@ enum class PlayFiReverbAlgorithm(
         roomSizePercent = 72f,
         decaySeconds = 2.10f,
         dampingPercent = 40f,
+        spreadPercent = 94f,
+        distancePercent = 48f,
+        depthPercent = 64f,
+        diffusionPercent = 80f,
     ),
     CATHEDRAL_AIR(
         id = 3,
@@ -161,6 +177,10 @@ enum class PlayFiReverbAlgorithm(
         roomSizePercent = 88f,
         decaySeconds = 3.10f,
         dampingPercent = 28f,
+        spreadPercent = 98f,
+        distancePercent = 68f,
+        depthPercent = 76f,
+        diffusionPercent = 86f,
     ),
     CINEMATIC_HORIZON(
         id = 4,
@@ -168,6 +188,10 @@ enum class PlayFiReverbAlgorithm(
         roomSizePercent = 92f,
         decaySeconds = 3.85f,
         dampingPercent = 32f,
+        spreadPercent = 100f,
+        distancePercent = 76f,
+        depthPercent = 84f,
+        diffusionPercent = 90f,
     ),
     VELVET_BLOOM(
         id = 5,
@@ -175,6 +199,10 @@ enum class PlayFiReverbAlgorithm(
         roomSizePercent = 76f,
         decaySeconds = 2.75f,
         dampingPercent = 34f,
+        spreadPercent = 100f,
+        distancePercent = 58f,
+        depthPercent = 90f,
+        diffusionPercent = 94f,
     ),
     ;
 
@@ -187,8 +215,8 @@ enum class PlayFiReverbAlgorithm(
 }
 
 /**
- * Independent PlayFi-7 8-channel modulated FDN stereo reverb module state.
- * Defaults: Mechanism ON, Volume 30%, Distance 50%, Spread 65%, Algorithm 2 (Concert Stage).
+ * Independent PlayFi 8-channel modulated FDN stereo reverb control state.
+ * Defaults: Mechanism ON, Volume 65%, Distance 40%, Spread 70%, Algorithm 2 (Concert Stage).
  */
 data class ReverbState(
     val enabled: Boolean = true,
@@ -200,9 +228,9 @@ data class ReverbState(
     companion object {
         const val MIN_PERCENT = 0f
         const val MAX_PERCENT = 100f
-        const val DEFAULT_VOLUME_PERCENT = 30f
-        const val DEFAULT_DISTANCE_PERCENT = 50f
-        const val DEFAULT_SPREAD_PERCENT = 65f
+        const val DEFAULT_VOLUME_PERCENT = 65f
+        const val DEFAULT_DISTANCE_PERCENT = 40f
+        const val DEFAULT_SPREAD_PERCENT = 70f
         const val DEFAULT_ALGORITHM_ID = PlayFiReverbAlgorithm.DEFAULT_ID
     }
 }

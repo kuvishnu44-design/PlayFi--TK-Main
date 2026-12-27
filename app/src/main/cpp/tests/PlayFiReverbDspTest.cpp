@@ -29,18 +29,18 @@ void testParameterClampingAndDefaults() {
     const auto defInternal = dsp.getInternalParams();
 
     assert(defUser.mechanismEnabled == true);
-    assert(std::fabs(defUser.volumePercent - 30.0f) < 1e-4f);
-    assert(std::fabs(defUser.distancePercent - 50.0f) < 1e-4f);
-    assert(std::fabs(defUser.spreadPercent - 65.0f) < 1e-4f);
+    assert(std::fabs(defUser.volumePercent - 65.0f) < 1e-4f);
+    assert(std::fabs(defUser.distancePercent - 40.0f) < 1e-4f);
+    assert(std::fabs(defUser.spreadPercent - 70.0f) < 1e-4f);
 
-    assert(std::fabs(defInternal.decayTimeSeconds - 2.70f) < 0.05f);
-    assert(std::fabs(defInternal.preDelayMs - 25.55f) < 0.5f);
-    assert(std::fabs(defInternal.diffusionPercent - 84.7f) < 0.5f);
-    assert(std::fabs(defInternal.sizePercent - 66.2f) < 0.5f);
-    assert(std::fabs(defInternal.dampingPercent - 44.8f) < 0.5f);
-    assert(std::fabs(defInternal.stereoWidthPercent - 130.0f) < 0.5f);
-    assert(std::fabs(defInternal.modulationDepthPercent - 0.5f) < 0.01f);
-    assert(std::fabs(defInternal.modulationRateHz - 0.15f) < 0.01f);
+    assert(std::fabs(defInternal.decayTimeSeconds - 2.10f) < 0.05f);
+    assert(std::fabs(defInternal.preDelayMs - 29.232f) < 0.5f);
+    assert(std::fabs(defInternal.diffusionPercent - 80.0f) < 0.5f);
+    assert(std::fabs(defInternal.sizePercent - 72.0f) < 0.5f);
+    assert(std::fabs(defInternal.dampingPercent - 40.0f) < 0.5f);
+    assert(std::fabs(defInternal.stereoWidthPercent - 140.0f) < 0.5f);
+    assert(std::fabs(defInternal.modulationDepthPercent - 40.0f) < 0.01f);
+    assert(std::fabs(defInternal.modulationRateHz - 0.67f) < 0.01f);
 
     dsp.setVolumePercent(-25.0f);
     assert(dsp.getUserParams().volumePercent == 0.0f);
@@ -87,11 +87,18 @@ void testParameterClampingAndDefaults() {
     dsp.setDampingPercent(200.0f);
     assert(dsp.getInternalParams().dampingPercent == ReverbSpec::kDampingMaxPct);
 
-    dsp.setModulationDepthPercent(10.0f);
+    dsp.setModulationDepthPercent(150.0f);
     assert(dsp.getInternalParams().modulationDepthPercent == ReverbSpec::kModDepthMaxPct);
 
     dsp.setModulationRateHz(5.0f);
     assert(dsp.getInternalParams().modulationRateHz == ReverbSpec::kModRateMaxHz);
+
+    dsp.setAlgorithm(5);
+    dsp.updateUserControls(true, 45.0f, 60.0f, 80.0f);
+    assert(dsp.getAlgorithmId() == 5);
+    assert(std::fabs(dsp.getUserParams().volumePercent - 45.0f) < 1e-4f);
+    assert(std::fabs(dsp.getUserParams().distancePercent - 60.0f) < 1e-4f);
+    assert(std::fabs(dsp.getUserParams().spreadPercent - 80.0f) < 1e-4f);
 }
 
 void testSmoothDecayTailAndNoClippingAt44100And48000() {
@@ -354,6 +361,176 @@ void testLushAmbientCloudZeroClapsOrPeriodicEchoes() {
     assert(maxAc < 0.22);
 }
 
+void testSixAlgorithmsAndTailPreservationAndDryIndependence() {
+    constexpr double sr = 48000.0;
+    std::array<float, 6> tailEnergy{};
+    for (int algo = 0; algo < 6; ++algo) {
+        PlayFiReverbDsp dsp(sr);
+        ReverbUserParams p;
+        p.mechanismEnabled = true;
+        p.volumePercent = 80.0f;
+        p.distancePercent = 50.0f;
+        p.spreadPercent = 100.0f;
+        p.algorithmId = algo;
+        dsp.setUserParams(p);
+
+        std::vector<float> warm(4096 * 2, 0.0f);
+        dsp.processBlock(warm.data(), 4096);
+
+        std::vector<float> buf(32000 * 2, 0.0f);
+        buf[0] = 0.7f;
+        buf[1] = 0.7f;
+        dsp.processBlock(buf.data(), 32000);
+        for (float s : buf) {
+            assert(std::isfinite(s));
+        }
+        tailEnergy[static_cast<std::size_t>(algo)] = computeRms(buf, 8000, 24000, 0);
+        assert(tailEnergy[static_cast<std::size_t>(algo)] > 1e-4f);
+    }
+    assert(tailEnergy[2] > tailEnergy[0] * 1.5f);
+    assert(tailEnergy[3] > tailEnergy[1] * 1.5f);
+
+    // Changing volume/distance/spread preserves active tail without clearing tank buffers
+    PlayFiReverbDsp live(sr);
+    live.setAlgorithm(2);
+    live.updateUserControls(true, 70.0f, 50.0f, 65.0f);
+    std::vector<float> excite(4096 * 2, 0.0f);
+    for (std::size_t i = 0; i < 64; ++i) {
+        excite[i * 2] = 0.5f;
+        excite[i * 2 + 1] = 0.5f;
+    }
+    live.processBlock(excite.data(), 4096);
+    live.updateUserControls(true, 65.0f, 60.0f, 75.0f);
+    std::vector<float> tail(2048 * 2, 0.0f);
+    live.processBlock(tail.data(), 2048);
+    assert(computeRms(tail, 0, 2048, 0) > 1e-3f);
+
+    // Dry signal stays unchanged at 100% when wet volume = 0%
+    PlayFiReverbDsp dryOnly(sr);
+    dryOnly.updateUserControls(true, 0.0f, 50.0f, 100.0f);
+    std::vector<float> w0(4096 * 2, 0.0f);
+    dryOnly.processBlock(w0.data(), 4096);
+    std::vector<float> dryIn(512 * 2, 0.0f);
+    for (std::size_t i = 0; i < 512; ++i) {
+        dryIn[i * 2] = 0.35f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / static_cast<float>(sr));
+        dryIn[i * 2 + 1] = -0.25f * std::cos(2.0f * 3.14159265f * 880.0f * static_cast<float>(i) / static_cast<float>(sr));
+    }
+    const auto dryExpected = dryIn;
+    dryOnly.processBlock(dryIn.data(), 512);
+    for (std::size_t i = 0; i < dryIn.size(); ++i) {
+        assert(std::fabs(dryIn[i] - dryExpected[i]) < 1e-5f);
+    }
+
+    // Modulation depth and rate overrides apply cleanly and remain finite
+    PlayFiReverbDsp modDsp(sr);
+    modDsp.setModulationDepthPercent(75.0f);
+    modDsp.setModulationRateHz(1.4f);
+    std::vector<float> modBuf(8192 * 2, 0.0f);
+    modBuf[0] = 0.6f;
+    modBuf[1] = 0.6f;
+    modDsp.processBlock(modBuf.data(), 8192);
+    for (float s : modBuf) {
+        assert(std::isfinite(s));
+    }
+
+    // Exact Part 2 starting profile values for all 6 algorithms
+    constexpr std::array<float, 6> expectedRoom = {36.0f, 54.0f, 72.0f, 88.0f, 92.0f, 76.0f};
+    constexpr std::array<float, 6> expectedDecay = {0.85f, 1.40f, 2.10f, 3.10f, 3.85f, 2.75f};
+    constexpr std::array<float, 6> expectedDamp = {50.0f, 54.0f, 40.0f, 28.0f, 32.0f, 34.0f};
+    constexpr std::array<float, 6> expectedSpread = {76.0f, 86.0f, 94.0f, 98.0f, 100.0f, 100.0f};
+    constexpr std::array<float, 6> expectedDist = {20.0f, 34.0f, 48.0f, 68.0f, 76.0f, 58.0f};
+    constexpr std::array<float, 6> expectedDepth = {38.0f, 50.0f, 64.0f, 76.0f, 84.0f, 90.0f};
+    constexpr std::array<float, 6> expectedDiff = {66.0f, 74.0f, 80.0f, 86.0f, 90.0f, 94.0f};
+    PlayFiReverbDsp profileDsp(sr);
+    profileDsp.setVolumePercent(52.0f);
+    for (std::size_t a = 0; a < 6; ++a) {
+        profileDsp.setAlgorithm(static_cast<int>(a));
+        const auto u = profileDsp.getUserParams();
+        const auto ip = profileDsp.getInternalParams();
+        assert(u.algorithmId == static_cast<int>(a));
+        assert(std::fabs(ip.sizePercent - expectedRoom[a]) < 1e-3f);
+        assert(std::fabs(ip.decayTimeSeconds - expectedDecay[a]) < 1e-3f);
+        assert(std::fabs(ip.dampingPercent - expectedDamp[a]) < 1e-3f);
+        assert(std::fabs(u.spreadPercent - expectedSpread[a]) < 1e-3f);
+        assert(std::fabs(u.distancePercent - expectedDist[a]) < 1e-3f);
+        assert(std::fabs(ip.depthPercent - expectedDepth[a]) < 1e-3f);
+        assert(std::fabs(ip.diffusionPercent - expectedDiff[a]) < 1e-3f);
+        assert(std::fabs(u.volumePercent - 52.0f) < 1e-3f);
+
+        // Explicit preset forwarding via JNI entry point
+        profileDsp.setPresetParams(true, 65.0f, expectedDist[a], expectedSpread[a], static_cast<int>(a), expectedDepth[a], expectedDiff[a]);
+        const auto ipPreset = profileDsp.getInternalParams();
+        assert(std::fabs(ipPreset.depthPercent - expectedDepth[a]) < 1e-3f);
+        assert(std::fabs(ipPreset.diffusionPercent - expectedDiff[a]) < 1e-3f);
+    }
+
+    // Parameter independence: modifying each parameter never overwrites any other
+    profileDsp.setAlgorithm(2);
+    profileDsp.setSizePercent(41.0f);
+    assert(std::fabs(profileDsp.getInternalParams().decayTimeSeconds - 2.10f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().dampingPercent - 40.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getUserParams().spreadPercent - 94.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getUserParams().distancePercent - 48.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().depthPercent - 64.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().diffusionPercent - 80.0f) < 1e-3f);
+
+    profileDsp.setDecayTimeSeconds(3.30f);
+    assert(std::fabs(profileDsp.getInternalParams().sizePercent - 41.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().dampingPercent - 40.0f) < 1e-3f);
+
+    profileDsp.setDampingPercent(62.0f);
+    assert(std::fabs(profileDsp.getInternalParams().sizePercent - 41.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().decayTimeSeconds - 3.30f) < 1e-3f);
+
+    profileDsp.setSpreadPercent(45.0f);
+    assert(std::fabs(profileDsp.getUserParams().distancePercent - 48.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().depthPercent - 64.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().diffusionPercent - 80.0f) < 1e-3f);
+
+    profileDsp.setDistancePercent(81.0f);
+    assert(std::fabs(profileDsp.getUserParams().spreadPercent - 45.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().depthPercent - 64.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().diffusionPercent - 80.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().sizePercent - 41.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().decayTimeSeconds - 3.30f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().dampingPercent - 62.0f) < 1e-3f);
+
+    profileDsp.setDepthPercent(29.0f);
+    assert(std::fabs(profileDsp.getUserParams().spreadPercent - 45.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getUserParams().distancePercent - 81.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().depthPercent - 29.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().diffusionPercent - 80.0f) < 1e-3f);
+
+    profileDsp.setDiffusionPercent(91.0f);
+    assert(std::fabs(profileDsp.getUserParams().spreadPercent - 45.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getUserParams().distancePercent - 81.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().depthPercent - 29.0f) < 1e-3f);
+    assert(std::fabs(profileDsp.getInternalParams().diffusionPercent - 91.0f) < 1e-3f);
+
+    // Live algorithm switching preserves the active reverb tail across the 65 ms crossfade
+    PlayFiReverbDsp switchDsp(sr);
+    switchDsp.setAlgorithm(4); // Cinematic Horizon
+    switchDsp.updateUserControls(true, 75.0f, 76.0f, 100.0f);
+    std::vector<float> warmExcite(16384 * 2, 0.0f);
+    for (std::size_t i = 0; i < 128; ++i) {
+        warmExcite[i * 2] = 0.6f;
+        warmExcite[i * 2 + 1] = 0.6f;
+    }
+    switchDsp.processBlock(warmExcite.data(), 16384);
+    const float rmsBefore = computeRms(warmExcite, 15360, 16384, 0);
+    assert(rmsBefore > 1e-3f);
+
+    switchDsp.setAlgorithm(0); // Switch long -> short mid-tail
+    std::vector<float> crossBuf(4096 * 2, 0.0f);
+    switchDsp.processBlock(crossBuf.data(), 4096);
+    for (float s : crossBuf) {
+        assert(std::isfinite(s));
+        assert(std::fabs(s) <= 1.0f);
+    }
+    const float rmsFirstHalf = computeRms(crossBuf, 0, 1024, 0);
+    assert(rmsFirstHalf > rmsBefore * 0.25f);
+}
+
 } // namespace
 
 int main() {
@@ -363,6 +540,7 @@ int main() {
     testDistanceDepthAndSpreadMonoCompatibility();
     testBypassAndReset();
     testLushAmbientCloudZeroClapsOrPeriodicEchoes();
+    testSixAlgorithmsAndTailPreservationAndDryIndependence();
     std::cout << "All PlayFiReverbDsp C++17 validation tests passed." << std::endl;
     return 0;
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -10,29 +11,29 @@
 namespace playfi::dsp {
 
 /**
- * Exact original PlayFi-7 reverb algorithms restored from vis112/PlayFi-7.
+ * Six PlayFi reverb algorithms with exact Part 2 identities and starting parameters.
  */
 enum class ReverbAlgorithm : int {
-    IntimateStudio = 0,   // StudioChamber: Room 36%, Decay 0.85 s, Damping 50%
-    AcousticWood = 1,     // AcousticWood: Room 54%, Decay 1.40 s, Damping 54%
-    ConcertStage = 2,     // ConcertSanctuary: Room 72%, Decay 2.10 s, Damping 40%
-    CathedralAir = 3,     // CathedralAir: Room 88%, Decay 3.10 s, Damping 28%
-    CinematicHorizon = 4, // CinematicHorizon: Room 92%, Decay 3.85 s, Damping 32%
-    VelvetBloom = 5       // VelvetBloom: Room 76%, Decay 2.75 s, Damping 34%
+    IntimateStudio = 0,   // Intimate Studio: Room 36%, Decay 0.85 s, Damping 50%, Spread 76%, Distance 20%, Depth 38%, Diffusion 66%
+    AcousticWood = 1,     // Acoustic Wood: Room 54%, Decay 1.40 s, Damping 54%, Spread 86%, Distance 34%, Depth 50%, Diffusion 74%
+    ConcertStage = 2,     // Concert Stage: Room 72%, Decay 2.10 s, Damping 40%, Spread 94%, Distance 48%, Depth 64%, Diffusion 80%
+    CathedralAir = 3,     // Cathedral Air: Room 88%, Decay 3.10 s, Damping 28%, Spread 98%, Distance 68%, Depth 76%, Diffusion 86%
+    CinematicHorizon = 4, // Cinematic Horizon: Room 92%, Decay 3.85 s, Damping 32%, Spread 100%, Distance 76%, Depth 84%, Diffusion 90%
+    VelvetBloom = 5       // Velvet Bloom: Room 76%, Decay 2.75 s, Damping 34%, Spread 100%, Distance 58%, Depth 90%, Diffusion 94%
 };
 
 struct ReverbSpec {
     static constexpr float kVolumeMin = 0.0f;
     static constexpr float kVolumeMax = 100.0f;
-    static constexpr float kVolumeDefault = 30.0f;
+    static constexpr float kVolumeDefault = 65.0f;
 
     static constexpr float kDistanceMin = 0.0f;
     static constexpr float kDistanceMax = 100.0f;
-    static constexpr float kDistanceDefault = 50.0f;
+    static constexpr float kDistanceDefault = 40.0f;
 
     static constexpr float kSpreadMin = 0.0f;
     static constexpr float kSpreadMax = 100.0f;
-    static constexpr float kSpreadDefault = 65.0f;
+    static constexpr float kSpreadDefault = 70.0f;
 
     static constexpr int kAlgorithmDefault = static_cast<int>(ReverbAlgorithm::ConcertStage);
 
@@ -47,6 +48,7 @@ struct ReverbSpec {
     static constexpr float kDiffusionMinPct = 0.0f;
     static constexpr float kDiffusionMaxPct = 100.0f;
     static constexpr float kDiffusionDefaultPct = 80.0f;
+    static constexpr float kDepthDefaultPct = 64.0f;
 
     static constexpr float kSizeMinPct = 0.0f;
     static constexpr float kSizeMaxPct = 100.0f;
@@ -58,7 +60,7 @@ struct ReverbSpec {
 
     static constexpr float kStereoWidthMinPct = 0.0f;
     static constexpr float kStereoWidthMaxPct = 200.0f;
-    static constexpr float kStereoWidthDefaultPct = 130.0f;
+    static constexpr float kStereoWidthDefaultPct = 140.0f;
 
     static constexpr float kModDepthMinPct = 0.0f;
     static constexpr float kModDepthMaxPct = 100.0f;
@@ -95,6 +97,7 @@ struct ReverbInternalParams {
     float decayTimeSeconds = ReverbSpec::kDecayTimeDefaultSec;
     float preDelayMs = ReverbSpec::kPreDelayDefaultMs;
     float diffusionPercent = ReverbSpec::kDiffusionDefaultPct;
+    float depthPercent = ReverbSpec::kDepthDefaultPct;
     float sizePercent = ReverbSpec::kSizeDefaultPct;
     float dampingPercent = ReverbSpec::kDampingDefaultPct;
     float stereoWidthPercent = ReverbSpec::kStereoWidthDefaultPct;
@@ -115,8 +118,8 @@ public:
 
     PlayFiReverbDsp(const PlayFiReverbDsp&) = delete;
     PlayFiReverbDsp& operator=(const PlayFiReverbDsp&) = delete;
-    PlayFiReverbDsp(PlayFiReverbDsp&&) noexcept = default;
-    PlayFiReverbDsp& operator=(PlayFiReverbDsp&&) noexcept = default;
+    PlayFiReverbDsp(PlayFiReverbDsp&&) = delete;
+    PlayFiReverbDsp& operator=(PlayFiReverbDsp&&) = delete;
 
     void prepare(double sampleRate) noexcept;
     void reset() noexcept;
@@ -126,9 +129,20 @@ public:
     [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
 
     void setUserParams(const ReverbUserParams& params) noexcept;
+    void setPresetParams(bool enabled,
+                         float volumePercent,
+                         float distancePercent,
+                         float spreadPercent,
+                         int algorithmId,
+                         float depthPercent,
+                         float diffusionPercent) noexcept;
+    void updateUserControls(bool enabled,
+                            float volumePercent,
+                            float distancePercent,
+                            float spreadPercent) noexcept;
     void setAlgorithm(int algorithmId) noexcept;
     void setAlgorithm(ReverbAlgorithm algorithm) noexcept;
-    [[nodiscard]] int getAlgorithmId() const noexcept { return userParams_.algorithmId; }
+    [[nodiscard]] int getAlgorithmId() const noexcept;
 
     void setMechanismEnabled(bool enabled) noexcept;
     void setVolumePercent(float volumePercent) noexcept;
@@ -138,6 +152,7 @@ public:
     void setDecayTimeSeconds(float seconds) noexcept;
     void setPreDelayMs(float milliseconds) noexcept;
     void setDiffusionPercent(float percent) noexcept;
+    void setDepthPercent(float percent) noexcept;
     void setSizePercent(float percent) noexcept;
     void setDampingPercent(float percent) noexcept;
     void setStereoWidthPercent(float percent) noexcept;
@@ -145,8 +160,8 @@ public:
     void setModulationRateHz(float hz) noexcept;
     void setWetDryMixPercent(float percent) noexcept;
 
-    [[nodiscard]] ReverbUserParams getUserParams() const noexcept { return userParams_; }
-    [[nodiscard]] ReverbInternalParams getInternalParams() const noexcept { return internalParams_; }
+    [[nodiscard]] ReverbUserParams getUserParams() const noexcept;
+    [[nodiscard]] ReverbInternalParams getInternalParams() const noexcept;
 
     void processBlock(float* interleavedStereo, std::size_t frameCount) noexcept;
     void processStereo(const float* inLeft,
@@ -204,10 +219,28 @@ private:
         float processSample(float input, int channel) noexcept;
     };
 
-    void updateAlgorithmGeometry() noexcept;
+    struct ControlSnapshot {
+        ReverbUserParams user{};
+        ReverbInternalParams internal{};
+        float depthPercentRaw = -1.0f;
+        float diffusionPercentRaw = -1.0f;
+        float overridePreDelayMs = -1.0f;
+        float overrideModDepthPct = -1.0f;
+        float overrideModRateHz = -1.0f;
+    };
+
+    void updateAlgorithmGeometry(const ControlSnapshot& snap) noexcept;
+    void updateLfoStepRates(float rateScale) noexcept;
     void computeFdnFeedbacks() noexcept;
+    void clearPrimaryTank() noexcept;
+    void clearFadeTank() noexcept;
+    void startTailCrossfade(const ControlSnapshot& snap, int newAlgorithm, float newRoomSize) noexcept;
+    void stepFadeTankFreeDecay(float& outL, float& outR) noexcept;
     void resetDelayStates() noexcept;
+    void resetInternal() noexcept;
     void renormLfoOscillators() noexcept;
+    void publishControlSnapshotLocked() noexcept;
+    bool readControlSnapshot(ControlSnapshot& out, uint32_t& outSeq) const noexcept;
     void applyPendingParams() noexcept;
     float readEarlyLinear(const std::array<float, ReverbSpec::kEarlyCapacity>& buffer, float delaySamples) const noexcept;
     void processSingleFrame(float dryL, float dryR, float& outL, float& outR) noexcept;
@@ -217,24 +250,37 @@ private:
     float fs_ = 48000.0f;
     float smoothCoeff_ = 0.001f;
     float preDelaySmoothCoeff_ = 0.0005f;
-    float swapRampStep_ = 0.002f;
+    std::size_t tailCrossfadeTotalFrames_ = 3120;
     float tankDampAlpha_ = 0.6f;
+    float srExp_ = 1.0f;
+    bool isNative48k_ = true;
+    float bloomLpKeep_ = 0.72f;
+    float bloomLpMix_ = 0.28f;
+    float cachedInputLpAlpha48k_ = -1.0f;
+    float cachedInputLpAlpha_ = 0.35f;
 
+    // Control-thread writer serialization (never touched by real-time audio thread).
+    mutable std::atomic_flag writerLock_ = ATOMIC_FLAG_INIT;
     ReverbUserParams userParams_{};
     ReverbInternalParams internalParams_{};
     float depthPercentRaw_ = -1.0f;
     float diffusionPercentRaw_ = -1.0f;
     float overridePreDelayMs_ = -1.0f;
-    bool paramsDirty_ = true;
+    float overrideModDepthPct_ = -1.0f;
+    float overrideModRateHz_ = -1.0f;
+
+    // Lock-free seqlock snapshot read by the audio thread (zero allocation, wait-free steady state).
+    mutable std::atomic<uint32_t> controlSeq_{0};
+    ControlSnapshot publishedSnapshot_{};
+    ControlSnapshot audioSnapshot_{};
+    uint32_t lastAppliedSeq_ = 0;
+    std::atomic<bool> pendingReset_{false};
+    float activeModRateScale_ = 1.0f;
 
     int activeAlgorithm_ = ReverbSpec::kAlgorithmDefault;
-    int pendingAlgorithm_ = ReverbSpec::kAlgorithmDefault;
     float roomSize_ = 0.72f;
-    float pendingRoomSize_ = 0.72f;
     float decaySeconds_ = 2.10f;
     bool wasActive_ = false;
-    bool pendingGeometrySwap_ = false;
-    float geometrySwapGain_ = 1.0f;
     std::size_t lfoRenormCounter_ = 0;
 
     WetSendHighPass inputHpf_{};
@@ -267,13 +313,37 @@ private:
     std::array<float, ReverbSpec::kFdnOrder> fdnLfoStepCos_{};
     std::array<float, ReverbSpec::kFdnOrder> fdnLfoStepSin_{};
 
+    // Pre-allocated secondary free-decay FDN tank for tail-preserving algorithm crossfades
+    // (O(1) swap on switch, zero allocation on audio thread, zero steady-state overhead).
+    std::array<AllPassDiffuser<ReverbSpec::kTankDiffuserCapacity>, ReverbSpec::kFdnOrder> fadeTankDiffusers_{};
+    std::array<std::array<float, ReverbSpec::kFdnCapacity>, ReverbSpec::kFdnOrder> fadeFdnLines_{};
+    std::array<std::size_t, ReverbSpec::kFdnOrder> fadeFdnWriteIdx_{};
+    std::array<float, ReverbSpec::kFdnOrder> fadeFdnDampState_{};
+    std::array<float, ReverbSpec::kFdnOrder> fadeFdnDcStateX_{};
+    std::array<float, ReverbSpec::kFdnOrder> fadeFdnDcStateY_{};
+    std::array<float, ReverbSpec::kFdnOrder> fadeFdnLfoCos_{};
+    std::array<float, ReverbSpec::kFdnOrder> fadeFdnLfoSin_{};
+    std::array<float, ReverbSpec::kFdnOrder> fadeFdnLengths_{};
+    std::array<float, ReverbSpec::kFdnOrder> fadeFdnFeedback_{};
+    float fadeTankDiffCoeff_ = 0.46f;
+    float fadeBaseDampMix_ = 0.35f;
+    float fadeGivensCos_ = 0.9553365f;
+    float fadeGivensSin_ = 0.2955202f;
+    float fadeFdnModDepth_ = 4.4f;
+    float fadeLateWeight_ = 0.78f;
+    float fadeDepthGain_ = 1.0f;
+    float fadeSpreadFactor_ = 1.28f * 0.70f;
+    float fadeWet_ = 0.65f;
+    float fadeEnabledMix_ = 0.0f;
+    std::size_t tailCrossfadeRemaining_ = 0;
+
     // Targets
     float targetEnabledMix_ = 0.0f;
-    float targetWet_ = 0.30f;
+    float targetWet_ = 0.65f;
     float targetDry_ = 1.0f;
-    float targetSpread_ = 0.65f;
+    float targetSpread_ = 0.70f;
     float targetDamping_ = 0.352f;
-    float targetDistance_ = 0.50f;
+    float targetDistance_ = 0.40f;
     float targetDepth_ = 0.64f;
     float targetDiffusion_ = 0.80f;
     float targetPreDelaySamples_ = 1000.0f;
@@ -297,11 +367,11 @@ private:
 
     // Smoothed currents
     float currentEnabledMix_ = 0.0f;
-    float currentWet_ = 0.30f;
+    float currentWet_ = 0.65f;
     float currentDry_ = 1.0f;
-    float currentSpread_ = 0.65f;
+    float currentSpread_ = 0.70f;
     float currentDamping_ = 0.352f;
-    float currentDistance_ = 0.50f;
+    float currentDistance_ = 0.40f;
     float currentDepth_ = 0.64f;
     float currentDiffusion_ = 0.80f;
     float currentPreDelaySamples_ = 1000.0f;
