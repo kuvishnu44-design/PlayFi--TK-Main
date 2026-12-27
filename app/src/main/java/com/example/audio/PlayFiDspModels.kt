@@ -259,7 +259,7 @@ object BuiltInPresets {
     const val MOVIE_NAME = "Movie"
 
     const val MOVIE_MINIMAL_REVERB_ID = "movie_minimal_reverb"
-    const val MOVIE_MINIMAL_REVERB_NAME = "Movie - Minimal Reverb"
+    const val MOVIE_MINIMAL_REVERB_NAME = "Movie Reverb"
 
     const val DEVOTIONAL_ID = "devotional"
     const val DEVOTIONAL_NAME = "Devotional"
@@ -553,7 +553,7 @@ object BuiltInPresets {
     fun defaultMovieEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -5f,
-        bandsDb = listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f),
+        bandsDb = listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f),
     )
 
     fun defaultMovieReverb(): ReverbState = ReverbState(
@@ -565,43 +565,44 @@ object BuiltInPresets {
 
     fun defaultMovieSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 6f,
+        volumeDb = 10f,
         gain32HzDb = 10f,
         gain42HzDb = 13f,
-        gain52HzDb = 5f,
-        monoSubEnabled = true,
+        gain52HzDb = 8f,
+        monoSubEnabled = false,
     )
 
     fun defaultMovieTreble(): TrebleState = TrebleState(
         enabled = true,
-        gainDb = 3f,
+        gainDb = 4f,
     )
 
     fun defaultMovieMinimalReverbEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -5f,
-        bandsDb = listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f),
+        bandsDb = listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f),
     )
 
     fun defaultMovieMinimalReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 15f,
-        distancePercent = 49f,
-        spreadPercent = 91f,
+        volumePercent = 35f,
+        distancePercent = 25f,
+        spreadPercent = 90f,
+        algorithmId = PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id,
     )
 
     fun defaultMovieMinimalReverbSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 6f,
+        volumeDb = 10f,
         gain32HzDb = 10f,
         gain42HzDb = 13f,
-        gain52HzDb = 5f,
-        monoSubEnabled = true,
+        gain52HzDb = 8f,
+        monoSubEnabled = false,
     )
 
     fun defaultMovieMinimalReverbTreble(): TrebleState = TrebleState(
         enabled = true,
-        gainDb = 3f,
+        gainDb = 4f,
     )
 
     fun defaultDevotionalEqualizer(): EqualizerState = EqualizerState(
@@ -906,7 +907,7 @@ object BuiltInPresets {
         id = MOVIE_ID,
         name = MOVIE_NAME,
         gainDb = -5f,
-        bandsDb = listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f),
+        bandsDb = listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f),
         isCustom = false,
         audioOnly = false,
         videoOnly = true,
@@ -927,7 +928,7 @@ object BuiltInPresets {
         id = MOVIE_MINIMAL_REVERB_ID,
         name = MOVIE_MINIMAL_REVERB_NAME,
         gainDb = -5f,
-        bandsDb = listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f),
+        bandsDb = listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f),
         isCustom = false,
         audioOnly = false,
         videoOnly = true,

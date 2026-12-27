@@ -87,28 +87,28 @@ class MoviePresetTest {
         assertFalse(preset.saveForAllDestinations)
         assertTrue(preset.showCompatibilityIcons)
 
-        // Equalizer: Gain -5 dB, [42:+7, 64:+4, 128:+2, 256:+2, 512:+2, 1k:+2, 2k:+2, 4k:+2, 8k:+6, 16k:+11]
+        // Equalizer: Gain -5 dB, [42:+11, 64:+6, 128:+2, 256:+2, 512:+2, 1k:+2, 2k:+2, 4k:+2, 8k:+10, 16k:+8]
         assertEquals(-5f, preset.gainDb, 0.001f)
-        assertEquals(listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f), preset.bandsDb)
+        assertEquals(listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f), preset.bandsDb)
 
         // Reverb: OFF, wet signal 0%
         val reverb = preset.reverb!!
         assertFalse(reverb.enabled)
         assertEquals(0f, reverb.volumePercent, 0.001f)
 
-        // Sub Bass: ON, Volume +6 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +5 dB, Mono Sub ON
+        // Sub Bass: ON, Volume +10 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +8 dB, Mono Sub OFF
         val sub = preset.sub!!
         assertTrue(sub.enabled)
-        assertEquals(6f, sub.volumeDb, 0.001f)
+        assertEquals(10f, sub.volumeDb, 0.001f)
         assertEquals(10f, sub.gain32HzDb, 0.001f)
         assertEquals(13f, sub.gain42HzDb, 0.001f)
-        assertEquals(5f, sub.gain52HzDb, 0.001f)
-        assertTrue(sub.monoSubEnabled)
+        assertEquals(8f, sub.gain52HzDb, 0.001f)
+        assertFalse(sub.monoSubEnabled)
 
-        // Treble: ON, Gain +3 dB
+        // Treble: ON, Gain +4 dB
         val treble = preset.treble!!
         assertTrue(treble.enabled)
-        assertEquals(3f, treble.gainDb, 0.001f)
+        assertEquals(4f, treble.gainDb, 0.001f)
 
         // Channel and Adjust remain untouched
         assertNull(preset.channel)
@@ -145,17 +145,17 @@ class MoviePresetTest {
         assertTrue(live.masterEnabled)
         assertEquals(BuiltInPresets.MOVIE_ID, live.selectedPresetId)
         assertEquals(-5f, live.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f), live.equalizer.bandsDb)
+        assertEquals(listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f), live.equalizer.bandsDb)
         assertFalse(live.reverb.enabled)
         assertEquals(0f, live.reverb.volumePercent, 0.001f)
         assertTrue(live.sub.enabled)
-        assertEquals(6f, live.sub.volumeDb, 0.001f)
+        assertEquals(10f, live.sub.volumeDb, 0.001f)
         assertEquals(10f, live.sub.gain32HzDb, 0.001f)
         assertEquals(13f, live.sub.gain42HzDb, 0.001f)
-        assertEquals(5f, live.sub.gain52HzDb, 0.001f)
-        assertTrue(live.sub.monoSubEnabled)
+        assertEquals(8f, live.sub.gain52HzDb, 0.001f)
+        assertFalse(live.sub.monoSubEnabled)
         assertTrue(live.treble.enabled)
-        assertEquals(3f, live.treble.gainDb, 0.001f)
+        assertEquals(4f, live.treble.gainDb, 0.001f)
         assertEquals(ChannelMode.MONO, live.channel.mode)
 
         // Audio and Speaker remain unaffected
@@ -293,33 +293,32 @@ class MoviePresetTest {
         composeRule.onNodeWithTag("preset_movie").performClick()
         composeRule.waitForIdle()
 
-        // Equalizer values: -5, 7, 4, 2(x6), 6, 11
+        // Equalizer values: -5, 11, 6, 2(x6), 10, 8
         composeRule.onNodeWithText("-5").assertIsDisplayed()
-        composeRule.onNodeWithText("7").assertIsDisplayed()
-        composeRule.onNodeWithText("4").assertIsDisplayed()
-        composeRule.onAllNodesWithText("2").assertCountEquals(6)
-        composeRule.onNodeWithText("6").assertIsDisplayed()
         composeRule.onNodeWithText("11").assertIsDisplayed()
+        composeRule.onNodeWithText("6").assertIsDisplayed()
+        composeRule.onAllNodesWithText("2").assertCountEquals(6)
+        composeRule.onNodeWithText("10").assertIsDisplayed()
+        composeRule.onNodeWithText("8").assertIsDisplayed()
 
         // Reverb OFF
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOff()
         composeRule.onNodeWithText("0%").assertIsDisplayed()
 
-        // Sub Bass ON, Volume +6 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +5 dB, Mono Sub ON
+        // Sub Bass ON, Volume +10 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +8 dB, Mono Sub OFF
         composeRule.onNodeWithTag("element_sub").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("sub_toggle_switch").assertIsOn()
-        composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("+6 dB").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("+10 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOff()
+        composeRule.onAllNodesWithText("+10 dB").assertCountEquals(2)
         composeRule.onNodeWithText("+13 dB").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("+5 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("+8 dB").performScrollTo().assertIsDisplayed()
 
-        // Treble ON, +3 dB
+        // Treble ON, +4 dB
         composeRule.onNodeWithTag("element_treble").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("treble_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("+3 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("+4 dB").performScrollTo().assertIsDisplayed()
     }
 
     @Test

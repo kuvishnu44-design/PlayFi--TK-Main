@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -24,6 +25,7 @@ import com.example.audio.AudioFxRepository
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
+import com.example.audio.PlayFiReverbAlgorithm
 import com.example.audio.PlayFiSmoothReverbProcessor
 import com.example.model.PlayFiTab
 import com.example.model.SampleMediaCatalog
@@ -66,7 +68,7 @@ class MovieMinimalReverbPresetTest {
         val list = BuiltInPresets.list
         assertEquals(16, list.size)
         assertEquals("movie_minimal_reverb", list[12].id)
-        assertEquals("Movie - Minimal Reverb", list[12].name)
+        assertEquals("Movie Reverb", list[12].name)
 
         // Video-only: must appear in Video preset list and NOT in Audio or Speaker preset lists
         val videoList = BuiltInPresets.presetsFor(AudioFxDestination.VIDEO)
@@ -87,30 +89,31 @@ class MovieMinimalReverbPresetTest {
         assertFalse(preset.saveForAllDestinations)
         assertTrue(preset.showCompatibilityIcons)
 
-        // Equalizer: Gain -5 dB, [42:+7, 64:+4, 128:+2, 256:+2, 512:+2, 1k:+2, 2k:+2, 4k:+2, 8k:+6, 16k:+11]
+        // Equalizer: Gain -5 dB, [42:+11, 64:+6, 128:+2, 256:+2, 512:+2, 1k:+2, 2k:+2, 4k:+2, 8k:+10, 16k:+8]
         assertEquals(-5f, preset.gainDb, 0.001f)
-        assertEquals(listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f), preset.bandsDb)
+        assertEquals(listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f), preset.bandsDb)
 
-        // Reverb: ON, Volume 15%, Distance 49%, Spread 91%
+        // Reverb: ON, Algorithm Cinematic Horizon, Volume 35%, Distance 25%, Spread 90%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
-        assertEquals(15f, reverb.volumePercent, 0.001f)
-        assertEquals(49f, reverb.distancePercent, 0.001f)
-        assertEquals(91f, reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, reverb.algorithmId)
+        assertEquals(35f, reverb.volumePercent, 0.001f)
+        assertEquals(25f, reverb.distancePercent, 0.001f)
+        assertEquals(90f, reverb.spreadPercent, 0.001f)
 
-        // Sub Bass: ON, Volume +6 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +5 dB, Mono Sub ON
+        // Sub Bass: ON, Volume +10 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +8 dB, Mono Sub OFF
         val sub = preset.sub!!
         assertTrue(sub.enabled)
-        assertEquals(6f, sub.volumeDb, 0.001f)
+        assertEquals(10f, sub.volumeDb, 0.001f)
         assertEquals(10f, sub.gain32HzDb, 0.001f)
         assertEquals(13f, sub.gain42HzDb, 0.001f)
-        assertEquals(5f, sub.gain52HzDb, 0.001f)
-        assertTrue(sub.monoSubEnabled)
+        assertEquals(8f, sub.gain52HzDb, 0.001f)
+        assertFalse(sub.monoSubEnabled)
 
-        // Treble: ON, Gain +3 dB (preserved from Movie)
+        // Treble: ON, Gain +4 dB
         val treble = preset.treble!!
         assertTrue(treble.enabled)
-        assertEquals(3f, treble.gainDb, 0.001f)
+        assertEquals(4f, treble.gainDb, 0.001f)
 
         // Channel and Adjust remain untouched
         assertNull(preset.channel)
@@ -143,19 +146,20 @@ class MovieMinimalReverbPresetTest {
         assertTrue(live.masterEnabled)
         assertEquals(BuiltInPresets.MOVIE_MINIMAL_REVERB_ID, live.selectedPresetId)
         assertEquals(-5f, live.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(7f, 4f, 2f, 2f, 2f, 2f, 2f, 2f, 6f, 11f), live.equalizer.bandsDb)
+        assertEquals(listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f), live.equalizer.bandsDb)
         assertTrue(live.reverb.enabled)
-        assertEquals(15f, live.reverb.volumePercent, 0.001f)
-        assertEquals(49f, live.reverb.distancePercent, 0.001f)
-        assertEquals(91f, live.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, live.reverb.algorithmId)
+        assertEquals(35f, live.reverb.volumePercent, 0.001f)
+        assertEquals(25f, live.reverb.distancePercent, 0.001f)
+        assertEquals(90f, live.reverb.spreadPercent, 0.001f)
         assertTrue(live.sub.enabled)
-        assertEquals(6f, live.sub.volumeDb, 0.001f)
+        assertEquals(10f, live.sub.volumeDb, 0.001f)
         assertEquals(10f, live.sub.gain32HzDb, 0.001f)
         assertEquals(13f, live.sub.gain42HzDb, 0.001f)
-        assertEquals(5f, live.sub.gain52HzDb, 0.001f)
-        assertTrue(live.sub.monoSubEnabled)
+        assertEquals(8f, live.sub.gain52HzDb, 0.001f)
+        assertFalse(live.sub.monoSubEnabled)
         assertTrue(live.treble.enabled)
-        assertEquals(3f, live.treble.gainDb, 0.001f)
+        assertEquals(4f, live.treble.gainDb, 0.001f)
         assertEquals(ChannelMode.MONO, live.channel.mode)
 
         // Audio and Speaker remain unaffected
@@ -304,35 +308,35 @@ class MovieMinimalReverbPresetTest {
         composeRule.onNodeWithTag("preset_movie_minimal_reverb").performClick()
         composeRule.waitForIdle()
 
-        // Equalizer values: -5, 7, 4, 2(x6), 6, 11
+        // Equalizer values: -5, 11, 6, 2(x6), 10, 8
         composeRule.onNodeWithText("-5").assertIsDisplayed()
-        composeRule.onNodeWithText("7").assertIsDisplayed()
-        composeRule.onNodeWithText("4").assertIsDisplayed()
-        composeRule.onAllNodesWithText("2").assertCountEquals(6)
-        composeRule.onNodeWithText("6").assertIsDisplayed()
         composeRule.onNodeWithText("11").assertIsDisplayed()
+        composeRule.onNodeWithText("6").assertIsDisplayed()
+        composeRule.onAllNodesWithText("2").assertCountEquals(6)
+        composeRule.onNodeWithText("10").assertIsDisplayed()
+        composeRule.onNodeWithText("8").assertIsDisplayed()
 
-        // Reverb ON: Volume 15%, Distance 49%, Spread 91%
+        // Reverb ON: Algorithm Cinematic Horizon, Volume 35%, Distance 25%, Spread 90%
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("15%").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("49%").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("91%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("92% · 3.85s · 32%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("35%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("25%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("90%").performScrollTo().assertIsDisplayed()
 
-        // Sub Bass ON: Volume +6 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +5 dB, Mono Sub ON
+        // Sub Bass ON: Volume +10 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +8 dB, Mono Sub OFF
         composeRule.onNodeWithTag("element_sub").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("sub_toggle_switch").assertIsOn()
-        composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("+6 dB").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("+10 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOff()
+        composeRule.onAllNodesWithText("+10 dB").assertCountEquals(2)
         composeRule.onNodeWithText("+13 dB").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("+5 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("+8 dB").performScrollTo().assertIsDisplayed()
 
-        // Treble ON: +3 dB
+        // Treble ON: +4 dB
         composeRule.onNodeWithTag("element_treble").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("treble_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("+3 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("+4 dB").performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -348,9 +352,10 @@ class MovieMinimalReverbPresetTest {
         val videoCfg = vm.uiState.value.audioFxConfig
         assertEquals(BuiltInPresets.MOVIE_MINIMAL_REVERB_ID, videoCfg.selectedPresetId)
         assertTrue(videoCfg.reverb.enabled)
-        assertEquals(15f, videoCfg.reverb.volumePercent, 0.001f)
-        assertEquals(49f, videoCfg.reverb.distancePercent, 0.001f)
-        assertEquals(91f, videoCfg.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, videoCfg.reverb.algorithmId)
+        assertEquals(35f, videoCfg.reverb.volumePercent, 0.001f)
+        assertEquals(25f, videoCfg.reverb.distancePercent, 0.001f)
+        assertEquals(90f, videoCfg.reverb.spreadPercent, 0.001f)
 
         vm.setAudioFxScreenVisible(false)
         assertEquals(AudioFxDestination.AUDIO, vm.uiState.value.activeAudioFxDestination)
