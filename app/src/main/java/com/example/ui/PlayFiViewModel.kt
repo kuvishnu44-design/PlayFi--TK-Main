@@ -73,7 +73,9 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     private var mediaStoreRefreshJob: Job? = null
     private var openMediaProbeJob: Job? = null
     private var saveAudioFxJob: Job? = null
+    @Volatile
     private var pendingAudioFxSaveDest: AudioFxDestination? = null
+    @Volatile
     private var pendingAudioFxSaveConfig: AudioFxConfig? = null
     private var lastCatalogSyncState: PlayFiUiState? = null
     @Volatile

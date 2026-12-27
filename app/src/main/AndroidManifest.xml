@@ -37,6 +37,10 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback"
             android:stopWithTask="false" />
+
+        <receiver
+            android:name=".service.PlayFiMediaActionReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

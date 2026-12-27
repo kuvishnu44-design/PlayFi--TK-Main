@@ -93,4 +93,10 @@
     <string name="notif_action_next">Next</string>
     <string name="notif_action_stop">Close</string>
     <string name="msg_press_back_again_exit">Press back again to exit</string>
+
+    <!-- Video Playback Error Box -->
+    <string name="video_error_title">Playback failed</string>
+    <string name="video_error_action_retry">Retry</string>
+    <string name="video_error_action_next">Next video</string>
+    <string name="cd_video_error_icon">Playback error</string>
 </resources>

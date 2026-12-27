@@ -196,7 +196,7 @@ class PlayFiPcmAudioPlayer(
                 { runDecodeLoop() },
                 "PlayFi-PCM-DSP",
             ).apply {
-                priority = Thread.NORM_PRIORITY
+                priority = Thread.MAX_PRIORITY
                 isDaemon = true
                 start()
             }
@@ -486,6 +486,9 @@ class PlayFiPcmAudioPlayer(
                     currentTrackVolume = 0f
                     track.setVolume(0f)
                     track.play()
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        throw IllegalStateException("AudioTrack failed to enter PLAYING state (playState=${track.playState})")
+                    }
                     pendingSpeedUpdate = true
                 }
             }
@@ -575,6 +578,9 @@ class PlayFiPcmAudioPlayer(
     }
 
     private fun runDecodeLoop() {
+        runCatching {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+        }
         workerAlive = true
         var extractor: MediaExtractor? = null
         var codec: MediaCodec? = null
@@ -653,10 +659,13 @@ class PlayFiPcmAudioPlayer(
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT,
                 ).coerceAtLeast(DSP_BLOCK_FRAMES * 4 * 4)
-                // Music mode uses a ~1500 ms buffer cushion to eliminate crackling when foreground apps compete for CPU.
+                // Music mode uses a ~2000 ms buffer cushion at <=48 kHz (384 KB @ 48 kHz; 1500 ms above 48 kHz)
+                // to absorb multitasking CPU/GC/flash stalls when other apps load without bloating RAM.
                 // Video sync mode uses a ~1000 ms cushion so H.264/HEVC decode bursts & GPU shaders never drain AudioTrack.
                 val targetBuf = if (videoSyncMode) {
                     max(minBuf * 8, sr * 4)
+                } else if (sr <= 48_000) {
+                    max(minBuf * 8, sr * 8)
                 } else {
                     max(minBuf * 8, sr * 6)
                 }
@@ -749,6 +758,9 @@ class PlayFiPcmAudioPlayer(
                     basePtsMsAtFlush = currentPosMsInternal
                     hasCapturedFirstPtsAfterFlush = false
                     inputEnvelope.resetSilent()
+                    runCatching {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    }
                     rebuilt
                 }.getOrNull()
             }
@@ -1646,7 +1658,7 @@ class PlayFiPcmAudioPlayer(
                                             synchronized(lock) {
                                                 if (!paused && !released && !hasPendingSeek) {
                                                     try {
-                                                        lock.wait(if (videoSyncMode) 4L else 10L)
+                                                        lock.wait(if (videoSyncMode) 4L else 16L)
                                                     } catch (_: InterruptedException) {
                                                         break
                                                     }
@@ -1921,7 +1933,7 @@ class PlayFiPcmAudioPlayer(
         private const val INPUT_FADE_IN_MS = 18f
         private const val START_FADE_IN_MS = 24
         private const val PAUSE_FADE_OUT_MS = 14
-        private const val AUDIO_PREFILL_MS = 360L
+        private const val AUDIO_PREFILL_MS = 450L
         private const val VIDEO_PREFILL_MS = 220L
         private const val REBUFFER_MIN_SAFE_MS = 160L
         private const val HEAD_QUERY_INTERVAL_NS = 50_000_000L
@@ -1939,7 +1951,15 @@ class PlayFiPcmAudioPlayer(
         private const val INV_INT24 = 1f / 8388608f
         private const val INV_INT32 = 1f / 2147483648f
         private val teardownExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "PlayFi-AudioTeardown").apply { isDaemon = true }
+            Thread({
+                runCatching {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                }
+                runnable.run()
+            }, "PlayFi-AudioTeardown").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }
         }
     }
 }
@@ -2224,8 +2244,10 @@ class PlayFiUnderrunMonitor(
             isPlayingState = isPlayingState,
         )
         if (!wantsRebuffer) return false
-        // Never pause an AudioTrack without flushing when >= half the buffer is still queued;
-        // otherwise remaining free space can be smaller than prefillThreshold, causing a permanent stall.
+        // Never pause and mute a healthy, playing AudioTrack while more than minSafeFrames remain
+        // buffered; doing so turns a brief multitasking HAL glitch into a 300-600 ms audible freeze.
+        if (isPlayingState && queuedFrames > minSafeFrames) return false
+        // Also never pause without flushing when >= half the buffer is still queued (prevents stall deadlock).
         return bufferCapacityFrames <= 0L || queuedFrames < (bufferCapacityFrames / 2L)
     }
 

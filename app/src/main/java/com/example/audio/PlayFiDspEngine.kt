@@ -174,6 +174,7 @@ class PlayFiDspProcessor(
     private var subBoostWasActive = false
     private var subVolLinDelta = 0f
     private var coeffRampRemaining = 0
+    private var subRampRemaining = 0
     private var lastSubVolDbForLin = Float.NaN
     private var trebleWasActive = false
     private var splitWasActive = false
@@ -181,7 +182,9 @@ class PlayFiDspProcessor(
     private var smoothSplitMix = 0f
     private val pendingReset = AtomicBoolean(false)
     private val configPushLock = Any()
+    @Volatile
     private var lastAppliedReverbState: ReverbState? = null
+    @Volatile
     private var lastAppliedMasterEnabled: Boolean = true
     private var steadyFinalIsUnity = false
 
@@ -208,9 +211,18 @@ class PlayFiDspProcessor(
     }
 
     fun applyConfig(config: AudioFxConfig) {
+        // Wait-free publish so Sub Bass / EQ / Treble / Channel / Adjust updates never stall
+        // the audio thread or contend with the UI thread on configPushLock.
+        targetConfig = config
+        val prevRev = lastAppliedReverbState
+        val prevMaster = lastAppliedMasterEnabled
+        if (prevMaster == config.masterEnabled && (prevRev === config.reverb || prevRev == config.reverb)) {
+            return
+        }
         synchronized(configPushLock) {
-            targetConfig = config
-            if (lastAppliedReverbState !== config.reverb || lastAppliedMasterEnabled != config.masterEnabled) {
+            val lockedRev = lastAppliedReverbState
+            val lockedMaster = lastAppliedMasterEnabled
+            if (lockedMaster != config.masterEnabled || (lockedRev !== config.reverb && lockedRev != config.reverb)) {
                 reverbProcessor.applyState(config.reverb, masterEnabled = config.masterEnabled)
                 lastAppliedReverbState = config.reverb
                 lastAppliedMasterEnabled = config.masterEnabled
@@ -243,15 +255,22 @@ class PlayFiDspProcessor(
         reverbProcessor.reset()
         trebleShelf.reset()
         coeffRampRemaining = 0
+        subRampRemaining = 0
         subVolLinDelta = 0f
     }
 
     private fun snapSmoothingTo(cfg: AudioFxConfig) {
-        synchronized(configPushLock) {
-            if (lastAppliedReverbState !== cfg.reverb || lastAppliedMasterEnabled != cfg.masterEnabled) {
-                reverbProcessor.applyState(cfg.reverb, masterEnabled = cfg.masterEnabled)
-                lastAppliedReverbState = cfg.reverb
-                lastAppliedMasterEnabled = cfg.masterEnabled
+        val prevRev = lastAppliedReverbState
+        val prevMaster = lastAppliedMasterEnabled
+        if (prevMaster != cfg.masterEnabled || (prevRev !== cfg.reverb && prevRev != cfg.reverb)) {
+            synchronized(configPushLock) {
+                val lockedRev = lastAppliedReverbState
+                val lockedMaster = lastAppliedMasterEnabled
+                if (lockedMaster != cfg.masterEnabled || (lockedRev !== cfg.reverb && lockedRev != cfg.reverb)) {
+                    reverbProcessor.applyState(cfg.reverb, masterEnabled = cfg.masterEnabled)
+                    lastAppliedReverbState = cfg.reverb
+                    lastAppliedMasterEnabled = cfg.masterEnabled
+                }
             }
         }
         reverbWasActiveInEngine = cfg.masterEnabled && cfg.reverb.enabled
@@ -274,6 +293,7 @@ class PlayFiDspProcessor(
         smoothSubVolLin = if (subHasGain) dbToLinear(subVolNorm * SUB_BASE_MAX_BOOST_DB) else 1f
         subVolLinDelta = 0f
         coeffRampRemaining = 0
+        subRampRemaining = 0
         lastSubVolDbForLin = if (subHasGain) smoothSubVolDb else Float.NaN
         smoothSub32Db = cfg.sub.gain32HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
         smoothSub42Db = cfg.sub.gain42HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
@@ -404,44 +424,31 @@ class PlayFiDspProcessor(
         val fStep = filterRampBlockAlpha
         val vStep = scalarRampBlockAlpha
 
-        var maxFilterDeltaDb = abs(sub32DbTarget - smoothSub32Db)
-        maxFilterDeltaDb = max(maxFilterDeltaDb, abs(sub42DbTarget - smoothSub42Db))
-        maxFilterDeltaDb = max(maxFilterDeltaDb, abs(sub52DbTarget - smoothSub52Db))
-        maxFilterDeltaDb = max(maxFilterDeltaDb, abs(trebleDbTarget - smoothTrebleDb))
-        maxFilterDeltaDb = max(maxFilterDeltaDb, abs(subVolDbTarget - smoothSubVolDb))
+        var maxSubDeltaDb = abs(sub32DbTarget - smoothSub32Db)
+        maxSubDeltaDb = max(maxSubDeltaDb, abs(sub42DbTarget - smoothSub42Db))
+        maxSubDeltaDb = max(maxSubDeltaDb, abs(sub52DbTarget - smoothSub52Db))
+        maxSubDeltaDb = max(maxSubDeltaDb, abs(subVolDbTarget - smoothSubVolDb))
+
+        var maxNonSubFilterDeltaDb = abs(trebleDbTarget - smoothTrebleDb)
         for (b in 0 until EqualizerState.BAND_COUNT) {
             val d = abs(eqTargetArr[b] - smoothEqDb[b])
-            if (d > maxFilterDeltaDb) maxFilterDeltaDb = d
+            if (d > maxNonSubFilterDeltaDb) maxNonSubFilterDeltaDb = d
         }
-        var filtersSlewing = maxFilterDeltaDb > 0.005f || coeffRampRemaining > 0
-
-        val sLpRail = subLpRail
-        val sHpRail = subHpRail
-        val splitLp = lowSplitLpRail
-        val splitHp = lowSplitHpRail
-        val eqArr = activeEqBands
-
         val targetSubVolNorm = if (subVolDbTarget > 0.01f) {
             (subVolDbTarget / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
         } else {
             0f
         }
         val targetSubVolLin = if (targetSubVolNorm > 0f) dbToLinear(targetSubVolNorm * SUB_BASE_MAX_BOOST_DB) else 1f
+        val eqGainTol = max(0.0001f, eqGainTarget * 0.00015f)
+        val subVolLinTol = max(0.0002f, targetSubVolLin * 0.00015f)
 
-        val scalarsSettled = !filtersSlewing &&
-            abs(masterTarget - smoothMasterMix) <= 0.0005f &&
-            abs(eqMixTarget - smoothEqMix) <= 0.0005f &&
-            abs(eqGainTarget - smoothEqGainLin) <= 0.0001f &&
-            abs(subActiveTarget - smoothSubMix) <= 0.0005f &&
-            abs(monoSubTarget - smoothMonoSubMix) <= 0.0005f &&
-            abs(subVolDbTarget - smoothSubVolDb) <= 0.002f &&
-            abs(targetSubVolLin - smoothSubVolLin) <= 0.0002f &&
-            abs(trebleActiveTarget - smoothTrebleMix) <= 0.0005f &&
-            (smoothSubMix <= 0.0005f || smoothSubMix >= 0.9995f) &&
-            (smoothMonoSubMix <= 0.0005f || smoothMonoSubMix >= 0.9995f) &&
-            (smoothEqMix <= 0.0005f || smoothEqMix >= 0.9995f) &&
-            (smoothTrebleMix <= 0.0005f || smoothTrebleMix >= 0.9995f) &&
-            (smoothMasterMix <= 0.0005f || smoothMasterMix >= 0.9995f)
+        val nonSubFiltersSettled = maxNonSubFilterDeltaDb <= FILTER_SETTLE_DB && coeffRampRemaining == 0
+        val subFiltersSlewing = maxSubDeltaDb > FILTER_SETTLE_DB || subRampRemaining > 0 ||
+            abs(targetSubVolLin - smoothSubVolLin) > subVolLinTol
+        var filtersSlewing = max(maxSubDeltaDb, maxNonSubFilterDeltaDb) > FILTER_SETTLE_DB ||
+            coeffRampRemaining > 0 || subRampRemaining > 0 ||
+            abs(targetSubVolLin - smoothSubVolLin) > subVolLinTol
 
         // Keep LR8 split-band limiter crossover warm whenever EQ or Sub is enabled so engaging
         // any EQ/Sub slider from 0 dB never crossfades cold phase-shifted rails against dry audio.
@@ -449,9 +456,32 @@ class PlayFiDspProcessor(
         val splitSettled = abs(splitTargetConst - smoothSplitMix) <= 0.0005f &&
             (smoothSplitMix <= 0.0005f || smoothSplitMix >= 0.9995f)
 
+        val nonSubScalarsSettled = nonSubFiltersSettled &&
+            abs(masterTarget - smoothMasterMix) <= 0.0005f &&
+            abs(eqMixTarget - smoothEqMix) <= 0.0005f &&
+            abs(eqGainTarget - smoothEqGainLin) <= eqGainTol &&
+            abs(subActiveTarget - smoothSubMix) <= 0.0005f &&
+            abs(monoSubTarget - smoothMonoSubMix) <= 0.0005f &&
+            abs(trebleActiveTarget - smoothTrebleMix) <= 0.0005f &&
+            (smoothSubMix <= 0.0005f || smoothSubMix >= 0.9995f) &&
+            (smoothMonoSubMix <= 0.0005f || smoothMonoSubMix >= 0.9995f) &&
+            (smoothEqMix <= 0.0005f || smoothEqMix >= 0.9995f) &&
+            (smoothTrebleMix <= 0.0005f || smoothTrebleMix >= 0.9995f) &&
+            (smoothMasterMix <= 0.0005f || smoothMasterMix >= 0.9995f)
+
+        val scalarsSettled = nonSubScalarsSettled && !subFiltersSlewing
+
+        val sLpRail = subLpRail
+        val sHpRail = subHpRail
+        val splitLp = lowSplitLpRail
+        val splitHp = lowSplitHpRail
+        val eqArr = activeEqBands
+
         if (scalarsSettled && splitSettled) {
+            smoothSubVolDb = subVolDbTarget
             smoothSubVolLin = targetSubVolLin
             subVolLinDelta = 0f
+            subRampRemaining = 0
             processChunkSteadyBlock(
                 interleavedStereo = interleavedStereo,
                 sampleOffset = sampleOffset,
@@ -462,6 +492,31 @@ class PlayFiDspProcessor(
                 adjustRightTarget = adjustRightTarget,
                 splitActive = splitTargetConst > 0f,
                 sA = sA,
+            )
+        } else if (nonSubScalarsSettled && splitSettled && smoothSubMix >= 0.9995f &&
+            masterTarget >= 0.9995f && !eqHasActiveRamp() && !trebleShelf.isRamping()
+        ) {
+            // Fast register-hoisted path dedicated to live Sub Bass adjustments (Volume, 32/42/52 Hz):
+            // keeps LR20 crossover, 10-band EQ, Treble shelf, and LR8 split limiter in register-hoisted
+            // block loops while smoothly interpolating ONLY the 3 sub-bass bells and linear sub gain.
+            processChunkSubRampingBlock(
+                interleavedStereo = interleavedStereo,
+                sampleOffset = sampleOffset,
+                frameCount = frameCount,
+                masterTarget = masterTarget,
+                monoTarget = monoTarget,
+                adjustLeftTarget = adjustLeftTarget,
+                adjustRightTarget = adjustRightTarget,
+                splitActive = splitTargetConst > 0f,
+                sA = sA,
+                vStep = vStep,
+                fStep = fStep,
+                subVolDbTarget = subVolDbTarget,
+                sub32DbTarget = sub32DbTarget,
+                sub42DbTarget = sub42DbTarget,
+                sub52DbTarget = sub52DbTarget,
+                targetSubVolLin = targetSubVolLin,
+                subVolLinTol = subVolLinTol,
             )
         } else {
             steadyFinalIsUnity = false
@@ -485,7 +540,8 @@ class PlayFiDspProcessor(
             // Per-sample linear interpolation of TPT SVF coefficients and subVolLin across 16-sample ramps
             if (coeffRampRemaining == 0) {
                 if (filtersSlewing) {
-                    smoothSubVolDb += (subVolDbTarget - smoothSubVolDb) * vStep
+                    val nextVolDb = smoothSubVolDb + (subVolDbTarget - smoothSubVolDb) * vStep
+                    smoothSubVolDb = if (abs(subVolDbTarget - nextVolDb) <= FILTER_SETTLE_DB) subVolDbTarget else nextVolDb
                     val nextSubVolLin = if (smoothSubVolDb > 0.01f) {
                         val volNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
                         lastSubVolDbForLin = smoothSubVolDb
@@ -499,32 +555,48 @@ class PlayFiDspProcessor(
                     var remainingMaxDelta = abs(subVolDbTarget - smoothSubVolDb)
                     for (b in 0 until EqualizerState.BAND_COUNT) {
                         val next = smoothEqDb[b] + (eqTargetArr[b] - smoothEqDb[b]) * fStep
-                        smoothEqDb[b] = if (abs(eqTargetArr[b] - next) <= 0.002f && abs(eqTargetArr[b]) <= 0.002f) 0f else next
+                        smoothEqDb[b] = if (abs(eqTargetArr[b] - next) <= FILTER_SETTLE_DB) {
+                            if (abs(eqTargetArr[b]) <= 0.002f) 0f else eqTargetArr[b]
+                        } else {
+                            next
+                        }
                         val d = abs(eqTargetArr[b] - smoothEqDb[b])
                         if (d > remainingMaxDelta) remainingMaxDelta = d
                     }
-                    smoothSub32Db += (sub32DbTarget - smoothSub32Db) * fStep
-                    smoothSub42Db += (sub42DbTarget - smoothSub42Db) * fStep
-                    smoothSub52Db += (sub52DbTarget - smoothSub52Db) * fStep
-                    smoothTrebleDb += (trebleDbTarget - smoothTrebleDb) * fStep
-                    if (abs(sub32DbTarget - smoothSub32Db) <= 0.002f && abs(sub32DbTarget) <= 0.002f) smoothSub32Db = 0f
-                    if (abs(sub42DbTarget - smoothSub42Db) <= 0.002f && abs(sub42DbTarget) <= 0.002f) smoothSub42Db = 0f
-                    if (abs(sub52DbTarget - smoothSub52Db) <= 0.002f && abs(sub52DbTarget) <= 0.002f) smoothSub52Db = 0f
-                    if (abs(trebleDbTarget - smoothTrebleDb) <= 0.002f && abs(trebleDbTarget) <= 0.002f) smoothTrebleDb = 0f
+                    val next32 = smoothSub32Db + (sub32DbTarget - smoothSub32Db) * fStep
+                    val next42 = smoothSub42Db + (sub42DbTarget - smoothSub42Db) * fStep
+                    val next52 = smoothSub52Db + (sub52DbTarget - smoothSub52Db) * fStep
+                    val nextTr = smoothTrebleDb + (trebleDbTarget - smoothTrebleDb) * fStep
+                    smoothSub32Db = if (abs(sub32DbTarget - next32) <= FILTER_SETTLE_DB) {
+                        if (abs(sub32DbTarget) <= 0.002f) 0f else sub32DbTarget
+                    } else next32
+                    smoothSub42Db = if (abs(sub42DbTarget - next42) <= FILTER_SETTLE_DB) {
+                        if (abs(sub42DbTarget) <= 0.002f) 0f else sub42DbTarget
+                    } else next42
+                    smoothSub52Db = if (abs(sub52DbTarget - next52) <= FILTER_SETTLE_DB) {
+                        if (abs(sub52DbTarget) <= 0.002f) 0f else sub52DbTarget
+                    } else next52
+                    smoothTrebleDb = if (abs(trebleDbTarget - nextTr) <= FILTER_SETTLE_DB) {
+                        if (abs(trebleDbTarget) <= 0.002f) 0f else trebleDbTarget
+                    } else nextTr
                     remainingMaxDelta = max(remainingMaxDelta, abs(sub32DbTarget - smoothSub32Db))
                     remainingMaxDelta = max(remainingMaxDelta, abs(sub42DbTarget - smoothSub42Db))
                     remainingMaxDelta = max(remainingMaxDelta, abs(sub52DbTarget - smoothSub52Db))
                     remainingMaxDelta = max(remainingMaxDelta, abs(trebleDbTarget - smoothTrebleDb))
                     refreshFilterCoefficients(force = false, rampSamples = COEFF_RAMP_SAMPLES)
                     coeffRampRemaining = COEFF_RAMP_SAMPLES
-                    filtersSlewing = remainingMaxDelta > 0.005f
+                    subRampRemaining = 0
+                    filtersSlewing = remainingMaxDelta > FILTER_SETTLE_DB ||
+                        abs(targetSubVolLin - nextSubVolLin) > subVolLinTol
                 } else {
                     subVolLinDelta = 0f
                 }
             }
             if (coeffRampRemaining > 0) {
                 smoothSubVolLin += subVolLinDelta
-                for (b in 0 until EqualizerState.BAND_COUNT) eqBands[b].stepCoeffRamp()
+                if (eqHasActiveRamp()) {
+                    for (b in 0 until EqualizerState.BAND_COUNT) eqBands[b].stepCoeffRamp()
+                }
                 sub32Bell.stepCoeffRamp()
                 sub42Bell.stepCoeffRamp()
                 sub52Bell.stepCoeffRamp()
@@ -532,8 +604,9 @@ class PlayFiDspProcessor(
                 coeffRampRemaining--
                 if (coeffRampRemaining == 0) {
                     subVolLinDelta = 0f
-                    if (abs(smoothSubVolDb - subVolDbTarget) <= 0.002f && subVolDbTarget <= 0.01f) {
-                        smoothSubVolLin = 1f
+                    if (abs(smoothSubVolDb - subVolDbTarget) <= FILTER_SETTLE_DB) {
+                        smoothSubVolDb = subVolDbTarget
+                        smoothSubVolLin = targetSubVolLin
                     }
                 }
             }
@@ -792,23 +865,23 @@ class PlayFiDspProcessor(
         flushBlockDenormals()
     }
 
-    /**
-     * Register-hoisted steady-state block path for LR20 sub crossover, sub bells, EQ bands,
-     * treble shelf, and LR8 split-band limiter crossover. Mathematically identical to the
-     * per-sample loop while eliminating tens of thousands of heap field round-trips per block.
-     */
-    private fun processChunkSteadyBlock(
-        interleavedStereo: FloatArray,
-        sampleOffset: Int,
+    private fun eqHasActiveRamp(): Boolean {
+        val count = activeEqCount
+        val eqArr = activeEqBands
+        for (k in 0 until count) {
+            if (eqArr[k]?.isRamping() == true) return true
+        }
+        return false
+    }
+
+    private fun prepareFinalMixScratch(
         frameCount: Int,
-        masterTarget: Float,
+        mMixConst: Float,
         monoTarget: Float,
         adjustLeftTarget: Float,
         adjustRightTarget: Float,
-        splitActive: Boolean,
         sA: Float,
     ) {
-        val mMixConst = if (masterTarget >= 0.9995f) 1f else 0f
         smoothMasterMix = mMixConst
         val monoSettled = abs(monoTarget - smoothMonoMix) <= 0.0005f
         val adjLSettled = abs(adjustLeftTarget - smoothAdjustLeftGain) <= 0.0005f
@@ -840,6 +913,317 @@ class PlayFiDspProcessor(
                 adjustRightScratch[i] = smoothAdjustRightGain
             }
         }
+    }
+
+    /**
+     * Register-hoisted fast block path for live Sub Bass adjustments (Volume, 32/42/52 Hz) while
+     * EQ, Treble, Master, SubMix, MonoSubMix, and SplitMix are settled. Runs LR20 crossover,
+     * 10-band EQ, Treble shelf, and LR8 split limiter through the exact same hoisted block loops
+     * as steady state while smoothly ramping ONLY the 3 sub-bass bells and linear sub gain.
+     */
+    private fun processChunkSubRampingBlock(
+        interleavedStereo: FloatArray,
+        sampleOffset: Int,
+        frameCount: Int,
+        masterTarget: Float,
+        monoTarget: Float,
+        adjustLeftTarget: Float,
+        adjustRightTarget: Float,
+        splitActive: Boolean,
+        sA: Float,
+        vStep: Float,
+        fStep: Float,
+        subVolDbTarget: Float,
+        sub32DbTarget: Float,
+        sub42DbTarget: Float,
+        sub52DbTarget: Float,
+        targetSubVolLin: Float,
+        subVolLinTol: Float,
+    ) {
+        val mMixConst = if (masterTarget >= 0.9995f) 1f else 0f
+        prepareFinalMixScratch(frameCount, mMixConst, monoTarget, adjustLeftTarget, adjustRightTarget, sA)
+
+        val dryLBuf = dspDryL; val dryRBuf = dspDryR
+        val baseLBuf = dspBaseL; val baseRBuf = dspBaseR
+        val busLBuf = dspBusL; val busRBuf = dspBusR
+        val workAL = dspWorkAL; val workAR = dspWorkAR
+        val workBL = dspWorkBL; val workBR = dspWorkBR
+
+        var idx = sampleOffset
+        for (i in 0 until frameCount) {
+            val rawL = interleavedStereo[idx]
+            val rawR = interleavedStereo[idx + 1]
+            val dL = if (rawL.isFinite()) rawL.toDouble() else 0.0
+            val dR = if (rawR.isFinite()) rawR.toDouble() else 0.0
+            dryLBuf[i] = dL; dryRBuf[i] = dR
+            workAL[i] = dL; workAR[i] = dR
+            workBL[i] = dL; workBR[i] = dR
+            idx += 2
+        }
+
+        // 1. Register-hoisted LR20 crossover @ 51.5 Hz (fixed constants — never depends on Sub sliders)
+        smoothSubMix = 1f
+        subWasActive = true
+        val sLpRail = subLpRail
+        val sHpRail = subHpRail
+        for (s in 0 until 10) {
+            sLpRail[s].processLowPassBlock(workAL, workAR, frameCount)
+            sHpRail[s].processHighPassBlock(workBL, workBR, frameCount)
+        }
+        if (smoothMonoSubMix >= 0.9995f) {
+            smoothMonoSubMix = 1f
+            for (i in 0 until frameCount) {
+                val m = 0.5 * (workAL[i] + workAR[i])
+                workAL[i] = m
+                workAR[i] = m
+            }
+        } else {
+            smoothMonoSubMix = 0f
+        }
+        for (i in 0 until frameCount) {
+            baseLBuf[i] = workAL[i] + workBL[i]
+            baseRBuf[i] = workAR[i] + workBR[i]
+        }
+
+        // 1b. Smooth 16-sample ramped 32/42/52 Hz sub-bass bells + linear volume gain (zero EQ/Treble churn)
+        var pos = 0
+        while (pos < frameCount) {
+            if (subRampRemaining == 0) {
+                val maxSubDelta = max(
+                    max(abs(subVolDbTarget - smoothSubVolDb), abs(sub32DbTarget - smoothSub32Db)),
+                    max(abs(sub42DbTarget - smoothSub42Db), abs(sub52DbTarget - smoothSub52Db)),
+                )
+                if (maxSubDelta > FILTER_SETTLE_DB || abs(targetSubVolLin - smoothSubVolLin) > subVolLinTol) {
+                    val nextVolDb = smoothSubVolDb + (subVolDbTarget - smoothSubVolDb) * vStep
+                    smoothSubVolDb = if (abs(subVolDbTarget - nextVolDb) <= FILTER_SETTLE_DB) subVolDbTarget else nextVolDb
+                    val nextSubVolLin = if (smoothSubVolDb > 0.01f) {
+                        val volNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
+                        lastSubVolDbForLin = smoothSubVolDb
+                        dbToLinear(volNorm * SUB_BASE_MAX_BOOST_DB)
+                    } else {
+                        lastSubVolDbForLin = Float.NaN
+                        1f
+                    }
+                    subVolLinDelta = (nextSubVolLin - smoothSubVolLin) * INV_COEFF_RAMP_SAMPLES
+
+                    val next32 = smoothSub32Db + (sub32DbTarget - smoothSub32Db) * fStep
+                    val next42 = smoothSub42Db + (sub42DbTarget - smoothSub42Db) * fStep
+                    val next52 = smoothSub52Db + (sub52DbTarget - smoothSub52Db) * fStep
+                    smoothSub32Db = if (abs(sub32DbTarget - next32) <= FILTER_SETTLE_DB) {
+                        if (abs(sub32DbTarget) <= 0.002f) 0f else sub32DbTarget
+                    } else next32
+                    smoothSub42Db = if (abs(sub42DbTarget - next42) <= FILTER_SETTLE_DB) {
+                        if (abs(sub42DbTarget) <= 0.002f) 0f else sub42DbTarget
+                    } else next42
+                    smoothSub52Db = if (abs(sub52DbTarget - next52) <= FILTER_SETTLE_DB) {
+                        if (abs(sub52DbTarget) <= 0.002f) 0f else sub52DbTarget
+                    } else next52
+                    refreshSubCoefficients(rampSamples = COEFF_RAMP_SAMPLES)
+                    subRampRemaining = COEFF_RAMP_SAMPLES
+                } else {
+                    smoothSubVolDb = subVolDbTarget
+                    smoothSubVolLin = targetSubVolLin
+                    subVolLinDelta = 0f
+                }
+            }
+
+            val step = if (subRampRemaining > 0) {
+                min(subRampRemaining, frameCount - pos)
+            } else {
+                frameCount - pos
+            }
+
+            val subActiveBoost =
+                smoothSubVolDb > 0.01f ||
+                    abs(smoothSubVolLin - 1f) > 0.0002f ||
+                    subRampRemaining > 0 && abs(subVolLinDelta) > 0f ||
+                    appliedSub32Db > 0.01f ||
+                    appliedSub42Db > 0.01f ||
+                    appliedSub52Db > 0.01f ||
+                    sub32Bell.isRamping() ||
+                    sub42Bell.isRamping() ||
+                    sub52Bell.isRamping()
+            if (subActiveBoost) {
+                subBoostWasActive = true
+                sub32Bell.processBellBlockRamped(workAL, workAR, pos, step)
+                sub42Bell.processBellBlockRamped(workAL, workAR, pos, step)
+                sub52Bell.processBellBlockRamped(workAL, workAR, pos, step)
+                var volLin = smoothSubVolLin
+                val dVol = subVolLinDelta
+                val end = pos + step
+                for (i in pos until end) {
+                    if (subRampRemaining > 0) volLin += dVol
+                    val v = volLin.toDouble()
+                    busLBuf[i] = workAL[i] * v + workBL[i]
+                    busRBuf[i] = workAR[i] * v + workBR[i]
+                }
+                if (subRampRemaining > 0) {
+                    smoothSubVolLin = volLin
+                }
+            } else {
+                if (subBoostWasActive &&
+                    sub32Bell.isNearlySilent() &&
+                    sub42Bell.isNearlySilent() &&
+                    sub52Bell.isNearlySilent()
+                ) {
+                    sub32Bell.reset()
+                    sub42Bell.reset()
+                    sub52Bell.reset()
+                    subBoostWasActive = false
+                }
+                System.arraycopy(baseLBuf, pos, busLBuf, pos, step)
+                System.arraycopy(baseRBuf, pos, busRBuf, pos, step)
+                if (subRampRemaining > 0) {
+                    smoothSubVolLin += subVolLinDelta * step
+                }
+            }
+
+            if (subRampRemaining > 0) {
+                subRampRemaining -= step
+                if (subRampRemaining == 0) {
+                    subVolLinDelta = 0f
+                    if (abs(smoothSubVolDb - subVolDbTarget) <= FILTER_SETTLE_DB) {
+                        smoothSubVolDb = subVolDbTarget
+                        smoothSubVolLin = targetSubVolLin
+                    }
+                }
+            }
+            pos += step
+        }
+
+        // 2. Register-hoisted EQ, Treble, and LR8 split-band limiter stages
+        finishDownstreamSteadyStages(interleavedStereo, sampleOffset, frameCount, mMixConst, splitActive)
+    }
+
+    private fun finishDownstreamSteadyStages(
+        interleavedStereo: FloatArray,
+        sampleOffset: Int,
+        frameCount: Int,
+        mMixConst: Float,
+        splitActive: Boolean,
+    ) {
+        val dryLBuf = dspDryL; val dryRBuf = dspDryR
+        val baseLBuf = dspBaseL; val baseRBuf = dspBaseR
+        val busLBuf = dspBusL; val busRBuf = dspBusR
+        val workAL = dspWorkAL; val workAR = dspWorkAR
+        val workBL = dspWorkBL; val workBR = dspWorkBR
+
+        // 2. EQUALIZER BRANCH (pre-indexed active bands only, register-hoisted per band)
+        if (smoothEqMix >= 0.9995f) {
+            smoothEqMix = 1f
+            eqWasActive = true
+            val eqGain = smoothEqGainLin.toDouble()
+            for (i in 0 until frameCount) {
+                workAL[i] = baseLBuf[i] * eqGain
+                workAR[i] = baseRBuf[i] * eqGain
+            }
+            val bandCount = activeEqCount
+            val eqArr = activeEqBands
+            for (k in 0 until bandCount) {
+                eqArr[k]!!.processBellBlock(workAL, workAR, frameCount)
+            }
+            for (i in 0 until frameCount) {
+                busLBuf[i] += workAL[i] - baseLBuf[i]
+                busRBuf[i] += workAR[i] - baseRBuf[i]
+            }
+        } else {
+            smoothEqMix = 0f
+            if (eqWasActive) {
+                for (b in eqBands) b.reset()
+                eqBandWasActive.fill(false)
+                eqWasActive = false
+            }
+        }
+
+        // 3. TREBLE BRANCH (100% independent of EQ & Sub — 0 .. +24 dB high-shelf delta)
+        if (smoothTrebleMix >= 0.9995f && abs(appliedTrebleDb) > 0.005f) {
+            smoothTrebleMix = 1f
+            trebleWasActive = true
+            System.arraycopy(dryLBuf, 0, workAL, 0, frameCount)
+            System.arraycopy(dryRBuf, 0, workAR, 0, frameCount)
+            trebleShelf.processHighShelfBlock(workAL, workAR, frameCount)
+            for (i in 0 until frameCount) {
+                busLBuf[i] += workAL[i] - dryLBuf[i]
+                busRBuf[i] += workAR[i] - dryRBuf[i]
+            }
+        } else {
+            if (smoothTrebleMix < 0.0005f) smoothTrebleMix = 0f
+            if (trebleWasActive) {
+                trebleShelf.reset()
+                trebleWasActive = false
+            }
+        }
+
+        // Master dry/wet mix before split limiter
+        if (mMixConst < 0.5f) {
+            System.arraycopy(dryLBuf, 0, busLBuf, 0, frameCount)
+            System.arraycopy(dryRBuf, 0, busRBuf, 0, frameCount)
+        }
+
+        // 5. SPLIT-BAND LOOKAHEAD HOLD-RELEASE ANTI-PUMPING LIMITER (LR8 @ 115 Hz)
+        var idx = sampleOffset
+        if (splitActive) {
+            smoothSplitMix = 1f
+            splitWasActive = true
+            System.arraycopy(busLBuf, 0, workAL, 0, frameCount)
+            System.arraycopy(busRBuf, 0, workAR, 0, frameCount)
+            System.arraycopy(busLBuf, 0, workBL, 0, frameCount)
+            System.arraycopy(busRBuf, 0, workBR, 0, frameCount)
+            val splitLp = lowSplitLpRail
+            val splitHp = lowSplitHpRail
+            for (s in 0 until 4) {
+                splitLp[s].processLowPassBlock(workAL, workAR, frameCount)
+                splitHp[s].processHighPassBlock(workBL, workBR, frameCount)
+            }
+            val lb = lowBandLimiter
+            val hd = highBandDelay
+            for (i in 0 until frameCount) {
+                lb.process(workAL[i].toFloat(), workAR[i].toFloat())
+                hd.process(workBL[i].toFloat(), workBR[i].toFloat())
+                val oL = lb.outL + hd.outL
+                val oR = lb.outR + hd.outR
+                interleavedStereo[idx] = if (oL.isFinite()) oL else 0f
+                interleavedStereo[idx + 1] = if (oR.isFinite()) oR else 0f
+                idx += 2
+            }
+        } else {
+            if (splitWasActive) {
+                for (s in lowSplitLpRail) s.reset()
+                for (s in lowSplitHpRail) s.reset()
+                lowBandLimiter.reset()
+                splitWasActive = false
+            }
+            smoothSplitMix = 0f
+            val hd = highBandDelay
+            for (i in 0 until frameCount) {
+                hd.process(busLBuf[i].toFloat(), busRBuf[i].toFloat())
+                val oL = hd.outL
+                val oR = hd.outR
+                interleavedStereo[idx] = if (oL.isFinite()) oL else 0f
+                interleavedStereo[idx + 1] = if (oR.isFinite()) oR else 0f
+                idx += 2
+            }
+        }
+    }
+
+    /**
+     * Register-hoisted steady-state block path for LR20 sub crossover, sub bells, EQ bands,
+     * treble shelf, and LR8 split-band limiter crossover. Mathematically identical to the
+     * per-sample loop while eliminating tens of thousands of heap field round-trips per block.
+     */
+    private fun processChunkSteadyBlock(
+        interleavedStereo: FloatArray,
+        sampleOffset: Int,
+        frameCount: Int,
+        masterTarget: Float,
+        monoTarget: Float,
+        adjustLeftTarget: Float,
+        adjustRightTarget: Float,
+        splitActive: Boolean,
+        sA: Float,
+    ) {
+        val mMixConst = if (masterTarget >= 0.9995f) 1f else 0f
+        prepareFinalMixScratch(frameCount, mMixConst, monoTarget, adjustLeftTarget, adjustRightTarget, sA)
 
         val subActive = smoothSubMix >= 0.9995f
         val eqActive = smoothEqMix >= 0.9995f
@@ -976,103 +1360,7 @@ class PlayFiDspProcessor(
             }
         }
 
-        // 2. EQUALIZER BRANCH (pre-indexed active bands only, register-hoisted per band)
-        if (smoothEqMix >= 0.9995f) {
-            smoothEqMix = 1f
-            eqWasActive = true
-            val eqGain = smoothEqGainLin.toDouble()
-            for (i in 0 until frameCount) {
-                workAL[i] = baseLBuf[i] * eqGain
-                workAR[i] = baseRBuf[i] * eqGain
-            }
-            val bandCount = activeEqCount
-            val eqArr = activeEqBands
-            for (k in 0 until bandCount) {
-                eqArr[k]!!.processBellBlock(workAL, workAR, frameCount)
-            }
-            for (i in 0 until frameCount) {
-                busLBuf[i] += workAL[i] - baseLBuf[i]
-                busRBuf[i] += workAR[i] - baseRBuf[i]
-            }
-        } else {
-            smoothEqMix = 0f
-            if (eqWasActive) {
-                for (b in eqBands) b.reset()
-                eqBandWasActive.fill(false)
-                eqWasActive = false
-            }
-        }
-
-        // 3. TREBLE BRANCH (100% independent of EQ & Sub — 0 .. +24 dB high-shelf delta)
-        if (smoothTrebleMix >= 0.9995f && abs(appliedTrebleDb) > 0.005f) {
-            smoothTrebleMix = 1f
-            trebleWasActive = true
-            System.arraycopy(dryLBuf, 0, workAL, 0, frameCount)
-            System.arraycopy(dryRBuf, 0, workAR, 0, frameCount)
-            trebleShelf.processHighShelfBlock(workAL, workAR, frameCount)
-            for (i in 0 until frameCount) {
-                busLBuf[i] += workAL[i] - dryLBuf[i]
-                busRBuf[i] += workAR[i] - dryRBuf[i]
-            }
-        } else {
-            if (smoothTrebleMix < 0.0005f) smoothTrebleMix = 0f
-            if (trebleWasActive) {
-                trebleShelf.reset()
-                trebleWasActive = false
-            }
-        }
-
-        // Master dry/wet mix before split limiter
-        if (mMixConst < 0.5f) {
-            System.arraycopy(dryLBuf, 0, busLBuf, 0, frameCount)
-            System.arraycopy(dryRBuf, 0, busRBuf, 0, frameCount)
-        }
-
-        // 5. SPLIT-BAND LOOKAHEAD HOLD-RELEASE ANTI-PUMPING LIMITER (LR8 @ 115 Hz)
-        if (splitActive) {
-            smoothSplitMix = 1f
-            splitWasActive = true
-            System.arraycopy(busLBuf, 0, workAL, 0, frameCount)
-            System.arraycopy(busRBuf, 0, workAR, 0, frameCount)
-            System.arraycopy(busLBuf, 0, workBL, 0, frameCount)
-            System.arraycopy(busRBuf, 0, workBR, 0, frameCount)
-            val splitLp = lowSplitLpRail
-            val splitHp = lowSplitHpRail
-            for (s in 0 until 4) {
-                splitLp[s].processLowPassBlock(workAL, workAR, frameCount)
-                splitHp[s].processHighPassBlock(workBL, workBR, frameCount)
-            }
-            idx = sampleOffset
-            val lb = lowBandLimiter
-            val hd = highBandDelay
-            for (i in 0 until frameCount) {
-                lb.process(workAL[i].toFloat(), workAR[i].toFloat())
-                hd.process(workBL[i].toFloat(), workBR[i].toFloat())
-                val oL = lb.outL + hd.outL
-                val oR = lb.outR + hd.outR
-                interleavedStereo[idx] = if (oL.isFinite()) oL else 0f
-                interleavedStereo[idx + 1] = if (oR.isFinite()) oR else 0f
-                idx += 2
-            }
-        } else {
-            if (splitWasActive) {
-                for (s in lowSplitLpRail) s.reset()
-                for (s in lowSplitHpRail) s.reset()
-                lowBandLimiter.reset()
-                splitWasActive = false
-            }
-            smoothSplitMix = 0f
-            idx = sampleOffset
-            val hd = highBandDelay
-            for (i in 0 until frameCount) {
-                hd.process(busLBuf[i].toFloat(), busRBuf[i].toFloat())
-                val oL = hd.outL
-                val oR = hd.outR
-                interleavedStereo[idx] = if (oL.isFinite()) oL else 0f
-                interleavedStereo[idx + 1] = if (oR.isFinite()) oR else 0f
-                idx += 2
-            }
-        }
+        finishDownstreamSteadyStages(interleavedStereo, sampleOffset, frameCount, mMixConst, splitActive)
     }
 
     private fun flushBlockDenormals() {
@@ -1123,6 +1411,37 @@ class PlayFiDspProcessor(
         highBandDelay.reset()
     }
 
+    private fun refreshSubCoefficients(rampSamples: Int) {
+        val subVolNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
+        val raw32 = (smoothSub32Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+        val raw42 = (smoothSub42Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+        val raw52 = (smoothSub52Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+        // Individual 32/42/52 Hz bands retain full 0..+24 dB boost; when all three are stacked
+        // past 30 dB simultaneously, softly normalize so overlapping skirts never blow past +40 dB
+        // or leak into 64 Hz above the LR20 crossover.
+        val rawSubSum = raw32 + raw42 + raw52
+        val subStackScale = if (rawSubSum > SUB_MAX_COMBINED_BELL_DB) {
+            SUB_MAX_COMBINED_BELL_DB / rawSubSum
+        } else {
+            1f
+        }
+        val g32 = if (raw32 * subStackScale <= 0.002f) 0f else raw32 * subStackScale
+        if (abs(g32 - appliedSub32Db) > 0.002f || (g32 == 0f && appliedSub32Db != 0f)) {
+            sub32Bell.setBellPrecomputedRamped(sub32G, SUB_32_BELL_Q, g32.toDouble(), rampSamples)
+            appliedSub32Db = g32
+        }
+        val g42 = if (raw42 * subStackScale <= 0.002f) 0f else raw42 * subStackScale
+        if (abs(g42 - appliedSub42Db) > 0.002f || (g42 == 0f && appliedSub42Db != 0f)) {
+            sub42Bell.setBellPrecomputedRamped(sub42G, SUB_42_BELL_Q, g42.toDouble(), rampSamples)
+            appliedSub42Db = g42
+        }
+        val g52 = if (raw52 * subStackScale <= 0.002f) 0f else raw52 * subStackScale
+        if (abs(g52 - appliedSub52Db) > 0.002f || (g52 == 0f && appliedSub52Db != 0f)) {
+            sub52Bell.setBellPrecomputedRamped(sub52G, SUB_52_BELL_Q, g52.toDouble(), rampSamples)
+            appliedSub52Db = g52
+        }
+    }
+
     private fun refreshFilterCoefficients(force: Boolean, rampSamples: Int = 0) {
         var count = 0
         for (b in 0 until EqualizerState.BAND_COUNT) {
@@ -1147,45 +1466,34 @@ class PlayFiDspProcessor(
             }
         }
         activeEqCount = count
-        val subVolNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-        val raw32 = (smoothSub32Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-        val raw42 = (smoothSub42Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-        val raw52 = (smoothSub52Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-        // Individual 32/42/52 Hz bands retain full 0..+24 dB boost; when all three are stacked
-        // past 30 dB simultaneously, softly normalize so overlapping skirts never blow past +40 dB
-        // or leak into 64 Hz above the LR20 crossover.
-        val rawSubSum = raw32 + raw42 + raw52
-        val subStackScale = if (rawSubSum > SUB_MAX_COMBINED_BELL_DB) {
-            SUB_MAX_COMBINED_BELL_DB / rawSubSum
-        } else {
-            1f
-        }
-        val g32 = if (raw32 * subStackScale <= 0.002f) 0f else raw32 * subStackScale
-        if (force || abs(g32 - appliedSub32Db) > 0.002f || (g32 == 0f && appliedSub32Db != 0f)) {
-            if (force || rampSamples <= 0) {
+        if (force || rampSamples <= 0) {
+            val subVolNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
+            val raw32 = (smoothSub32Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+            val raw42 = (smoothSub42Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+            val raw52 = (smoothSub52Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+            val rawSubSum = raw32 + raw42 + raw52
+            val subStackScale = if (rawSubSum > SUB_MAX_COMBINED_BELL_DB) {
+                SUB_MAX_COMBINED_BELL_DB / rawSubSum
+            } else {
+                1f
+            }
+            val g32 = if (raw32 * subStackScale <= 0.002f) 0f else raw32 * subStackScale
+            if (force || abs(g32 - appliedSub32Db) > 0.002f || (g32 == 0f && appliedSub32Db != 0f)) {
                 sub32Bell.setBellPrecomputed(sub32G, SUB_32_BELL_Q, g32.toDouble())
-            } else {
-                sub32Bell.setBellPrecomputedRamped(sub32G, SUB_32_BELL_Q, g32.toDouble(), rampSamples)
+                appliedSub32Db = g32
             }
-            appliedSub32Db = g32
-        }
-        val g42 = if (raw42 * subStackScale <= 0.002f) 0f else raw42 * subStackScale
-        if (force || abs(g42 - appliedSub42Db) > 0.002f || (g42 == 0f && appliedSub42Db != 0f)) {
-            if (force || rampSamples <= 0) {
+            val g42 = if (raw42 * subStackScale <= 0.002f) 0f else raw42 * subStackScale
+            if (force || abs(g42 - appliedSub42Db) > 0.002f || (g42 == 0f && appliedSub42Db != 0f)) {
                 sub42Bell.setBellPrecomputed(sub42G, SUB_42_BELL_Q, g42.toDouble())
-            } else {
-                sub42Bell.setBellPrecomputedRamped(sub42G, SUB_42_BELL_Q, g42.toDouble(), rampSamples)
+                appliedSub42Db = g42
             }
-            appliedSub42Db = g42
-        }
-        val g52 = if (raw52 * subStackScale <= 0.002f) 0f else raw52 * subStackScale
-        if (force || abs(g52 - appliedSub52Db) > 0.002f || (g52 == 0f && appliedSub52Db != 0f)) {
-            if (force || rampSamples <= 0) {
+            val g52 = if (raw52 * subStackScale <= 0.002f) 0f else raw52 * subStackScale
+            if (force || abs(g52 - appliedSub52Db) > 0.002f || (g52 == 0f && appliedSub52Db != 0f)) {
                 sub52Bell.setBellPrecomputed(sub52G, SUB_52_BELL_Q, g52.toDouble())
-            } else {
-                sub52Bell.setBellPrecomputedRamped(sub52G, SUB_52_BELL_Q, g52.toDouble(), rampSamples)
+                appliedSub52Db = g52
             }
-            appliedSub52Db = g52
+        } else {
+            refreshSubCoefficients(rampSamples)
         }
         val gTr = if (smoothTrebleDb <= 0.005f) 0f else smoothTrebleDb
         if (force || abs(gTr - appliedTrebleDb) > 0.002f || (gTr == 0f && appliedTrebleDb != 0f)) {
@@ -1205,6 +1513,7 @@ class PlayFiDspProcessor(
         private const val MAX_PROCESS_CHUNK_FRAMES = 1024
         private const val COEFF_RAMP_SAMPLES = 16
         private const val INV_COEFF_RAMP_SAMPLES = 1f / COEFF_RAMP_SAMPLES
+        private const val FILTER_SETTLE_DB = 0.005f
         private const val LN10_OVER_20 = 0.11512925464970229
         private const val BUTTERWORTH_Q = 0.7071067811865476
         private const val EQ_BAND_Q = 1.4142135623730951
@@ -1420,8 +1729,8 @@ class PlayFiAudioEngine {
         }
         if (minBuf <= 0) return
 
-        // Generous ~1500 ms jitter buffer (~500 ms prefill) prevents underrun/cracking when other apps use CPU/audio
-        val targetBufBytes = max(minBuf * 8, SAMPLE_RATE * 6)
+        // Generous ~2000 ms jitter buffer (384 KB @ 48 kHz) absorbs multitasking CPU/GC stalls without underruns
+        val targetBufBytes = max(minBuf * 8, SAMPLE_RATE * 8)
 
         val track = try {
             val builder = AudioTrack.Builder()
@@ -2101,6 +2410,78 @@ private class StereoTptSvf {
             s2R = 2.0 * v2R - s2R
             bufR[i] = xR + lm1 * v1R
         }
+        ic1L = s1L; ic2L = s2L
+        ic1R = s1R; ic2R = s2R
+    }
+
+    /**
+     * Register-hoisted in-place peaking-bell sub-block processor supporting per-sample linear
+     * coefficient ramping across [start] until `[start] + [count]` with zero heap round-trips.
+     */
+    fun processBellBlockRamped(bufL: DoubleArray, bufR: DoubleArray, start: Int, count: Int) {
+        val end = start + count
+        var rem = rampRemaining
+        var la1 = a1; var la2 = a2; var la3 = a3; var lm1 = m1
+        var s1L = ic1L; var s2L = ic2L
+        var s1R = ic1R; var s2R = ic2R
+        if (rem <= 0) {
+            for (i in start until end) {
+                val xL = bufL[i]
+                val v3L = xL - s2L
+                val v1L = la1 * s1L + la2 * v3L
+                val v2L = s2L + la2 * s1L + la3 * v3L
+                s1L = 2.0 * v1L - s1L
+                s2L = 2.0 * v2L - s2L
+                bufL[i] = xL + lm1 * v1L
+
+                val xR = bufR[i]
+                val v3R = xR - s2R
+                val v1R = la1 * s1R + la2 * v3R
+                val v2R = s2R + la2 * s1R + la3 * v3R
+                s1R = 2.0 * v1R - s1R
+                s2R = 2.0 * v2R - s2R
+                bufR[i] = xR + lm1 * v1R
+            }
+            ic1L = s1L; ic2L = s2L
+            ic1R = s1R; ic2R = s2R
+            return
+        }
+        val lda1 = da1; val lda2 = da2; val lda3 = da3; val ldm1 = dm1
+        for (i in start until end) {
+            if (rem > 0) {
+                if (rem == 1) {
+                    la1 = ta1; la2 = ta2; la3 = ta3
+                    m0 = tm0; lm1 = tm1; m2 = tm2
+                    da1 = 0.0; da2 = 0.0; da3 = 0.0
+                    dm0 = 0.0; dm1 = 0.0; dm2 = 0.0
+                    rem = 0
+                } else {
+                    la1 += lda1; la2 += lda2; la3 += lda3
+                    lm1 += ldm1
+                    rem--
+                }
+            }
+            val xL = bufL[i]
+            val v3L = xL - s2L
+            val v1L = la1 * s1L + la2 * v3L
+            val v2L = s2L + la2 * s1L + la3 * v3L
+            s1L = 2.0 * v1L - s1L
+            s2L = 2.0 * v2L - s2L
+            bufL[i] = xL + lm1 * v1L
+
+            val xR = bufR[i]
+            val v3R = xR - s2R
+            val v1R = la1 * s1R + la2 * v3R
+            val v2R = s2R + la2 * s1R + la3 * v3R
+            s1R = 2.0 * v1R - s1R
+            s2R = 2.0 * v2R - s2R
+            bufR[i] = xR + lm1 * v1R
+        }
+        a1 = la1; a2 = la2; a3 = la3; m1 = lm1
+        if (rem > 0) {
+            m0 += dm0 * count; m2 += dm2 * count
+        }
+        rampRemaining = rem
         ic1L = s1L; ic2L = s2L
         ic1R = s1R; ic2R = s2R
     }

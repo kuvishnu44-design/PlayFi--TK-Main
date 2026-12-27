@@ -27,6 +27,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
@@ -74,6 +76,7 @@ import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -83,6 +86,7 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
@@ -120,6 +124,7 @@ import com.example.ui.components.PlayFiVideoGlSurfaceView
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -161,6 +166,9 @@ import com.example.model.MediaItem
 import com.example.model.SubtitleParser
 import com.example.model.SubtitleTrack
 import com.example.model.VideoColorAdjustState
+import com.example.model.VideoPlaybackError
+import com.example.model.VideoPlaybackErrorClassifier
+import com.example.model.VideoPlaybackErrorProbe
 import com.example.model.VideoSizeMode
 import com.example.model.formatVideoDurationHms
 import com.example.ui.components.MediaThumbnailImage
@@ -168,7 +176,10 @@ import com.example.ui.components.SubtleHairlineDivider
 import com.example.ui.components.VideoColorAdjustPanel
 import com.example.ui.components.VideoPlaylistPanel
 import com.example.ui.components.buildVideoColorFilter
+import com.example.ui.theme.CharcoalSurface
+import com.example.ui.theme.CharcoalSurfaceVariant
 import com.example.ui.theme.DeepCobaltBlack
+import com.example.ui.theme.FavoriteHeartRed
 import com.example.ui.theme.PlayFiBlue
 import com.example.ui.theme.PlusJakartaSans
 import com.example.ui.theme.SubtleDivider
@@ -244,9 +255,27 @@ private class VideoPlayerUiState(
     var isUserSeeking by mutableStateOf(false)
     var sliderSeekSeconds by mutableIntStateOf(initialPositionSeconds.coerceAtLeast(0))
 
+    var playbackError by mutableStateOf<VideoPlaybackError?>(null)
+    var retryAttempt by mutableIntStateOf(0)
+    var playbackErrorToken by mutableLongStateOf(0L)
+
     val livePositionMsRef = AtomicLong(initialPositionSeconds.coerceAtLeast(0) * 1000L)
     var isVerticalGestureActive: Boolean = false
     var isHorizontalGestureActive: Boolean = false
+
+    fun clearPlaybackError() {
+        playbackError = null
+        playbackErrorToken += 1L
+    }
+
+    fun showPlaybackError(error: VideoPlaybackError): Long {
+        val nextToken = playbackErrorToken + 1L
+        playbackErrorToken = nextToken
+        playbackError = error
+        isLocked = false
+        controlsVisible = true
+        return nextToken
+    }
 
     fun resetForVideo(initialPositionSeconds: Int) {
         val safeSec = initialPositionSeconds.coerceAtLeast(0)
@@ -261,6 +290,9 @@ private class VideoPlayerUiState(
         seekPreviewSeconds = safeSec
         seekPreviewMs = safeMs
         seekDeltaSeconds = 0
+        playbackError = null
+        retryAttempt = 0
+        playbackErrorToken += 1L
         livePositionMsRef.set(safeMs)
     }
 
@@ -919,6 +951,7 @@ private fun RealVideoPlaybackEngine(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val errorProbeScope = rememberCoroutineScope()
 
     val runtime = remember(realVideoUri) {
         VideoPlaybackRuntime(
@@ -1226,13 +1259,14 @@ private fun RealVideoPlaybackEngine(
         }
     }
 
-    // Prepare or re-prepare MediaPlayer ONLY when the active GL Surface, surface generation, or video URI changes
-    DisposableEffect(realVideoUri, runtime.activeVideoSurface, runtime.surfaceGeneration) {
+    // Prepare or re-prepare MediaPlayer ONLY when the active GL Surface, surface generation, video URI, or retry changes
+    DisposableEffect(realVideoUri, runtime.activeVideoSurface, runtime.surfaceGeneration, uiState.retryAttempt) {
         val surface = runtime.activeVideoSurface
         if (surface == null || !surface.isValid) {
             onDispose { }
         } else {
             releaseCurrentPlayer()
+            uiState.clearPlaybackError()
             val mp = MediaPlayer()
             val boundVideoId = latestVideoId
             val initialSnap = com.example.service.PlayFiPlaybackController.state.value
@@ -1355,6 +1389,7 @@ private fun RealVideoPlaybackEngine(
                 }
                 mp.setOnPreparedListener { player ->
                     if (runtime.mediaPlayer !== player) return@setOnPreparedListener
+                    uiState.clearPlaybackError()
                     runtime.isPlayerPrepared = true
                     runtime.observedPrepared = true
                     val w = runCatching { player.videoWidth }.getOrDefault(0)
@@ -1517,11 +1552,29 @@ private fun RealVideoPlaybackEngine(
                                 fromUserStop = false,
                                 reason = com.example.service.PauseReason.USER_PAUSE,
                             )
-                            Toast.makeText(
-                                context,
-                                "Unable to play video (error $what/$extra)",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            val initialError = VideoPlaybackErrorClassifier.fromMediaPlayerError(
+                                what = what,
+                                extra = extra,
+                                uriString = realVideoUri,
+                            )
+                            val token = uiState.showPlaybackError(initialError)
+                            if (VideoPlaybackErrorClassifier.shouldProbeSource(what, extra)) {
+                                val appContext = context.applicationContext
+                                val failedUri = realVideoUri
+                                errorProbeScope.launch {
+                                    val probe = withContext(Dispatchers.IO) {
+                                        VideoPlaybackErrorProbe.inspect(appContext, failedUri)
+                                    }
+                                    if (uiState.playbackErrorToken == token && uiState.playbackError != null) {
+                                        uiState.playbackError = VideoPlaybackErrorClassifier.fromMediaPlayerError(
+                                            what = what,
+                                            extra = extra,
+                                            uriString = failedUri,
+                                            probe = probe,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                     true
@@ -1533,11 +1586,27 @@ private fun RealVideoPlaybackEngine(
                     fromUserStop = false,
                     reason = com.example.service.PauseReason.USER_PAUSE,
                 )
-                Toast.makeText(
-                    context,
-                    "Could not open video: ${err.localizedMessage ?: "unsupported format"}",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                val initialError = VideoPlaybackErrorClassifier.fromThrowable(
+                    throwable = err,
+                    uriString = realVideoUri,
+                )
+                val token = uiState.showPlaybackError(initialError)
+                if (VideoPlaybackErrorClassifier.shouldProbeThrowable(err)) {
+                    val appContext = context.applicationContext
+                    val failedUri = realVideoUri
+                    errorProbeScope.launch {
+                        val probe = withContext(Dispatchers.IO) {
+                            VideoPlaybackErrorProbe.inspect(appContext, failedUri)
+                        }
+                        if (uiState.playbackErrorToken == token && uiState.playbackError != null) {
+                            uiState.playbackError = VideoPlaybackErrorClassifier.fromThrowable(
+                                throwable = err,
+                                uriString = failedUri,
+                                probe = probe,
+                            )
+                        }
+                    }
+                }
             }
 
             onDispose {
@@ -2183,15 +2252,17 @@ private fun VideoControlsHost(
                             .padding(end = 24.dp),
                     )
 
-                    VideoTransportControls(
-                        isPlaying = isPlaying,
-                        onPreviousVideo = { runDebouncedNav(onPreviousVideo) },
-                        onRewind10 = { onSkipBy(-10) },
-                        onTogglePlayPause = onTogglePlayPause,
-                        onForward10 = { onSkipBy(10) },
-                        onNextVideo = { runDebouncedNav(onNextVideo) },
-                        modifier = Modifier.align(Alignment.Center),
-                    )
+                    if (uiState.playbackError == null) {
+                        VideoTransportControls(
+                            isPlaying = isPlaying,
+                            onPreviousVideo = { runDebouncedNav(onPreviousVideo) },
+                            onRewind10 = { onSkipBy(-10) },
+                            onTogglePlayPause = onTogglePlayPause,
+                            onForward10 = { onSkipBy(10) },
+                            onNextVideo = { runDebouncedNav(onNextVideo) },
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
 
                     Column(
                         modifier = Modifier
@@ -2222,8 +2293,33 @@ private fun VideoControlsHost(
             }
         }
 
+        AnimatedVisibility(
+            visible = uiState.playbackError != null,
+            enter = fadeIn(animationSpec = tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = tween(180)),
+            exit = fadeOut(animationSpec = tween(140)) + scaleOut(targetScale = 0.96f, animationSpec = tween(140)),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 24.dp),
+        ) {
+            uiState.playbackError?.let { playbackError ->
+                VideoPlaybackErrorBox(
+                    error = playbackError,
+                    canPlayNext = playlistVideos.size > 1,
+                    onRetry = {
+                        uiState.clearPlaybackError()
+                        uiState.retryAttempt += 1
+                        com.example.service.PlayFiPlaybackController.resumePlayback(
+                            notifyService = true,
+                            userInitiated = true,
+                        )
+                    },
+                    onNextVideo = { runDebouncedNav(onNextVideo) },
+                )
+            }
+        }
+
         VideoSubtitleOverlay(
-            closedCaptionsEnabled = closedCaptionsEnabled,
+            closedCaptionsEnabled = closedCaptionsEnabled && uiState.playbackError == null,
             uiState = uiState,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
@@ -3262,4 +3358,196 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+@Composable
+private fun VideoPlaybackErrorBox(
+    error: VideoPlaybackError,
+    canPlayNext: Boolean,
+    onRetry: () -> Unit,
+    onNextVideo: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = CharcoalSurface.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, SubtleDivider.copy(alpha = 0.35f)),
+        tonalElevation = 6.dp,
+        shadowElevation = 12.dp,
+        modifier = modifier
+            .widthIn(min = 250.dp, max = 380.dp)
+            .testTag("video_playback_error_box"),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(FavoriteHeartRed.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = stringResource(R.string.cd_video_error_icon),
+                        tint = FavoriteHeartRed,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                Text(
+                    text = stringResource(R.string.video_error_title),
+                    color = TextPrimary,
+                    fontFamily = PlusJakartaSans,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = FavoriteHeartRed.copy(alpha = 0.14f),
+                    border = BorderStroke(0.75.dp, FavoriteHeartRed.copy(alpha = 0.32f)),
+                ) {
+                    Text(
+                        text = error.categoryLabel,
+                        color = FavoriteHeartRed.copy(alpha = 0.96f),
+                        fontFamily = PlusJakartaSans,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("video_error_category_label"),
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = error.message,
+                    color = TextPrimary.copy(alpha = 0.92f),
+                    fontFamily = PlusJakartaSans,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("video_error_message"),
+                )
+
+                Text(
+                    text = error.suggestedAction,
+                    color = TextSecondary,
+                    fontFamily = PlusJakartaSans,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("video_error_suggestion"),
+                )
+            }
+
+            if (error.canRetry || canPlayNext) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (canPlayNext) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(50))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = ripple(bounded = true),
+                                    onClick = onNextVideo,
+                                )
+                                .testTag("video_error_next_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = CharcoalSurfaceVariant,
+                                border = BorderStroke(0.75.dp, SubtleDivider.copy(alpha = 0.5f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SkipNext,
+                                        contentDescription = null,
+                                        tint = TextPrimary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.video_error_action_next),
+                                        color = TextPrimary,
+                                        fontFamily = PlusJakartaSans,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (error.canRetry) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(50))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = ripple(bounded = true),
+                                    onClick = onRetry,
+                                )
+                                .testTag("video_error_retry_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = PlayFiBlue,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = TextPrimary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.video_error_action_retry),
+                                        color = TextPrimary,
+                                        fontFamily = PlusJakartaSans,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

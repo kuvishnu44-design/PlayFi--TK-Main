@@ -131,10 +131,26 @@ object PlayFiPlaybackController {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val persistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "PlayFi-Persist").apply { isDaemon = true }
+        Thread({
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            }
+            r.run()
+        }, "PlayFi-Persist").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
     }
     private val releaseExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "PlayFi-MediaRelease").apply { isDaemon = true }
+        Thread({
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            }
+            r.run()
+        }, "PlayFi-MediaRelease").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
     }
     private val persistWriteLock = Any()
     @Volatile
@@ -1201,16 +1217,10 @@ object PlayFiPlaybackController {
         val ctxToStop: Context?
         synchronized(playbackLock) {
             pausePlayback(fromUserStop = true, reason = PauseReason.STOPPED)
-            ctxToStop = if (isServiceRunning) appContext else null
+            ctxToStop = appContext
         }
         if (ctxToStop != null && !Thread.holdsLock(playbackLock)) {
-            try {
-                val stopIntent = Intent(ctxToStop, PlayFiPlaybackService::class.java).apply {
-                    action = PlayFiPlaybackService.ACTION_STOP
-                }
-                ctxToStop.startService(stopIntent)
-            } catch (_: Throwable) {
-            }
+            PlayFiPlaybackService.cancelNotificationAndStopSession(ctxToStop)
         }
     }
 
@@ -1371,9 +1381,7 @@ object PlayFiPlaybackController {
             if (order.isEmpty()) return
 
             val idx = order.indexOf(s.currentAudioId)
-            if (idx == -1) return
-
-            val nextIndex = nextCycleIndex(idx, order.size, PlaybackDirection.FORWARD)
+            val nextIndex = if (idx == -1) 0 else nextCycleIndex(idx, order.size, PlaybackDirection.FORWARD)
             val nextItem = audioCatalog.firstOrNull { it.id == order[nextIndex] } ?: return
             playMedia(
                 item = nextItem,
@@ -1402,9 +1410,7 @@ object PlayFiPlaybackController {
             if (order.isEmpty()) return
 
             val idx = order.indexOf(s.currentAudioId)
-            if (idx == -1) return
-
-            val prevIndex = nextCycleIndex(idx, order.size, PlaybackDirection.REVERSE)
+            val prevIndex = if (idx == -1) order.lastIndex else nextCycleIndex(idx, order.size, PlaybackDirection.REVERSE)
             val prevItem = audioCatalog.firstOrNull { it.id == order[prevIndex] } ?: return
             playMedia(
                 item = prevItem,
@@ -2310,7 +2316,7 @@ object PlayFiPlaybackController {
                         lastPersistedShuffledIdsStr = it
                     }
                 }
-                val queueCacheKey = "$currentAudioIdSnapshot|${audioItemToPersist?.storageUri.orEmpty()}|$queueIdsStr"
+                val queueCacheKey = "$currentAudioIdSnapshot|${audioItemToPersist?.storageUri.orEmpty()}|${audioItemToPersist?.title.orEmpty()}|${audioItemToPersist?.durationSeconds ?: 0}|$queueIdsStr"
                 val (itemJsonToSave, queueJsonToSave) = if (queueCacheKey == lastPersistedCatalogKey &&
                     (lastPersistedItemJson.isNotEmpty() || audioItemToPersist == null)
                 ) {
@@ -2318,12 +2324,24 @@ object PlayFiPlaybackController {
                 } else {
                     val itemStr = audioItemToPersist?.let { encodeMediaItem(it).toString() }.orEmpty()
                     val byId = catalogSnapshot.associateBy { it.id }
-                    val queueArr = JSONArray()
-                    queueIdsSnapshot.asSequence()
+                    val audioItemsInQueue = queueIdsSnapshot.asSequence()
                         .mapNotNull { byId[it] }
                         .filter { it.type == MediaType.AUDIO }
-                        .take(MAX_PERSISTED_QUEUE_ITEMS)
-                        .forEach { queueArr.put(encodeMediaItem(it)) }
+                        .toList()
+                    val persistedSlice = if (audioItemsInQueue.size <= MAX_PERSISTED_QUEUE_ITEMS) {
+                        audioItemsInQueue
+                    } else {
+                        val anchorIdx = audioItemsInQueue.indexOfFirst { it.id == currentAudioIdSnapshot }
+                        if (anchorIdx < 0) {
+                            audioItemsInQueue.take(MAX_PERSISTED_QUEUE_ITEMS)
+                        } else {
+                            val half = MAX_PERSISTED_QUEUE_ITEMS / 2
+                            val start = (anchorIdx - half).coerceIn(0, audioItemsInQueue.size - MAX_PERSISTED_QUEUE_ITEMS)
+                            audioItemsInQueue.subList(start, start + MAX_PERSISTED_QUEUE_ITEMS)
+                        }
+                    }
+                    val queueArr = JSONArray()
+                    persistedSlice.forEach { queueArr.put(encodeMediaItem(it)) }
                     val queueStr = queueArr.toString()
                     lastPersistedCatalogKey = queueCacheKey
                     lastPersistedItemJson = itemStr
@@ -2555,6 +2573,13 @@ object PlayFiPlaybackController {
             lastPersistedCatalogKey = ""
             lastPersistedItemJson = ""
             lastPersistedQueueJson = ""
+            lastPersistedQueueIdsList = null
+            lastPersistedQueueIdsStr = ""
+            lastPersistedShuffledIdsList = null
+            lastPersistedShuffledIdsStr = ""
+            lastPersistedVideoMap = null
+            lastPersistedVideoMapJson = "{}"
+            PlayFiMediaSessionHost.releaseForTesting()
             appContext = context.applicationContext
             val oldAm = audioManager
             if (audioDeviceCallbackRegistered && oldAm != null) {

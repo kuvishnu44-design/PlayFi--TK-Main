@@ -42,6 +42,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Reliable Android Foreground Service for PlayFi background audio playback (Android 10–16+).
@@ -63,11 +64,11 @@ class PlayFiPlaybackService : Service() {
     private var stateObserverJob: Job? = null
 
     private lateinit var notificationManager: NotificationManager
-    private var mediaSession: MediaSession? = null
     internal var mediaSessionCallbackForTesting: MediaSession.Callback? = null
         private set
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private var instanceGeneration: Long = 0L
     private var isServiceDestroyed = false
     private var isForegroundActive = false
     private var lastArtworkResId: Int = 0
@@ -77,13 +78,6 @@ class PlayFiPlaybackService : Service() {
     private var artworkLoadJob: Job? = null
     private var lastRenderedKey: String? = null
     private var lastRenderedContentKey: String? = null
-    private var lastMetadataKey: String? = null
-    private var lastPlaybackStateKey: String? = null
-    private var lastPublishedTrackId: String? = null
-    private var lastPublishedSeekSeq: Long = -1L
-    private var lastPublishedAnchorSeq: Long = -1L
-    private var lastPublishedPlaybackState: PlaybackState? = null
-    private var lastPublishedMetadata: MediaMetadata? = null
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -101,11 +95,13 @@ class PlayFiPlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         isServiceDestroyed = false
+        instanceGeneration = activeGenerationCounter.incrementAndGet()
+        activeServiceGeneration = instanceGeneration
         PlayFiPlaybackController.ensureInitialized(applicationContext)
         PlayFiPlaybackController.isServiceRunning = true
 
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        createNotificationChannel()
+        ensureNotificationChannel(this)
         initWakeLock()
         renderThemedFallbackArtwork()
         initMediaSession()
@@ -115,6 +111,8 @@ class PlayFiPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (isServiceDestroyed) return START_NOT_STICKY
+        activeServiceGeneration = instanceGeneration
+        PlayFiPlaybackController.isServiceRunning = true
         PlayFiPlaybackController.ensureInitialized(applicationContext)
         initMediaSession()
 
@@ -201,18 +199,19 @@ class PlayFiPlaybackService : Service() {
 
     override fun onDestroy() {
         isServiceDestroyed = true
-        PlayFiPlaybackController.persistSession(synchronous = true)
-        PlayFiPlaybackController.isServiceRunning = false
+        PlayFiPlaybackController.persistSession(synchronous = true, flushToDisk = true)
+        val isCurrentActiveInstance = activeServiceGeneration == instanceGeneration
+        if (isCurrentActiveInstance) {
+            PlayFiPlaybackController.isServiceRunning = false
+            PlayFiMediaSessionHost.setActionHandler(null)
+            if (PlayFiPlaybackController.state.value.isSessionStopped) {
+                PlayFiMediaSessionHost.markStoppedAndRelease(PlayFiPlaybackController.state.value.positionMs)
+            }
+        }
         stateObserverJob?.cancel()
         serviceScope.cancel()
         releaseWakeLock()
         unregisterNoisyReceiver()
-        try {
-            mediaSession?.isActive = false
-            mediaSession?.release()
-        } catch (_: Throwable) {
-        }
-        mediaSession = null
         mediaSessionCallbackForTesting = null
         isForegroundActive = false
         artworkLoadJob?.cancel()
@@ -222,107 +221,78 @@ class PlayFiPlaybackService : Service() {
         lastArtworkKey = ""
         inFlightArtworkKey = ""
         missingStorageArtworkUris.clear()
-        lastMetadataKey = null
-        lastPlaybackStateKey = null
         lastRenderedKey = null
         lastRenderedContentKey = null
-        lastPublishedTrackId = null
-        lastPublishedSeekSeq = -1L
-        lastPublishedAnchorSeq = -1L
-        lastPublishedPlaybackState = null
-        lastPublishedMetadata = null
         super.onDestroy()
     }
 
     private fun initMediaSession() {
-        if (mediaSession != null || isServiceDestroyed) return
-        val callback = object : MediaSession.Callback() {
-            override fun onPlay() {
-                if (isServiceDestroyed) return
-                PlayFiPlaybackController.ensureInitialized(applicationContext)
-                PlayFiPlaybackController.resumePlayback(notifyService = false, userInitiated = true)
-                val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped) {
-                    syncSessionAndNotification(
-                        current,
-                        forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
+        if (isServiceDestroyed) return
+        PlayFiMediaSessionHost.ensureSession(applicationContext)
+        PlayFiMediaSessionHost.setActionHandler { action, seekPosMs ->
+            if (isServiceDestroyed) return@setActionHandler
+            PlayFiPlaybackController.ensureInitialized(applicationContext)
+            when (action) {
+                ACTION_PLAY -> {
+                    PlayFiPlaybackController.resumePlayback(notifyService = false, userInitiated = true)
+                    val current = PlayFiPlaybackController.state.value
+                    if (!current.isSessionStopped) {
+                        syncSessionAndNotification(
+                            current,
+                            forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
+                        )
+                    }
+                }
+                ACTION_PAUSE -> {
+                    PlayFiPlaybackController.pausePlayback(
+                        fromUserStop = false,
+                        reason = PauseReason.USER_PAUSE,
                     )
+                    val current = PlayFiPlaybackController.state.value
+                    if (!current.isSessionStopped) {
+                        syncSessionAndNotification(current, forceForeground = false)
+                    }
                 }
-            }
-
-            override fun onPause() {
-                if (isServiceDestroyed) return
-                PlayFiPlaybackController.ensureInitialized(applicationContext)
-                PlayFiPlaybackController.pausePlayback(
-                    fromUserStop = false,
-                    reason = PauseReason.USER_PAUSE,
-                )
-                val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped) {
-                    syncSessionAndNotification(current, forceForeground = false)
+                ACTION_NEXT -> {
+                    PlayFiPlaybackController.nextTrack(notifyService = false)
+                    val current = PlayFiPlaybackController.state.value
+                    if (!current.isSessionStopped) {
+                        syncSessionAndNotification(
+                            current,
+                            forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
+                        )
+                    }
                 }
-            }
-
-            override fun onSkipToNext() {
-                if (isServiceDestroyed) return
-                PlayFiPlaybackController.ensureInitialized(applicationContext)
-                PlayFiPlaybackController.nextTrack(notifyService = false)
-                val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped) {
-                    syncSessionAndNotification(
-                        current,
-                        forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
-                    )
+                ACTION_PREVIOUS -> {
+                    PlayFiPlaybackController.previousTrack(notifyService = false)
+                    val current = PlayFiPlaybackController.state.value
+                    if (!current.isSessionStopped) {
+                        syncSessionAndNotification(
+                            current,
+                            forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
+                        )
+                    }
                 }
-            }
-
-            override fun onSkipToPrevious() {
-                if (isServiceDestroyed) return
-                PlayFiPlaybackController.ensureInitialized(applicationContext)
-                PlayFiPlaybackController.previousTrack(notifyService = false)
-                val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped) {
-                    syncSessionAndNotification(
-                        current,
-                        forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
-                    )
+                PlayFiMediaSessionHost.ACTION_INTERNAL_SEEK -> {
+                    if (seekPosMs >= 0L) {
+                        PlayFiPlaybackController.seekToMs(seekPosMs)
+                        val current = PlayFiPlaybackController.state.value
+                        if (!current.isSessionStopped) {
+                            syncSessionAndNotification(
+                                current,
+                                forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
+                            )
+                        }
+                    }
                 }
-            }
-
-            override fun onSeekTo(pos: Long) {
-                if (isServiceDestroyed) return
-                PlayFiPlaybackController.ensureInitialized(applicationContext)
-                PlayFiPlaybackController.seekToMs(pos)
-                val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped) {
-                    syncSessionAndNotification(
-                        current,
-                        forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
-                    )
-                }
-            }
-
-            override fun onStop() {
-                if (isServiceDestroyed) return
-                handleExplicitStop()
-            }
-
-            override fun onCustomAction(action: String, extras: Bundle?) {
-                if (isServiceDestroyed) return
-                if (action == CUSTOM_ACTION_CLOSE) {
-                    handleExplicitStop()
-                }
+                ACTION_STOP -> handleExplicitStop()
             }
         }
-        mediaSessionCallbackForTesting = callback
-        mediaSession = try {
-            MediaSession(this, MEDIA_SESSION_TAG).apply {
-                setSessionActivity(buildContentPendingIntent())
-                setCallback(callback)
-                isActive = true
-            }
-        } catch (_: Throwable) {
-            null
+        if (mediaSessionCallbackForTesting == null) {
+            mediaSessionCallbackForTesting = PlayFiMediaSessionHost.createServiceScopedCallback(
+                context = applicationContext,
+                isDestroyed = { isServiceDestroyed },
+            )
         }
     }
 
@@ -349,10 +319,7 @@ class PlayFiPlaybackService : Service() {
     private fun syncSessionAndNotification(snapshot: PlaybackSnapshot, forceForeground: Boolean) {
         if (isServiceDestroyed) return
         val item = snapshot.activeMediaItem ?: return
-        val session = mediaSession ?: run {
-            initMediaSession()
-            mediaSession
-        } ?: return
+        val session = PlayFiMediaSessionHost.ensureSession(applicationContext) ?: return
 
         val durationMs = if (snapshot.activeDurationMs > 0L && snapshot.activeMediaItem?.id == item.id) {
             snapshot.activeDurationMs
@@ -375,9 +342,10 @@ class PlayFiPlaybackService : Service() {
             (clampedPosMs / 1000L).toInt().coerceAtLeast(0)
         }
 
-        val trackChanged = lastPublishedTrackId != item.id
-        val seekChanged = lastPublishedSeekSeq != snapshot.seekRequestSeq
-        val anchorChanged = lastPublishedAnchorSeq != snapshot.playbackAnchorSeq
+        val (lastTrackId, lastSeekSeq, lastAnchorSeq) = PlayFiMediaSessionHost.getLastPublishedStateInfo()
+        val trackChanged = lastTrackId != item.id
+        val seekChanged = lastSeekSeq != snapshot.seekRequestSeq
+        val anchorChanged = lastAnchorSeq != snapshot.playbackAnchorSeq
         val artwork = resolveArtwork(
             itemId = item.id,
             resId = item.thumbnailRes,
@@ -396,8 +364,7 @@ class PlayFiPlaybackService : Service() {
         // 1. Update MediaSession metadata whenever song, title/artist/album, duration, or artwork changes.
         // Send METADATA_KEY_ALBUM_ART once (avoiding double Binder bitmap serialization).
         val metadataKey = "${item.id}|${item.title}|${item.artistOrChannel}|${item.folder}|$durationMs|${item.thumbnailRes}|${item.storageUri.orEmpty()}|$currentArtworkTag"
-        if (trackChanged || metadataKey != lastMetadataKey) {
-            lastMetadataKey = metadataKey
+        if (PlayFiMediaSessionHost.shouldPublishMetadata(metadataKey, trackChanged)) {
             val metadata = MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, item.id)
                 .putString(MediaMetadata.METADATA_KEY_TITLE, item.title)
@@ -412,18 +379,7 @@ class PlayFiPlaybackService : Service() {
                     }
                 }
                 .build()
-            lastPublishedMetadata = metadata
-            try {
-                session.setMetadata(metadata)
-            } catch (_: Throwable) {
-                // MediaSession may be invalidated concurrently during rapid focus/lifecycle transitions
-            }
-        }
-
-        val isScreenInteractive = try {
-            getSystemService(PowerManager::class.java)?.isInteractive ?: true
-        } catch (_: Throwable) {
-            true
+            PlayFiMediaSessionHost.publishMetadata(metadataKey, metadata)
         }
 
         // 2. Publish PlaybackState with explicit SystemClock.elapsedRealtime() anchor whenever:
@@ -432,15 +388,13 @@ class PlayFiPlaybackService : Service() {
         //    - real audio engine finishes preparing/prefilling/seeking and begins audible output,
         //    - actual playback position drifts from MediaSession's extrapolated position,
         //    - playing/paused state, speed, duration, or pause reason changes.
-        //    When steady-state playback tracks extrapolated time within tolerance, we skip
-        //    redundant per-second Binder IPC to keep 1 GB RAM devices & Reverb stutter-free.
         val stateCode = when {
             snapshot.isSessionStopped -> PlaybackState.STATE_STOPPED
             snapshot.isPlaying -> PlaybackState.STATE_PLAYING
             else -> PlaybackState.STATE_PAUSED
         }
         val nowElapsedMs = SystemClock.elapsedRealtime()
-        val prevState = lastPublishedPlaybackState
+        val prevState = PlayFiMediaSessionHost.getLastPublishedPlaybackState()
         val extrapolatedPosMs = when {
             prevState == null -> -1L
             prevState.state == PlaybackState.STATE_PLAYING && prevState.playbackSpeed > 0f -> {
@@ -462,17 +416,8 @@ class PlayFiPlaybackService : Service() {
         val positionDrifted = positionDriftMs >= driftThresholdMs
 
         val playbackStateKey = "${item.id}|$stateCode|$durationMs|${snapshot.playbackSpeed}|${snapshot.pauseReason}|${snapshot.seekRequestSeq}"
-        if (trackChanged || seekChanged || anchorChanged || positionDrifted || playbackStateKey != lastPlaybackStateKey) {
-            lastPlaybackStateKey = playbackStateKey
-            lastPublishedTrackId = item.id
-            lastPublishedSeekSeq = snapshot.seekRequestSeq
-            lastPublishedAnchorSeq = snapshot.playbackAnchorSeq
-            val closeCustomAction = PlaybackState.CustomAction.Builder(
-                CUSTOM_ACTION_CLOSE,
-                getString(R.string.notif_action_stop),
-                R.drawable.ic_notif_close,
-            ).build()
-
+        if (trackChanged || seekChanged || anchorChanged || positionDrifted || playbackStateKey != PlayFiMediaSessionHost.getLastPlaybackStateKey()) {
+            val closeCustomAction = PlayFiMediaSessionHost.buildCloseCustomAction(this)
             val effectiveSpeed = if (snapshot.isPlaying) snapshot.playbackSpeed else 0f
             val playbackState = PlaybackState.Builder()
                 .setActions(
@@ -492,12 +437,13 @@ class PlayFiPlaybackService : Service() {
                     nowElapsedMs,
                 )
                 .build()
-            lastPublishedPlaybackState = playbackState
-            try {
-                session.setPlaybackState(playbackState)
-            } catch (_: Throwable) {
-                // MediaSession may be invalidated concurrently during rapid focus/lifecycle transitions
-            }
+            PlayFiMediaSessionHost.publishPlaybackState(
+                itemId = item.id,
+                seekSeq = snapshot.seekRequestSeq,
+                anchorSeq = snapshot.playbackAnchorSeq,
+                playbackStateKey = playbackStateKey,
+                playbackState = playbackState,
+            )
         }
 
         // Acquire WakeLock only while actively playing audio
@@ -509,7 +455,9 @@ class PlayFiPlaybackService : Service() {
 
         // 3. Post/refresh notification immediately on song change, artwork update, play/pause toggle,
         //    duration update, seek, and foreground promotion. Suppress progress-only notification
-        //    rebuilds while the screen is off to eliminate background Binder IPC and GC churn.
+        //    rebuilds while actively playing because MediaStyle animates progress natively from
+        //    MediaSession PlaybackState, eliminating per-second Bitmap Binder IPC & GC churn when
+        //    other apps (YouTube, Facebook, browsers) are running in the foreground.
         val contentKey = "${item.id}|${item.title}|${item.artistOrChannel}|$durationSec|${item.thumbnailRes}|${item.storageUri.orEmpty()}|${snapshot.isPlaying}|${snapshot.pauseReason}|$currentArtworkTag"
         val renderKey = "$contentKey|$progressSec|${snapshot.seekRequestSeq}"
         val contentChanged = contentKey != lastRenderedContentKey
@@ -517,7 +465,7 @@ class PlayFiPlaybackService : Service() {
             contentChanged ||
             seekChanged ||
             (forceForeground && !isForegroundActive) ||
-            (isScreenInteractive && renderKey != lastRenderedKey)
+            (!snapshot.isPlaying && renderKey != lastRenderedKey)
         if (!shouldPost) return
         lastRenderedContentKey = contentKey
         lastRenderedKey = renderKey
@@ -576,87 +524,13 @@ class PlayFiPlaybackService : Service() {
         },
         progressSec: Int = snapshot.positionSeconds.coerceAtLeast(0),
         durationSec: Int = (snapshot.activeMediaItem?.durationSeconds ?: 0).coerceAtLeast(0),
-    ): Notification {
-        val item = snapshot.activeMediaItem
-        val artist = item?.artistOrChannel?.trim().orEmpty()
-        val safeMax = durationSec.coerceAtLeast(0)
-        val safeProgress = if (safeMax > 0) progressSec.coerceIn(0, safeMax) else 0
-
-        val prevAction = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_previous),
-            getString(R.string.notif_action_previous),
-            buildServicePendingIntent(ACTION_PREVIOUS, REQUEST_PREVIOUS, useForegroundService = true),
-        ).build()
-
-        val playPauseAction = if (snapshot.isPlaying) {
-            Notification.Action.Builder(
-                Icon.createWithResource(this, R.drawable.ic_notif_pause),
-                getString(R.string.notif_action_pause),
-                buildServicePendingIntent(ACTION_PAUSE, REQUEST_PAUSE, useForegroundService = false),
-            ).build()
-        } else {
-            Notification.Action.Builder(
-                Icon.createWithResource(this, R.drawable.ic_notif_play),
-                getString(R.string.notif_action_play),
-                buildServicePendingIntent(ACTION_PLAY, REQUEST_PLAY, useForegroundService = true),
-            ).build()
-        }
-
-        val nextAction = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_next),
-            getString(R.string.notif_action_next),
-            buildServicePendingIntent(ACTION_NEXT, REQUEST_NEXT, useForegroundService = true),
-        ).build()
-
-        val stopAction = Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_close),
-            getString(R.string.notif_action_stop),
-            buildServicePendingIntent(ACTION_STOP, REQUEST_STOP, useForegroundService = false),
-        ).build()
-
-        val mediaStyle = Notification.MediaStyle()
-            .apply {
-                mediaSession?.sessionToken?.let { setMediaSession(it) }
-            }
-            .setShowActionsInCompactView(0, 1, 2)
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-
-        val themeColor = ContextCompat.getColor(this, R.color.playfi_notif_bg)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder.setColorized(true)
-        }
-
-        builder
-            .setSmallIcon(R.drawable.ic_notif_playfi)
-            .setColor(themeColor)
-            .setContentTitle(item?.title ?: getString(R.string.app_name))
-            .setLargeIcon(artwork?.takeUnless { it.isRecycled })
-            .setContentIntent(buildContentPendingIntent())
-            .setDeleteIntent(buildServicePendingIntent(ACTION_STOP, REQUEST_DELETE, useForegroundService = false))
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setCategory(Notification.CATEGORY_TRANSPORT)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .setOngoing(snapshot.isPlaying)
-            .setProgress(safeMax, safeProgress, false)
-            .addAction(prevAction)
-            .addAction(playPauseAction)
-            .addAction(nextAction)
-            .addAction(stopAction)
-            .setStyle(mediaStyle)
-
-        if (artist.isNotEmpty()) {
-            builder.setContentText(artist)
-        }
-
-        return builder.build()
-    }
+    ): Notification = buildPlaybackNotification(
+        context = this,
+        snapshot = snapshot,
+        artwork = artwork,
+        progressSec = progressSec,
+        durationSec = durationSec,
+    )
 
     private fun promoteToForeground(notification: Notification) {
         try {
@@ -702,21 +576,7 @@ class PlayFiPlaybackService : Service() {
         lastArtworkKey = ""
         lastRenderedKey = null
         lastRenderedContentKey = null
-        lastMetadataKey = null
-        lastPlaybackStateKey = null
-        lastPublishedTrackId = null
-        lastPublishedSeekSeq = -1L
-        lastPublishedAnchorSeq = -1L
-        lastPublishedMetadata = null
-        try {
-            val stoppedState = PlaybackState.Builder()
-                .setState(PlaybackState.STATE_STOPPED, stoppedSnapshot.positionMs, 0f)
-                .build()
-            lastPublishedPlaybackState = stoppedState
-            mediaSession?.setPlaybackState(stoppedState)
-            mediaSession?.isActive = false
-        } catch (_: Throwable) {
-        }
+        PlayFiMediaSessionHost.markStoppedAndRelease(stoppedSnapshot.positionMs)
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             notificationManager.cancel(NOTIFICATION_ID)
@@ -728,61 +588,17 @@ class PlayFiPlaybackService : Service() {
         }
     }
 
-    private fun buildContentPendingIntent(): PendingIntent {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_OPEN_AUDIO_PLAYER, true)
-        }
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return PendingIntent.getActivity(this, REQUEST_CONTENT, openIntent, flags)
-    }
-
-    private fun buildServicePendingIntent(
-        action: String,
-        requestCode: Int,
-        useForegroundService: Boolean = false,
-    ): PendingIntent {
-        val intent = Intent(this, PlayFiPlaybackService::class.java).apply {
-            setPackage(packageName)
-            this.action = action
-        }
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return if (useForegroundService && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            PendingIntent.getForegroundService(this, requestCode, intent, flags)
-        } else {
-            PendingIntent.getService(this, requestCode, intent, flags)
-        }
-    }
-
     internal fun isMediaSessionValidAndActiveForTesting(): Boolean =
-        mediaSession?.isActive == true
+        PlayFiMediaSessionHost.isActive
 
     internal fun getMediaSessionTokenForTesting(): MediaSession.Token? =
-        mediaSession?.sessionToken
+        PlayFiMediaSessionHost.sessionToken
 
     internal fun getMediaSessionPlaybackStateForTesting(): PlaybackState? =
-        mediaSession?.controller?.playbackState ?: lastPublishedPlaybackState
+        PlayFiMediaSessionHost.getPlaybackStateForTesting()
 
     internal fun getMediaSessionMetadataForTesting(): MediaMetadata? =
-        mediaSession?.controller?.metadata ?: lastPublishedMetadata
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    getString(R.string.notif_channel_playback_name),
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply {
-                    description = getString(R.string.notif_channel_playback_desc)
-                    setShowBadge(false)
-                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-                }
-                notificationManager.createNotificationChannel(channel)
-            } catch (_: Throwable) {
-            }
-        }
-    }
+        PlayFiMediaSessionHost.getMetadataForTesting()
 
     private var lastArtworkKey: String = ""
     private var inFlightArtworkKey: String = ""
@@ -811,6 +627,16 @@ class PlayFiPlaybackService : Service() {
     }
 
     private fun resolveArtwork(itemId: String, resId: Int, storageUri: String? = null): Bitmap? {
+        val key = when {
+            !storageUri.isNullOrBlank() -> "storage:$storageUri"
+            resId != 0 && resId != R.drawable.ic_playfi_mark -> "res:$resId"
+            else -> "themed_fallback"
+        }
+        val hasCustomResFallback = resId != 0 && resId != R.drawable.ic_playfi_mark
+        if (key == lastArtworkKey) {
+            val existing = cachedArtwork
+            if (existing != null && !existing.isRecycled) return existing
+        }
         val cachedStorageBmp = if (!storageUri.isNullOrBlank()) {
             try {
                 com.example.ui.components.MediaThumbnailCache.get("$storageUri@256x256")
@@ -821,12 +647,6 @@ class PlayFiPlaybackService : Service() {
         } else {
             null
         }?.takeUnless { it.isRecycled }
-        val key = when {
-            !storageUri.isNullOrBlank() -> "storage:$storageUri"
-            resId != 0 && resId != R.drawable.ic_playfi_mark -> "res:$resId"
-            else -> "themed_fallback"
-        }
-        val hasCustomResFallback = resId != 0 && resId != R.drawable.ic_playfi_mark
         if (key == "themed_fallback" || (key.startsWith("storage:") && !hasCustomResFallback && key in missingStorageArtworkUris)) {
             val fallback = renderThemedFallbackArtwork()
             if (fallback != null && !fallback.isRecycled) {
@@ -837,10 +657,6 @@ class PlayFiPlaybackService : Service() {
                 cachedArtwork = fallback
                 return fallback
             }
-        }
-        if (key == lastArtworkKey) {
-            val existing = cachedArtwork
-            if (existing != null && !existing.isRecycled) return existing
         }
         if (cachedStorageBmp != null) {
             val safeBmp = toNotificationSafeBitmap(cachedStorageBmp)
@@ -1091,15 +907,297 @@ class PlayFiPlaybackService : Service() {
 
         const val EXTRA_OPEN_AUDIO_PLAYER = "extra_open_audio_player"
 
-        private const val REQUEST_CONTENT = 100
         private const val REQUEST_PREVIOUS = 101
         private const val REQUEST_PLAY = 102
         private const val REQUEST_PAUSE = 103
         private const val REQUEST_NEXT = 104
         private const val REQUEST_STOP = 105
         private const val REQUEST_DELETE = 106
+        private const val REQUEST_MEDIA_BUTTON = 107
         private const val PLAYBACK_STATE_PLAYING_DRIFT_RESYNC_MS = 1_000L
         private const val PLAYBACK_STATE_PAUSED_DRIFT_RESYNC_MS = 250L
         private const val MAX_MISSING_ARTWORK_CACHE = 256
+
+        private val activeGenerationCounter = AtomicLong(0L)
+
+        @Volatile
+        private var activeServiceGeneration: Long = 0L
+
+        internal fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val channel = NotificationChannel(
+                        CHANNEL_ID,
+                        context.getString(R.string.notif_channel_playback_name),
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = context.getString(R.string.notif_channel_playback_desc)
+                        setShowBadge(false)
+                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    }
+                    nm.createNotificationChannel(channel)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        internal fun buildActionPendingIntent(
+            context: Context,
+            action: String,
+            requestCode: Int,
+        ): PendingIntent {
+            val intent = Intent(context, PlayFiMediaActionReceiver::class.java).apply {
+                setPackage(context.packageName)
+                this.action = action
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            return PendingIntent.getBroadcast(context, requestCode, intent, flags)
+        }
+
+        internal fun buildMediaButtonPendingIntent(context: Context): PendingIntent {
+            val intent = Intent(context, PlayFiMediaActionReceiver::class.java).apply {
+                setPackage(context.packageName)
+                action = Intent.ACTION_MEDIA_BUTTON
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            return PendingIntent.getBroadcast(context, REQUEST_MEDIA_BUTTON, intent, flags)
+        }
+
+        internal fun buildPlaybackNotification(
+            context: Context,
+            snapshot: PlaybackSnapshot,
+            artwork: Bitmap? = null,
+            progressSec: Int = snapshot.positionSeconds.coerceAtLeast(0),
+            durationSec: Int = (snapshot.activeMediaItem?.durationSeconds ?: 0).coerceAtLeast(0),
+        ): Notification {
+            val item = snapshot.activeMediaItem
+            val artist = item?.artistOrChannel?.trim().orEmpty()
+            val safeMax = durationSec.coerceAtLeast(0)
+            val safeProgress = if (safeMax > 0) progressSec.coerceIn(0, safeMax) else 0
+
+            val prevAction = Notification.Action.Builder(
+                Icon.createWithResource(context, R.drawable.ic_notif_previous),
+                context.getString(R.string.notif_action_previous),
+                buildActionPendingIntent(context, ACTION_PREVIOUS, REQUEST_PREVIOUS),
+            ).build()
+
+            val playPauseAction = if (snapshot.isPlaying) {
+                Notification.Action.Builder(
+                    Icon.createWithResource(context, R.drawable.ic_notif_pause),
+                    context.getString(R.string.notif_action_pause),
+                    buildActionPendingIntent(context, ACTION_PAUSE, REQUEST_PAUSE),
+                ).build()
+            } else {
+                Notification.Action.Builder(
+                    Icon.createWithResource(context, R.drawable.ic_notif_play),
+                    context.getString(R.string.notif_action_play),
+                    buildActionPendingIntent(context, ACTION_PLAY, REQUEST_PLAY),
+                ).build()
+            }
+
+            val nextAction = Notification.Action.Builder(
+                Icon.createWithResource(context, R.drawable.ic_notif_next),
+                context.getString(R.string.notif_action_next),
+                buildActionPendingIntent(context, ACTION_NEXT, REQUEST_NEXT),
+            ).build()
+
+            val stopAction = Notification.Action.Builder(
+                Icon.createWithResource(context, R.drawable.ic_notif_close),
+                context.getString(R.string.notif_action_stop),
+                buildActionPendingIntent(context, ACTION_STOP, REQUEST_STOP),
+            ).build()
+
+            val mediaStyle = Notification.MediaStyle()
+                .apply {
+                    PlayFiMediaSessionHost.sessionToken?.let { setMediaSession(it) }
+                }
+                .setShowActionsInCompactView(0, 1, 2)
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+
+            val themeColor = ContextCompat.getColor(context, R.color.playfi_notif_bg)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setColorized(true)
+            }
+
+            builder
+                .setSmallIcon(R.drawable.ic_notif_playfi)
+                .setColor(themeColor)
+                .setContentTitle(item?.title ?: context.getString(R.string.app_name))
+                .setLargeIcon(artwork?.takeUnless { it.isRecycled })
+                .setContentIntent(PlayFiMediaSessionHost.buildContentPendingIntent(context))
+                .setDeleteIntent(buildActionPendingIntent(context, ACTION_STOP, REQUEST_DELETE))
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setOngoing(snapshot.isPlaying)
+                .setProgress(safeMax, safeProgress, false)
+                .addAction(prevAction)
+                .addAction(playPauseAction)
+                .addAction(nextAction)
+                .addAction(stopAction)
+                .setStyle(mediaStyle)
+
+            if (artist.isNotEmpty()) {
+                builder.setContentText(artist)
+            }
+
+            return builder.build()
+        }
+
+        internal fun cancelNotificationAndStopSession(context: Context) {
+            val appCtx = context.applicationContext
+            val current = PlayFiPlaybackController.state.value
+            if (!current.isSessionStopped || current.pauseReason != PauseReason.STOPPED) {
+                PlayFiPlaybackController.pausePlayback(fromUserStop = true, reason = PauseReason.STOPPED)
+            }
+            PlayFiPlaybackController.persistSession(synchronous = true, flushToDisk = true)
+            PlayFiMediaSessionHost.markStoppedAndRelease(PlayFiPlaybackController.state.value.positionMs)
+            try {
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(NOTIFICATION_ID)
+            } catch (_: Throwable) {
+            }
+            try {
+                appCtx.stopService(Intent(appCtx, PlayFiPlaybackService::class.java))
+            } catch (_: Throwable) {
+            }
+        }
+
+        internal fun postOrSyncPausedNotification(context: Context) {
+            val appCtx = context.applicationContext
+            val current = PlayFiPlaybackController.state.value
+            if (current.isSessionStopped || current.activeMediaItem == null) {
+                cancelNotificationAndStopSession(appCtx)
+                return
+            }
+            if (PlayFiPlaybackController.isServiceRunning) {
+                try {
+                    val intent = Intent(appCtx, PlayFiPlaybackService::class.java).apply {
+                        action = ACTION_SYNC
+                    }
+                    appCtx.startService(intent)
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+            postDirectNotificationAndSessionUpdate(appCtx, current)
+        }
+
+        internal fun dispatchOrFallbackAction(
+            context: Context,
+            action: String,
+            allowForegroundStart: Boolean,
+        ) {
+            val appCtx = context.applicationContext
+            val serviceIntent = Intent(appCtx, PlayFiPlaybackService::class.java).apply {
+                this.action = action
+            }
+            val started = try {
+                if (allowForegroundStart && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompat.startForegroundService(appCtx, serviceIntent)
+                } else {
+                    appCtx.startService(serviceIntent)
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (!started) {
+                when (action) {
+                    ACTION_PLAY -> PlayFiPlaybackController.resumePlayback(notifyService = false, userInitiated = true)
+                    ACTION_PAUSE -> PlayFiPlaybackController.pausePlayback(fromUserStop = false, reason = PauseReason.USER_PAUSE)
+                    ACTION_TOGGLE_PLAY_PAUSE -> {
+                        if (PlayFiPlaybackController.state.value.isPlaying) {
+                            PlayFiPlaybackController.pausePlayback(fromUserStop = false, reason = PauseReason.USER_PAUSE)
+                        } else {
+                            PlayFiPlaybackController.resumePlayback(notifyService = false, userInitiated = true)
+                        }
+                    }
+                    ACTION_NEXT -> PlayFiPlaybackController.nextTrack(notifyService = false)
+                    ACTION_PREVIOUS -> PlayFiPlaybackController.previousTrack(notifyService = false)
+                    ACTION_STOP -> {
+                        cancelNotificationAndStopSession(appCtx)
+                        return
+                    }
+                }
+                val latest = PlayFiPlaybackController.state.value
+                if (latest.isSessionStopped || latest.activeMediaItem == null) {
+                    cancelNotificationAndStopSession(appCtx)
+                } else {
+                    postDirectNotificationAndSessionUpdate(appCtx, latest)
+                }
+            }
+        }
+
+        private fun postDirectNotificationAndSessionUpdate(context: Context, snapshot: PlaybackSnapshot) {
+            val item = snapshot.activeMediaItem ?: return
+            ensureNotificationChannel(context)
+            val session = PlayFiMediaSessionHost.ensureSession(context)
+            val durationMs = if (snapshot.activeDurationMs > 0L && snapshot.activeMediaItem?.id == item.id) {
+                snapshot.activeDurationMs
+            } else {
+                item.durationSeconds.coerceAtLeast(0).toLong() * 1000L
+            }
+            val durationSec = if (durationMs > 0L) {
+                ((durationMs + 500L) / 1000L).toInt().coerceAtLeast(1)
+            } else {
+                item.durationSeconds.coerceAtLeast(0)
+            }
+            val clampedPosMs = if (durationMs > 0L) {
+                snapshot.positionMs.coerceIn(0L, durationMs)
+            } else {
+                snapshot.positionMs.coerceAtLeast(0L)
+            }
+            val progressSec = if (durationSec > 0) {
+                (clampedPosMs / 1000L).toInt().coerceIn(0, durationSec)
+            } else {
+                (clampedPosMs / 1000L).toInt().coerceAtLeast(0)
+            }
+            if (session != null) {
+                val stateCode = if (snapshot.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+                val effectiveSpeed = if (snapshot.isPlaying) snapshot.playbackSpeed else 0f
+                val playbackState = PlaybackState.Builder()
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or
+                            PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or
+                            PlaybackState.ACTION_SKIP_TO_NEXT or
+                            PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                            PlaybackState.ACTION_SEEK_TO or
+                            PlaybackState.ACTION_STOP,
+                    )
+                    .addCustomAction(PlayFiMediaSessionHost.buildCloseCustomAction(context))
+                    .setState(stateCode, clampedPosMs, effectiveSpeed, SystemClock.elapsedRealtime())
+                    .build()
+                val playbackStateKey = "${item.id}|$stateCode|$durationMs|${snapshot.playbackSpeed}|${snapshot.pauseReason}|${snapshot.seekRequestSeq}"
+                PlayFiMediaSessionHost.publishPlaybackState(
+                    itemId = item.id,
+                    seekSeq = snapshot.seekRequestSeq,
+                    anchorSeq = snapshot.playbackAnchorSeq,
+                    playbackStateKey = playbackStateKey,
+                    playbackState = playbackState,
+                )
+            }
+            try {
+                val notification = buildPlaybackNotification(
+                    context = context,
+                    snapshot = snapshot,
+                    artwork = null,
+                    progressSec = progressSec,
+                    durationSec = durationSec,
+                )
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, notification)
+            } catch (_: Throwable) {
+            }
+        }
     }
 }

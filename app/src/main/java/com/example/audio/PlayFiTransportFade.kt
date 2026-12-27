@@ -145,9 +145,14 @@ object PlayFiGainRamp {
  */
 object PlayFiVolumeRampScheduler {
     private val scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "PlayFi-VolRamp").apply {
+        Thread({
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            }
+            r.run()
+        }, "PlayFi-VolRamp").apply {
             isDaemon = true
-            priority = Thread.MAX_PRIORITY - 2
+            priority = Thread.MAX_PRIORITY - 1
         }
     }
 
