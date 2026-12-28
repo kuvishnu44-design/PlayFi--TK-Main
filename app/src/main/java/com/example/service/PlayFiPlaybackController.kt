@@ -1501,7 +1501,7 @@ object PlayFiPlaybackController {
                 audioEngine.setPlaying(true)
             }
             startTicker()
-            val shouldNotify = notifyService && s.isAudioBackgroundPlayback
+            val shouldNotify = notifyService && _state.value.isAudioBackgroundPlayback
             shouldNotifyService = shouldNotify
         }
         if (shouldNotifyService && !Thread.holdsLock(playbackLock)) {
@@ -1580,6 +1580,10 @@ object PlayFiPlaybackController {
         }
         if (shouldPersistAudio) {
             persistSession(synchronous = true, flushToDisk = false)
+            val snap = _state.value
+            if (snap.isPlaying && snap.isAudioBackgroundPlayback) {
+                ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
+            }
         } else if (vidToSave != null) {
             saveVideoResumePositionMs(
                 vidToSave!!,
@@ -1607,12 +1611,13 @@ object PlayFiPlaybackController {
     }
 
     fun togglePlayPause() {
-        synchronized(playbackLock) {
-            if (_state.value.isPlaying) {
-                pausePlayback(fromUserStop = false, reason = PauseReason.USER_PAUSE)
-            } else {
-                resumePlayback(userInitiated = true)
-            }
+        // Release playbackLock before calling resumePlayback so ensureServiceStarted()
+        // is not skipped by the !Thread.holdsLock(playbackLock) guard.
+        val shouldPause = synchronized(playbackLock) { _state.value.isPlaying }
+        if (shouldPause) {
+            pausePlayback(fromUserStop = false, reason = PauseReason.USER_PAUSE)
+        } else {
+            resumePlayback(userInitiated = true)
         }
     }
 

@@ -508,7 +508,18 @@ private fun PlayFiRoot(
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) { }
+    ) { granted ->
+        if (granted) {
+            val snap = PlayFiPlaybackController.state.value
+            if (!snap.isSessionStopped && snap.activeMediaItem != null && snap.isAudioBackgroundPlayback) {
+                if (snap.isPlaying) {
+                    PlayFiPlaybackController.ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
+                } else {
+                    PlayFiPlaybackService.postOrSyncPausedNotification(context)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(showSplash) {
         if (!showSplash && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

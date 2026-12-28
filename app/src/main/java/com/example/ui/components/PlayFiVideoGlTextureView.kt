@@ -173,14 +173,16 @@ class PlayFiVideoGlTextureView(
     private fun activateDirectFallback(outputTexture: SurfaceTexture) {
         mainHandler.post {
             if (!isAvailable || surfaceTexture !== outputTexture) return@post
+            val surface = runCatching { Surface(outputTexture) }.getOrNull() ?: return@post
+            if (!surface.isValid) {
+                runCatching { surface.release() }
+                return@post
+            }
             usingDirectFallback = true
             directFirstFrameNotified = false
-            val surface = Surface(outputTexture)
             directFallbackSurface = surface
             applyDirectFallbackTransform()
-            if (surface.isValid) {
-                onSurfaceReady(surface)
-            }
+            onSurfaceReady(surface)
         }
     }
 
@@ -239,7 +241,8 @@ class PlayFiVideoGlTextureView(
         private var eglSurface: EGLSurface = EGL10.EGL_NO_SURFACE
 
         init {
-            priority = Process.THREAD_PRIORITY_DISPLAY
+            // Thread.priority only accepts 1..10; native Process.THREAD_PRIORITY_DISPLAY (-4) is applied in run().
+            priority = GL_THREAD_JAVA_PRIORITY
             isDaemon = true
         }
 
@@ -282,9 +285,11 @@ class PlayFiVideoGlTextureView(
         }
 
         override fun run() {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
             var fallbackTriggered = false
             try {
                 if (!initEgl()) {
+                    releaseGlAndEgl()
                     fallbackTriggered = true
                     activateDirectFallback(outputTexture)
                     return
@@ -340,6 +345,7 @@ class PlayFiVideoGlTextureView(
             } catch (_: Throwable) {
                 if (!fallbackTriggered && !shouldQuit) {
                     releaseGlAndEgl()
+                    fallbackTriggered = true
                     activateDirectFallback(outputTexture)
                     return
                 }
@@ -427,6 +433,7 @@ class PlayFiVideoGlTextureView(
     }
 
     companion object {
+        internal const val GL_THREAD_JAVA_PRIORITY = Thread.NORM_PRIORITY + 2
         private const val EGL_CONTEXT_CLIENT_VERSION = 0x3098
         private const val EGL_OPENGL_ES2_BIT = 4
     }

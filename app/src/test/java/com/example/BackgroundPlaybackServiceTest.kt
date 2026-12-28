@@ -705,4 +705,27 @@ class BackgroundPlaybackServiceTest {
         controller.destroy()
         com.example.ui.components.MediaThumbnailCache.clear()
     }
+
+    @Test
+    fun togglePlayPauseFromPausedStartsPlaybackServiceAndEnablesForegroundNotification() {
+        val track = SampleMediaCatalog.items.first { it.id == "aud_ocean_breeze" }
+        PlayFiPlaybackController.ensureInitialized(app, SampleMediaCatalog.items)
+        PlayFiPlaybackController.playMedia(track, startPositionSeconds = 10, requestService = false)
+        PlayFiPlaybackController.pausePlayback(fromUserStop = false, reason = PauseReason.USER_PAUSE)
+        assertFalse(PlayFiPlaybackController.isServiceRunning)
+
+        // Clear any previously started service intents in Robolectric shadow
+        shadowOf(app).clearStartedServices()
+
+        PlayFiPlaybackController.togglePlayPause()
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+
+        val startedIntent = shadowOf(app).nextStartedService
+        assertNotNull(
+            "Resuming audio via togglePlayPause must start PlayFiPlaybackService for foreground notification",
+            startedIntent,
+        )
+        assertEquals(PlayFiPlaybackService::class.java.name, startedIntent.component?.className)
+        assertEquals(PlayFiPlaybackService.ACTION_SYNC, startedIntent.action)
+    }
 }

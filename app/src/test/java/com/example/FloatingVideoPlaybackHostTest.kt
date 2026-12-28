@@ -19,9 +19,11 @@ import com.example.model.VideoColorAdjustState
 import com.example.model.VideoSizeMode
 import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
+import android.graphics.SurfaceTexture
 import com.example.ui.components.FloatingVideoWindowState
 import com.example.ui.components.MiniFloatingVideoPlayer
 import com.example.ui.components.PipVideoSurface
+import com.example.ui.components.PlayFiVideoGlTextureView
 import com.example.ui.components.VideoStageUiState
 import com.example.ui.components.computeSafePipAspectRatio
 import com.example.ui.screens.VideoPlayerScreen
@@ -321,5 +323,33 @@ class FloatingVideoPlaybackHostTest {
         assertTrue(sharedState.hasFirstVideoFrame)
         assertEquals(1920, sharedState.videoWidthPx)
         assertEquals(1080, sharedState.videoHeightPx)
+    }
+
+    @Test
+    fun videoGlTextureViewUsesValidJavaThreadPriorityAndHandlesLifecycle() {
+        assertTrue(
+            "GlTextureThread priority must stay within Thread.MIN_PRIORITY..MAX_PRIORITY",
+            PlayFiVideoGlTextureView.GL_THREAD_JAVA_PRIORITY in Thread.MIN_PRIORITY..Thread.MAX_PRIORITY,
+        )
+        val textureView = PlayFiVideoGlTextureView(
+            context = app,
+            onSurfaceReady = {},
+            onSurfaceDestroyed = {},
+            onFirstFrameRendered = {},
+        )
+        textureView.updateRenderParams(
+            colorAdjust = VideoColorAdjustState(),
+            videoSizeMode = VideoSizeMode.FIT,
+            videoWidthPx = 1920,
+            videoHeightPx = 1080,
+        )
+        textureView.onPause()
+        textureView.onResume()
+        val surfaceTexture = SurfaceTexture(0)
+        try {
+            assertTrue(textureView.onSurfaceTextureDestroyed(surfaceTexture))
+        } finally {
+            surfaceTexture.release()
+        }
     }
 }

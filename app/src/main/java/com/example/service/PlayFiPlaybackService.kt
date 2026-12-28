@@ -183,8 +183,14 @@ class PlayFiPlaybackService : Service() {
         // Update SharedPreferences synchronously without Main-thread fsync() stall while audio plays
         PlayFiPlaybackController.persistSession(synchronous = true, flushToDisk = !keepAudioAlive)
         if (keepAudioAlive) {
-            // Keep foreground playback alive when the user swipes PlayFi away from Recents
+            // Force a fresh foreground notification update when the user swipes PlayFi away from Recents
+            lastRenderedKey = null
+            lastRenderedContentKey = null
             syncSessionAndNotification(current, forceForeground = true)
+        } else if (!current.isSessionStopped && current.activeMediaItem != null && current.isAudioBackgroundPlayback) {
+            lastRenderedKey = null
+            lastRenderedContentKey = null
+            syncSessionAndNotification(current, forceForeground = false)
         } else if (current.isSessionStopped) {
             handleExplicitStop()
         }

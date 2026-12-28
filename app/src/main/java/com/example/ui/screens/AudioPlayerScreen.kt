@@ -1,8 +1,8 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
@@ -37,11 +36,11 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,7 +51,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.LinearGradient
@@ -60,6 +58,8 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -238,6 +238,7 @@ fun Modifier.playFiCobaltBackdrop(): Modifier = this.drawWithCache {
  * - Exactly 5 playback controls: Shuffle, Previous, Play/Pause, Next, Repeat
  * - No Up Next section and no duplicate AudioFX / EQ shortcuts
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AudioPlayerScreen(
     currentAudio: MediaItem?,
@@ -544,13 +545,44 @@ fun AudioPlayerScreen(
                         }
                     },
                     valueRange = 0f..duration.toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = TextPrimary,
-                        activeTrackColor = PlayFiBlue,
-                        inactiveTrackColor = Color(0x99C7CFD9),
-                    ),
+                    thumb = {
+                        Spacer(modifier = Modifier.size(0.dp))
+                    },
+                    track = { sliderState ->
+                        val range = (sliderState.valueRange.endInclusive - sliderState.valueRange.start)
+                            .coerceAtLeast(1e-4f)
+                        val frac = ((sliderState.value - sliderState.valueRange.start) / range)
+                            .coerceIn(0f, 1f)
+                        val activeColor = if (currentAudio != null) PlayFiBlue else PlayFiBlue.copy(alpha = 0.45f)
+                        val inactiveColor = if (currentAudio != null) {
+                            Color(0x99C7CFD9)
+                        } else {
+                            Color(0x99C7CFD9).copy(alpha = 0.45f)
+                        }
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.5.dp),
+                        ) {
+                            val cornerRadius = CornerRadius(size.height / 2f, size.height / 2f)
+                            drawRoundRect(
+                                color = inactiveColor,
+                                size = size,
+                                cornerRadius = cornerRadius,
+                            )
+                            val activeWidth = size.width * frac
+                            if (activeWidth > 0f) {
+                                drawRoundRect(
+                                    color = activeColor,
+                                    size = Size(activeWidth, size.height),
+                                    cornerRadius = cornerRadius,
+                                )
+                            }
+                        }
+                    },
                     modifier = Modifier
                         .weight(1f)
+                        .padding(horizontal = 4.dp)
                         .testTag("audio_seek_slider"),
                 )
                 Text(
@@ -597,23 +629,16 @@ fun AudioPlayerScreen(
                     )
                 }
 
-                Surface(
-                    shape = CircleShape,
-                    color = PlayFiBlue,
-                    modifier = Modifier
-                        .size(66.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onTogglePlayPause)
-                        .testTag("player_play_pause_button"),
+                IconButton(
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier.testTag("player_play_pause_button"),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) stringResource(R.string.action_pause) else stringResource(R.string.action_play),
-                            tint = TextPrimary,
-                            modifier = Modifier.size(36.dp),
-                        )
-                    }
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) stringResource(R.string.action_pause) else stringResource(R.string.action_play),
+                        tint = TextPrimary,
+                        modifier = Modifier.size(34.dp),
+                    )
                 }
 
                 IconButton(
