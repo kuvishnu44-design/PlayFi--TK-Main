@@ -306,9 +306,10 @@ object BuiltInPresets {
 
     fun defaultNormalReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 19f,
-        distancePercent = 49f,
-        spreadPercent = 49f,
+        volumePercent = 72f,
+        distancePercent = 35f,
+        spreadPercent = 79f,
+        algorithmId = PlayFiReverbAlgorithm.CATHEDRAL_AIR.id,
     )
 
     fun defaultNormalReverbSub(): SubState = SubState(
@@ -360,7 +361,7 @@ object BuiltInPresets {
     fun defaultStandardSubEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -5f,
-        bandsDb = listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f),
+        bandsDb = listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f),
     )
 
     fun defaultStandardSubReverb(): ReverbState = ReverbState(
@@ -372,9 +373,9 @@ object BuiltInPresets {
 
     fun defaultStandardSubSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 12f,
-        gain32HzDb = 15f,
-        gain42HzDb = 18f,
+        volumeDb = 15f,
+        gain32HzDb = 8f,
+        gain42HzDb = 8f,
         gain52HzDb = 15f,
         monoSubEnabled = true,
     )
@@ -446,7 +447,7 @@ object BuiltInPresets {
     fun defaultDeepSubEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -15f,
-        bandsDb = listOf(15f, 4f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 7f, 0f, 0f, 0f, 0f, 0f, 1f, 9f, 6f),
     )
 
     fun defaultDeepSubReverb(): ReverbState = ReverbState(
@@ -458,10 +459,10 @@ object BuiltInPresets {
 
     fun defaultDeepSubSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 8f,
-        gain32HzDb = 11f,
-        gain42HzDb = 15f,
-        gain52HzDb = 8f,
+        volumeDb = 12f,
+        gain32HzDb = 13f,
+        gain42HzDb = 16f,
+        gain52HzDb = 10f,
         monoSubEnabled = true,
     )
 
@@ -473,22 +474,23 @@ object BuiltInPresets {
     fun defaultDeepSubReverbEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -15f,
-        bandsDb = listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 7f, 0f, 0f, 0f, 0f, 0f, 1f, 9f, 6f),
     )
 
     fun defaultDeepSubReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 18f,
-        distancePercent = 100f,
-        spreadPercent = 100f,
+        volumePercent = 69f,
+        distancePercent = 10f,
+        spreadPercent = 96f,
+        algorithmId = PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id,
     )
 
     fun defaultDeepSubReverbSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 8f,
-        gain32HzDb = 11f,
-        gain42HzDb = 15f,
-        gain52HzDb = 8f,
+        volumeDb = 12f,
+        gain32HzDb = 13f,
+        gain42HzDb = 16f,
+        gain52HzDb = 10f,
         monoSubEnabled = true,
     )
 
@@ -795,7 +797,7 @@ object BuiltInPresets {
         id = STANDARD_SUB_ID,
         name = STANDARD_SUB_NAME,
         gainDb = -5f,
-        bandsDb = listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f),
+        bandsDb = listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f),
         isCustom = false,
         audioOnly = true,
         supportsAudio = true,
@@ -835,7 +837,7 @@ object BuiltInPresets {
         id = DEEP_SUB_ID,
         name = DEEP_SUB_NAME,
         gainDb = -15f,
-        bandsDb = listOf(15f, 4f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 7f, 0f, 0f, 0f, 0f, 0f, 1f, 9f, 6f),
         isCustom = false,
         audioOnly = true,
         supportsAudio = true,
@@ -855,7 +857,7 @@ object BuiltInPresets {
         id = DEEP_SUB_REVERB_ID,
         name = DEEP_SUB_REVERB_NAME,
         gainDb = -15f,
-        bandsDb = listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f),
+        bandsDb = listOf(15f, 7f, 0f, 0f, 0f, 0f, 0f, 1f, 9f, 6f),
         isCustom = false,
         audioOnly = true,
         supportsAudio = true,

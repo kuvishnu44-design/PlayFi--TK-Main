@@ -332,18 +332,19 @@ class ReverbDspValidationTest {
         val initial = vm.uiState.value.audioFxConfig
         assertEquals(AudioFxElement.REVERB, vm.uiState.value.activeAudioFxElement)
         assertTrue(initial.reverb.enabled)
-        assertEquals(19f, initial.reverb.volumePercent, 0.01f)
-        assertEquals(49f, initial.reverb.distancePercent, 0.01f)
-        assertEquals(49f, initial.reverb.spreadPercent, 0.01f)
+        assertEquals(com.example.audio.PlayFiReverbAlgorithm.CATHEDRAL_AIR.id, initial.reverb.algorithmId)
+        assertEquals(72f, initial.reverb.volumePercent, 0.01f)
+        assertEquals(35f, initial.reverb.distancePercent, 0.01f)
+        assertEquals(79f, initial.reverb.spreadPercent, 0.01f)
 
-        vm.updateReverbVolume(72f)
+        vm.updateReverbVolume(64f)
         vm.updateReverbDistance(84f)
         vm.updateReverbSpread(92f)
         vm.toggleReverbEnabled()
 
         val updated = vm.uiState.value.audioFxConfig
         assertFalse(updated.reverb.enabled)
-        assertEquals(72f, updated.reverb.volumePercent, 0.01f)
+        assertEquals(64f, updated.reverb.volumePercent, 0.01f)
         assertEquals(84f, updated.reverb.distancePercent, 0.01f)
         assertEquals(92f, updated.reverb.spreadPercent, 0.01f)
 

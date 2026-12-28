@@ -98,21 +98,21 @@ class StandardSubPresetTest {
         assertFalse(preset.saveForAllDestinations)
         assertTrue(preset.showCompatibilityIcons)
 
-        // 1. Equalizer: ON, -5 dB overall, [+14, +6, 0, 0, 0, 0, 0, +1, +4, +9]
+        // 1. Equalizer: ON, -5 dB overall, [+14, +6, 0, 0, +2, +2, +2, +2, +10, +5]
         assertEquals(-5f, preset.gainDb, 0.001f)
-        assertEquals(listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f), preset.bandsDb)
+        assertEquals(listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f), preset.bandsDb)
 
         // 2. Reverb: OFF, wet signal 0%
         val reverb = preset.reverb!!
         assertFalse(reverb.enabled)
         assertEquals(0f, reverb.volumePercent, 0.001f)
 
-        // 3. Sub Bass: ON, Volume +12 dB, 32Hz +15 dB, 42Hz +18 dB, 52Hz +15 dB, Mono Sub ON
+        // 3. Sub Bass: ON, Volume +15 dB, 32Hz +8 dB, 42Hz +8 dB, 52Hz +15 dB, Mono Sub ON
         val sub = preset.sub!!
         assertTrue(sub.enabled)
-        assertEquals(12f, sub.volumeDb, 0.001f)
-        assertEquals(15f, sub.gain32HzDb, 0.001f)
-        assertEquals(18f, sub.gain42HzDb, 0.001f)
+        assertEquals(15f, sub.volumeDb, 0.001f)
+        assertEquals(8f, sub.gain32HzDb, 0.001f)
+        assertEquals(8f, sub.gain42HzDb, 0.001f)
         assertEquals(15f, sub.gain52HzDb, 0.001f)
         assertTrue(sub.monoSubEnabled)
 
@@ -148,7 +148,7 @@ class StandardSubPresetTest {
         // Verify Equalizer
         assertTrue(live.equalizer.enabled)
         assertEquals(-5f, live.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f), live.equalizer.bandsDb)
+        assertEquals(listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f), live.equalizer.bandsDb)
 
         // Verify Reverb completely OFF and 0% wet
         assertFalse(live.reverb.enabled)
@@ -156,9 +156,9 @@ class StandardSubPresetTest {
 
         // Verify Sub Bass + Mono Sub
         assertTrue(live.sub.enabled)
-        assertEquals(12f, live.sub.volumeDb, 0.001f)
-        assertEquals(15f, live.sub.gain32HzDb, 0.001f)
-        assertEquals(18f, live.sub.gain42HzDb, 0.001f)
+        assertEquals(15f, live.sub.volumeDb, 0.001f)
+        assertEquals(8f, live.sub.gain32HzDb, 0.001f)
+        assertEquals(8f, live.sub.gain42HzDb, 0.001f)
         assertEquals(15f, live.sub.gain52HzDb, 0.001f)
         assertTrue(live.sub.monoSubEnabled)
 
@@ -397,27 +397,26 @@ class StandardSubPresetTest {
         composeRule.onNodeWithTag("preset_standard_sub").performClick()
         composeRule.waitForIdle()
 
-        // Verify EQ values: -5 overall, +14, +6, 0(x5), +1, +4, +9
+        // Verify EQ values: -5 overall, +14, +6, 0(x2), +2(x4), +10, +5
         composeRule.onNodeWithText("-5").assertIsDisplayed()
         composeRule.onNodeWithText("14").assertIsDisplayed()
         composeRule.onNodeWithText("6").assertIsDisplayed()
-        composeRule.onAllNodesWithText("0").assertCountEquals(5)
-        composeRule.onNodeWithText("1").assertIsDisplayed()
-        composeRule.onNodeWithText("4").assertIsDisplayed()
-        composeRule.onNodeWithText("9").assertIsDisplayed()
+        composeRule.onAllNodesWithText("0").assertCountEquals(2)
+        composeRule.onAllNodesWithText("2").assertCountEquals(4)
+        composeRule.onNodeWithText("10").assertIsDisplayed()
+        composeRule.onNodeWithText("5").assertIsDisplayed()
 
         // Verify Reverb is OFF with 0% wet signal
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOff()
         composeRule.onNodeWithText("0%").assertIsDisplayed()
 
-        // Switch to Sub tab -> Sub ON, Volume +12 dB, 32Hz +15 dB, 42Hz +18 dB, 52Hz +15 dB, Mono Sub ON
+        // Switch to Sub tab -> Sub ON, Volume +15 dB, 32Hz +8 dB, 42Hz +8 dB, 52Hz +15 dB, Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("sub_toggle_switch").assertIsOn()
         composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("+12 dB").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("+15 dB").assertCountEquals(2)
-        composeRule.onNodeWithText("+18 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("+8 dB").assertCountEquals(2)
 
         // Switch to Treble tab -> Treble ON, +2 dB
         composeRule.onNodeWithTag("element_treble").performClick()

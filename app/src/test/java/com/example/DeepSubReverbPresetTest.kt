@@ -23,6 +23,7 @@ import com.example.audio.AudioFxRepository
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
+import com.example.audio.PlayFiReverbAlgorithm
 import com.example.audio.PlayFiSmoothReverbProcessor
 import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
@@ -84,24 +85,25 @@ class DeepSubReverbPresetTest {
         assertFalse(preset.saveForAllDestinations)
         assertTrue(preset.showCompatibilityIcons)
 
-        // 1. Equalizer: ON, -15 dB overall, [15, 6, 0, 0, 0, 0, 0, 1, 5, 10]
+        // 1. Equalizer: ON, -15 dB overall, [15, 7, 0, 0, 0, 0, 0, 1, 9, 6]
         assertEquals(-15f, preset.gainDb, 0.001f)
-        assertEquals(listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f), preset.bandsDb)
+        assertEquals(listOf(15f, 7f, 0f, 0f, 0f, 0f, 0f, 1f, 9f, 6f), preset.bandsDb)
 
-        // 2. Reverb: ON, Volume 18%, Distance 100%, Spread 100%
+        // 2. Reverb: ON, Cinematic Horizon, Volume 69%, Distance 10%, Spread 96%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
-        assertEquals(18f, reverb.volumePercent, 0.001f)
-        assertEquals(100f, reverb.distancePercent, 0.001f)
-        assertEquals(100f, reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, reverb.algorithmId)
+        assertEquals(69f, reverb.volumePercent, 0.001f)
+        assertEquals(10f, reverb.distancePercent, 0.001f)
+        assertEquals(96f, reverb.spreadPercent, 0.001f)
 
-        // 3. Sub Bass: ON, Volume +8 dB, 32 Hz +11 dB, 42 Hz +15 dB, 52 Hz +8 dB, Mono Sub ON
+        // 3. Sub Bass: ON, Volume +12 dB, 32 Hz +13 dB, 42 Hz +16 dB, 52 Hz +10 dB, Mono Sub ON
         val sub = preset.sub!!
         assertTrue(sub.enabled)
-        assertEquals(8f, sub.volumeDb, 0.001f)
-        assertEquals(11f, sub.gain32HzDb, 0.001f)
-        assertEquals(15f, sub.gain42HzDb, 0.001f)
-        assertEquals(8f, sub.gain52HzDb, 0.001f)
+        assertEquals(12f, sub.volumeDb, 0.001f)
+        assertEquals(13f, sub.gain32HzDb, 0.001f)
+        assertEquals(16f, sub.gain42HzDb, 0.001f)
+        assertEquals(10f, sub.gain52HzDb, 0.001f)
         assertTrue(sub.monoSubEnabled)
 
         // 4. Treble: ON, +2 dB
@@ -127,21 +129,23 @@ class DeepSubReverbPresetTest {
         assertTrue(audioCfg.masterEnabled)
         assertTrue(audioCfg.equalizer.enabled)
         assertEquals(-15f, audioCfg.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f), audioCfg.equalizer.bandsDb)
+        assertEquals(listOf(15f, 7f, 0f, 0f, 0f, 0f, 0f, 1f, 9f, 6f), audioCfg.equalizer.bandsDb)
         assertTrue(audioCfg.reverb.enabled)
-        assertEquals(18f, audioCfg.reverb.volumePercent, 0.001f)
-        assertEquals(100f, audioCfg.reverb.distancePercent, 0.001f)
-        assertEquals(100f, audioCfg.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, audioCfg.reverb.algorithmId)
+        assertEquals(69f, audioCfg.reverb.volumePercent, 0.001f)
+        assertEquals(10f, audioCfg.reverb.distancePercent, 0.001f)
+        assertEquals(96f, audioCfg.reverb.spreadPercent, 0.001f)
         assertTrue(audioCfg.sub.enabled)
-        assertEquals(8f, audioCfg.sub.volumeDb, 0.001f)
-        assertEquals(11f, audioCfg.sub.gain32HzDb, 0.001f)
-        assertEquals(15f, audioCfg.sub.gain42HzDb, 0.001f)
-        assertEquals(8f, audioCfg.sub.gain52HzDb, 0.001f)
+        assertEquals(12f, audioCfg.sub.volumeDb, 0.001f)
+        assertEquals(13f, audioCfg.sub.gain32HzDb, 0.001f)
+        assertEquals(16f, audioCfg.sub.gain42HzDb, 0.001f)
+        assertEquals(10f, audioCfg.sub.gain52HzDb, 0.001f)
         assertTrue(audioCfg.sub.monoSubEnabled)
         assertTrue(audioCfg.treble.enabled)
         assertEquals(2f, audioCfg.treble.gainDb, 0.001f)
         assertEquals(ChannelMode.MONO, audioCfg.channel.mode)
         assertEquals(BuiltInPresets.DEEP_SUB_REVERB_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, PlayFiPlaybackController.audioFxConfig.value.reverb.algorithmId)
 
         // Video and Speaker stay on Flat unchanged; Video rejects audio-only preset
         vm.switchDestination(AudioFxDestination.VIDEO)
@@ -157,15 +161,16 @@ class DeepSubReverbPresetTest {
         assertEquals(BuiltInPresets.DEEP_SUB_REVERB_ID, restarted.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
         assertEquals(BuiltInPresets.DEEP_SUB_REVERB_ID, loadedAudio.selectedPresetId)
         assertEquals(-15f, loadedAudio.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f), loadedAudio.equalizer.bandsDb)
+        assertEquals(listOf(15f, 7f, 0f, 0f, 0f, 0f, 0f, 1f, 9f, 6f), loadedAudio.equalizer.bandsDb)
         assertTrue(loadedAudio.reverb.enabled)
-        assertEquals(18f, loadedAudio.reverb.volumePercent, 0.001f)
-        assertEquals(100f, loadedAudio.reverb.distancePercent, 0.001f)
-        assertEquals(100f, loadedAudio.reverb.spreadPercent, 0.001f)
-        assertEquals(8f, loadedAudio.sub.volumeDb, 0.001f)
-        assertEquals(11f, loadedAudio.sub.gain32HzDb, 0.001f)
-        assertEquals(15f, loadedAudio.sub.gain42HzDb, 0.001f)
-        assertEquals(8f, loadedAudio.sub.gain52HzDb, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, loadedAudio.reverb.algorithmId)
+        assertEquals(69f, loadedAudio.reverb.volumePercent, 0.001f)
+        assertEquals(10f, loadedAudio.reverb.distancePercent, 0.001f)
+        assertEquals(96f, loadedAudio.reverb.spreadPercent, 0.001f)
+        assertEquals(12f, loadedAudio.sub.volumeDb, 0.001f)
+        assertEquals(13f, loadedAudio.sub.gain32HzDb, 0.001f)
+        assertEquals(16f, loadedAudio.sub.gain42HzDb, 0.001f)
+        assertEquals(10f, loadedAudio.sub.gain52HzDb, 0.001f)
         assertTrue(loadedAudio.sub.monoSubEnabled)
         assertEquals(2f, loadedAudio.treble.gainDb, 0.001f)
         assertEquals(ChannelMode.MONO, loadedAudio.channel.mode)
@@ -186,10 +191,11 @@ class DeepSubReverbPresetTest {
             treble = preset.treble!!,
         )
 
-        // 1. Reverb processor generates real ambient wet tail after impulse
+        // 1. Reverb processor selects Cinematic Horizon and generates real ambient wet tail after impulse
         val reverbOnly = PlayFiSmoothReverbProcessor(sr).apply {
             applyState(cfg.reverb, masterEnabled = true)
         }
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, reverbOnly.getAlgorithmId())
         val impulseBlock = FloatArray(frames * 2)
         impulseBlock[0] = 0.6f
         impulseBlock[1] = 0.6f
@@ -299,27 +305,30 @@ class DeepSubReverbPresetTest {
         composeRule.onNodeWithTag("preset_deep_sub_reverb").performClick()
         composeRule.waitForIdle()
 
-        // 1. EQ values: -15, 15, 6, 0(x5), 1, 5, 10
+        // 1. EQ values: -15, 15, 7, 0(x5), 1, 9, 6
         composeRule.onNodeWithText("-15").assertIsDisplayed()
         composeRule.onNodeWithText("15").assertIsDisplayed()
-        composeRule.onNodeWithText("6").assertIsDisplayed()
+        composeRule.onNodeWithText("7").assertIsDisplayed()
         composeRule.onAllNodesWithText("0").assertCountEquals(5)
         composeRule.onNodeWithText("1").assertIsDisplayed()
-        composeRule.onNodeWithText("5").assertIsDisplayed()
-        composeRule.onNodeWithText("10").assertIsDisplayed()
+        composeRule.onNodeWithText("9").assertIsDisplayed()
+        composeRule.onNodeWithText("6").assertIsDisplayed()
 
-        // 2. Reverb: ON, 18%, 100%, 100%
+        // 2. Reverb: ON, Cinematic Horizon, 69%, 10%, 96%
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("18%").assertIsDisplayed()
-        composeRule.onAllNodesWithText("100%").assertCountEquals(2)
+        composeRule.onNodeWithText("Cinematic Horizon").assertIsDisplayed()
+        composeRule.onNodeWithText("69%").assertIsDisplayed()
+        composeRule.onNodeWithText("10%").assertIsDisplayed()
+        composeRule.onNodeWithText("96%").assertIsDisplayed()
 
-        // 3. Sub Bass: ON, +8 dB (Volume, 52 Hz), +11 dB (32 Hz), +15 dB (42 Hz), Mono Sub ON
+        // 3. Sub Bass: ON, +12 dB (Volume), +13 dB (32 Hz), +16 dB (42 Hz), +10 dB (52 Hz), Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("sub_toggle_switch").assertIsOn()
-        composeRule.onAllNodesWithText("+8 dB").assertCountEquals(2)
-        composeRule.onNodeWithText("+11 dB").assertIsDisplayed()
-        composeRule.onNodeWithText("+15 dB").assertIsDisplayed()
+        composeRule.onNodeWithText("+12 dB").assertIsDisplayed()
+        composeRule.onNodeWithText("+13 dB").assertIsDisplayed()
+        composeRule.onNodeWithText("+16 dB").assertIsDisplayed()
+        composeRule.onNodeWithText("+10 dB").assertIsDisplayed()
         composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOn()
 
         // 4. Treble: ON, +2 dB

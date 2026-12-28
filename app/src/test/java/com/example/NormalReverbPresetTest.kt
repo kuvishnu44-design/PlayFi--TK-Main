@@ -15,6 +15,7 @@ import com.example.audio.AudioFxRepository
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
+import com.example.audio.PlayFiReverbAlgorithm
 import com.example.model.EqPreset
 import com.example.model.SampleMediaCatalog
 import com.example.service.PlayFiPlaybackController
@@ -124,11 +125,12 @@ class NormalReverbPresetTest {
             cfg.equalizer.bandsDb,
         )
 
-        // 2. Reverb: ON, Volume 19%, Distance 49%, Spread 49%
+        // 2. Reverb: ON, Cathedral Air, Volume 72%, Distance 35%, Spread 79%
         assertTrue(preset.reverb!!.enabled)
-        assertEquals(19f, preset.reverb!!.volumePercent, 0.001f)
-        assertEquals(49f, preset.reverb!!.distancePercent, 0.001f)
-        assertEquals(49f, preset.reverb!!.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CATHEDRAL_AIR.id, preset.reverb!!.algorithmId)
+        assertEquals(72f, preset.reverb!!.volumePercent, 0.001f)
+        assertEquals(35f, preset.reverb!!.distancePercent, 0.001f)
+        assertEquals(79f, preset.reverb!!.spreadPercent, 0.001f)
 
         // 3. Sub Bass: OFF, Volume 0 dB, 32 Hz 0 dB, 42 Hz 0 dB, preserve defaults
         assertFalse(preset.sub!!.enabled)
@@ -291,9 +293,10 @@ class NormalReverbPresetTest {
         // Re-open Video -> still Normal + Reverb
         vm.openMedia(videoItem)
         assertEquals("normal_reverb", PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
-        assertEquals(19f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.01f)
-        assertEquals(49f, PlayFiPlaybackController.audioFxConfig.value.reverb.distancePercent, 0.01f)
-        assertEquals(49f, PlayFiPlaybackController.audioFxConfig.value.reverb.spreadPercent, 0.01f)
+        assertEquals(PlayFiReverbAlgorithm.CATHEDRAL_AIR.id, PlayFiPlaybackController.audioFxConfig.value.reverb.algorithmId)
+        assertEquals(72f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.01f)
+        assertEquals(35f, PlayFiPlaybackController.audioFxConfig.value.reverb.distancePercent, 0.01f)
+        assertEquals(79f, PlayFiPlaybackController.audioFxConfig.value.reverb.spreadPercent, 0.01f)
 
         // Change Video to Normal (reverb OFF), then switch back to Audio and select Normal + Reverb ->
         // selecting Normal + Reverb saves it for BOTH Audio and Video playback
@@ -372,9 +375,11 @@ class NormalReverbPresetTest {
         composeRule.onNodeWithText("3").assertIsDisplayed()
         composeRule.onNodeWithText("7").assertIsDisplayed()
 
-        // Reverb values match ON, 19%, 49%, 49%
+        // Reverb values match ON, Cathedral Air, 72%, 35%, 79%
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsDisplayed()
-        composeRule.onNodeWithText("19%").assertIsDisplayed()
-        composeRule.onAllNodesWithText("49%").assertCountEquals(2)
+        composeRule.onNodeWithText("Cathedral Air").assertIsDisplayed()
+        composeRule.onNodeWithText("72%").assertIsDisplayed()
+        composeRule.onNodeWithText("35%").assertIsDisplayed()
+        composeRule.onNodeWithText("79%").assertIsDisplayed()
     }
 }
