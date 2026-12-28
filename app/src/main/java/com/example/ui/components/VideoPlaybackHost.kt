@@ -451,6 +451,9 @@ private fun SharedRealVideoEngine(
     val liveHeadphonesConnected by PlayFiPlaybackController.headphonesConnected.collectAsStateWithLifecycle()
     val liveOutputRoute by PlayFiPlaybackController.activeOutputRoute.collectAsStateWithLifecycle()
     val outputRouteChangeSeq by PlayFiPlaybackController.outputRouteChangeSeq.collectAsStateWithLifecycle()
+    val initialRouteSeq = remember(realVideoUri) {
+        PlayFiPlaybackController.outputRouteChangeSeq.value
+    }
     val isScreenRecordingActive by PlayFiPlaybackController.isScreenRecordingActive.collectAsStateWithLifecycle()
     val initialIsDucked = remember(realVideoUri) {
         PlayFiPlaybackController.state.value.isDucked
@@ -1177,7 +1180,7 @@ private fun SharedRealVideoEngine(
         val audioPlayer = runtime.observedAudioPlayer
         val mp = runtime.observedMediaPlayer
         val preferredDevice = PlayFiPlaybackController.preferredOutputDeviceFor(liveOutputRoute)
-        val forceRecovery = outputRouteChangeSeq > 0L
+        val forceRecovery = outputRouteChangeSeq > initialRouteSeq
         if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
             if (liveOutputRoute != AudioOutputRoute.UNKNOWN) {
                 audioPlayer.onOutputRouteChanged(
@@ -1189,7 +1192,7 @@ private fun SharedRealVideoEngine(
                 audioPlayer.setHeadphonesConnected(liveHeadphonesConnected)
             }
         } else if (runtime.observedUsingFallbackFx && mp != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if ((forceRecovery || preferredDevice != null) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching {
                     val ok = mp.setPreferredDevice(preferredDevice)
                     if (!ok && preferredDevice != null) {

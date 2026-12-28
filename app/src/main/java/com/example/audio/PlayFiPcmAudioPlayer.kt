@@ -587,7 +587,8 @@ class PlayFiPcmAudioPlayer(
     ) {
         if (route == AudioOutputRoute.UNKNOWN && !forceRecovery) return
         val connected = route == AudioOutputRoute.WIRED_OR_USB
-        val routeChanged = route != AudioOutputRoute.UNKNOWN && preferredOutputRoute != route
+        val prevRoute = preferredOutputRoute
+        val routeChanged = route != AudioOutputRoute.UNKNOWN && prevRoute != route
         val deviceChanged = preferredSpeakerDevice?.id != preferredDevice?.id
         synchronized(lock) {
             if (released) return
@@ -596,7 +597,8 @@ class PlayFiPcmAudioPlayer(
                 headphonesConnected = connected
                 preferredSpeakerDevice = if (route == AudioOutputRoute.INBUILT_SPEAKER) preferredDevice else null
             }
-            if (routeChanged || deviceChanged || forceRecovery) {
+            val actualTransition = prevRoute != AudioOutputRoute.UNKNOWN && (routeChanged || deviceChanged)
+            if (actualTransition || forceRecovery) {
                 pendingRouteRecovery = true
                 routeRecoveryRecheckAtNs = System.nanoTime() + ROUTE_RECHECK_DELAY_NS
                 lock.notifyAll()
@@ -1141,7 +1143,6 @@ class PlayFiPcmAudioPlayer(
                 pendingSpeedUpdate = false
                 pendingDriftUpdate = false
                 runCatching { newTrack.setVolume(0f) }
-                applyPreferredDeviceToTrack(newTrack)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && targetSpeed != 1.0f) {
                     reusablePlaybackParams?.let { params ->

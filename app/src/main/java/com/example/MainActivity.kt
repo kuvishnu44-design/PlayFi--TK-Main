@@ -126,6 +126,11 @@ class MainActivity : ComponentActivity() {
     private var isActiveVideoPlaying: Boolean = false
     private var isAudioFxVisible: Boolean = false
     private var pipReceiverRegistered: Boolean = false
+    private var pipUpdateScheduled: Boolean = false
+    private val pipParamsUpdateRunnable = Runnable {
+        pipUpdateScheduled = false
+        applyPipParamsNow()
+    }
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -188,6 +193,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        pipUpdateScheduled = false
+        runCatching { window?.decorView?.removeCallbacks(pipParamsUpdateRunnable) }
         if (pipReceiverRegistered) {
             runCatching { unregisterReceiver(pipActionReceiver) }
             pipReceiverRegistered = false
@@ -371,13 +378,22 @@ class MainActivity : ComponentActivity() {
     private fun buildPipParams(): PictureInPictureParams {
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(computeSafePipAspectRatio(activeVideoWidthPx, activeVideoHeightPx))
-            .setActions(buildPipRemoteActions(isActiveVideoPlaying))
-        activeVideoSourceRect?.takeIf { !it.isEmpty && it.width() > 0 && it.height() > 0 }?.let { rect ->
-            builder.setSourceRectHint(rect)
+        runCatching {
+            val actions = buildPipRemoteActions(isActiveVideoPlaying)
+            if (actions.isNotEmpty()) {
+                builder.setActions(actions)
+            }
         }
+        activeVideoSourceRect
+            ?.takeIf { !it.isEmpty && it.left >= 0 && it.top >= 0 && it.width() > 0 && it.height() > 0 }
+            ?.let { rect ->
+                runCatching { builder.setSourceRectHint(rect) }
+            }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(shouldAutoEnterPip())
-            builder.setSeamlessResizeEnabled(true)
+            runCatching {
+                builder.setAutoEnterEnabled(shouldAutoEnterPip())
+                builder.setSeamlessResizeEnabled(true)
+            }
         }
         return builder.build()
     }
@@ -385,7 +401,18 @@ class MainActivity : ComponentActivity() {
     private fun updatePipParamsSafe() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        if (isDestroyed || isFinishing || pipUpdateScheduled) return
+        val decor = runCatching { window?.decorView }.getOrNull() ?: return
+        pipUpdateScheduled = true
+        decor.post(pipParamsUpdateRunnable)
+    }
+
+    private fun applyPipParamsNow() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
         if (isDestroyed || isFinishing) return
+        val decor = runCatching { window?.decorView }.getOrNull() ?: return
+        if (decor.windowToken == null) return
         runCatching {
             setPictureInPictureParams(buildPipParams())
         }
@@ -838,14 +865,23 @@ private fun PlayFiRoot(
 
             Box(
                 modifier = hostModifier.onGloballyPositioned { coords ->
-                    if (!state.isInPictureInPicture && videoDisplayMode != VideoStageDisplayMode.HIDDEN_AUDIO_ONLY) {
-                        val bounds = coords.boundsInWindow()
-                        val left = bounds.left.roundToInt()
-                        val top = bounds.top.roundToInt()
-                        val right = bounds.right.roundToInt()
-                        val bottom = bounds.bottom.roundToInt()
-                        if (right > left && bottom > top) {
-                            onVideoSourceRectChanged(Rect(left, top, right, bottom))
+                    if (coords.isAttached &&
+                        !state.isInPictureInPicture &&
+                        videoDisplayMode != VideoStageDisplayMode.HIDDEN_AUDIO_ONLY
+                    ) {
+                        val bounds = runCatching { coords.boundsInWindow() }.getOrNull() ?: return@onGloballyPositioned
+                        if (bounds.left.isFinite() &&
+                            bounds.top.isFinite() &&
+                            bounds.right.isFinite() &&
+                            bounds.bottom.isFinite()
+                        ) {
+                            val left = bounds.left.roundToInt().coerceAtLeast(0)
+                            val top = bounds.top.roundToInt().coerceAtLeast(0)
+                            val right = bounds.right.roundToInt()
+                            val bottom = bounds.bottom.roundToInt()
+                            if (right > left && bottom > top) {
+                                onVideoSourceRectChanged(Rect(left, top, right, bottom))
+                            }
                         }
                     }
                 },

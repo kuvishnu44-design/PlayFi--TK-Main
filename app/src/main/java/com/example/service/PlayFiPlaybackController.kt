@@ -708,22 +708,11 @@ object PlayFiPlaybackController {
     }
 
     internal fun preferredOutputDeviceFor(route: AudioOutputRoute): AudioDeviceInfo? {
-        if (route != AudioOutputRoute.INBUILT_SPEAKER) return null
-        return findBuiltinSpeakerDevice(audioManager)
-    }
-
-    private fun findBuiltinSpeakerDevice(am: AudioManager?): AudioDeviceInfo? {
-        if (am == null) return null
-        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return null
-        var safeSpeaker: AudioDeviceInfo? = null
-        for (device in outputs) {
-            when {
-                device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> return device
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> safeSpeaker = device
-            }
-        }
-        return safeSpeaker
+        // Return null so AudioTrack/MediaPlayer clears any stale wired/USB binding and lets
+        // Android route cleanly to the active default media output (built-in speaker after
+        // unplug, Bluetooth if connected, or emulator virtual audio sink). Pinning a raw
+        // TYPE_BUILTIN_SPEAKER AudioDeviceInfo can silently route audio to a dead sink.
+        return null
     }
 
     private fun dispatchRouteToLivePlayers(route: AudioOutputRoute, forceRecovery: Boolean) {
@@ -753,7 +742,7 @@ object PlayFiPlaybackController {
         forceRecovery: Boolean,
     ) {
         if (mp == null || !mediaPlayerPrepared) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if ((forceRecovery || preferredDevice != null) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching {
                 val ok = mp.setPreferredDevice(preferredDevice)
                 if (!ok && preferredDevice != null) {
@@ -798,7 +787,8 @@ object PlayFiPlaybackController {
         _activeOutputRoute.value = route
         _headphonesConnected.value = connected
         _inbuiltSpeakerActive.value = speakerActive
-        dispatchRouteToLivePlayers(route, forceRecovery = true)
+        val shouldForceRecovery = forceRouteRecovery || prevRoute != AudioOutputRoute.UNKNOWN
+        dispatchRouteToLivePlayers(route, forceRecovery = shouldForceRecovery)
         val ctx = appContext ?: return
         val hasVideoOverlay = _state.value.activeVideoOverlayId != null
         when (route) {
