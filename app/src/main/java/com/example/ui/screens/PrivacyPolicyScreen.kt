@@ -118,7 +118,7 @@ fun PrivacyPolicyScreen(
             PolicySection(
                 title = "5. Android Permissions Used",
                 paragraphs = listOf(
-                    "PlayFi declares only the permissions needed for local media playback and device protection:",
+                    "PlayFi declares only the permissions needed for local media playback:",
                 ),
                 bullets = listOf(
                     "READ_MEDIA_AUDIO & READ_MEDIA_VIDEO (Android 13+): discover and play local audio and video files.",
@@ -126,18 +126,10 @@ fun PrivacyPolicyScreen(
                     "FOREGROUND_SERVICE & FOREGROUND_SERVICE_MEDIA_PLAYBACK: continue audio playback reliably in the background with media controls.",
                     "POST_NOTIFICATIONS (Android 13+): show playback notification controls while audio plays in the background.",
                     "WAKE_LOCK: prevent audio dropouts when the device screen turns off.",
-                    "DETECT_SCREEN_RECORDING (Android 15+ normal permission; local virtual-display check on Android 10\u201314): detect active screen recording so PlayFi can mute its own playback output.",
                 ),
             ),
             PolicySection(
-                title = "6. Internal Audio Protection During Screen Recording",
-                paragraphs = listOf(
-                    "PlayFi sets android:allowAudioPlaybackCapture=\"false\" and ALLOW_CAPTURE_BY_NONE to prevent other apps and screen recorders from capturing its internal playback audio on Android 10 and newer.",
-                    "When active screen recording is detected, PlayFi locally mutes its own audio and video output without pausing playback and without disabling your microphone or other device audio.",
-                ),
-            ),
-            PolicySection(
-                title = "7. Backup & Data Sharing",
+                title = "6. Backup & Data Sharing",
                 paragraphs = listOf(
                     "${appInfo.brandName} does not sell, rent, or share your data with third parties. However, two standard Android platform behaviors may apply:",
                 ),
@@ -147,14 +139,14 @@ fun PrivacyPolicyScreen(
                 ),
             ),
             PolicySection(
-                title = "8. Your Controls & Data Deletion",
+                title = "7. Your Controls & Data Deletion",
                 bullets = listOf(
                     "You can revoke media or notification permissions at any time from Android System Settings.",
                     "You can permanently remove all locally stored playlists, presets, playback history, and settings by clearing PlayFi's app storage in Android Settings or uninstalling the app.",
                 ),
             ),
             PolicySection(
-                title = "9. Children's Privacy & Policy Updates",
+                title = "8. Children's Privacy & Policy Updates",
                 paragraphs = listOf(
                     "PlayFi does not knowingly collect personal information from children or adults.",
                     "We may update this Privacy Policy when new features or permissions are added. Any update will be reflected by the Last Updated date shown above and included in future app releases.",
@@ -356,7 +348,7 @@ fun PrivacyPolicyScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "10. Contact Us",
+                                text = "9. Contact Us",
                                 style = MaterialTheme.typography.titleSmall.copy(
                                     fontFamily = PlusJakartaSans,
                                     color = TextPrimary,

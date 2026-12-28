@@ -139,9 +139,20 @@ class AboutAndPrivacyPolicyTest {
         composeRule.onNodeWithText("allowBackup", substring = true)
             .performScrollTo()
             .assertIsDisplayed()
+        composeRule.onNodeWithText("9. Contact Us", substring = true)
+            .performScrollTo()
+            .assertIsDisplayed()
         composeRule.onNodeWithTag("privacy_policy_contact_email_button")
             .performScrollTo()
             .assertIsDisplayed()
+
+        // Ensure internal screen-recording security details are not disclosed publicly
+        composeRule.onNodeWithText("DETECT_SCREEN_RECORDING", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("allowAudioPlaybackCapture", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("ALLOW_CAPTURE_BY_NONE", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("screen recording", substring = true, ignoreCase = true).assertDoesNotExist()
+        composeRule.onNodeWithText("virtual-display", substring = true, ignoreCase = true).assertDoesNotExist()
+        composeRule.onNodeWithText("mutes its own", substring = true, ignoreCase = true).assertDoesNotExist()
 
         composeRule.onNodeWithTag("privacy_policy_back_button").performClick()
         assertEquals(1, backClicks)
