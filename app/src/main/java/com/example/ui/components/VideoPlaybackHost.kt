@@ -815,11 +815,14 @@ private fun SharedRealVideoEngine(
         }
     }
 
-    // Ensure GL renderer resumes whenever entering Floating or PiP display modes
+    // Suppress GL shader/swap work while hidden behind AudioFxScreen (draining SurfaceTexture so MediaCodec never stalls)
     LaunchedEffect(displayMode, runtime.textureViewRef) {
-        if (displayMode != VideoStageDisplayMode.HIDDEN_AUDIO_ONLY) {
-            runtime.textureViewRef?.onResume()
-            runtime.textureViewRef?.requestRender()
+        val tv = runtime.textureViewRef ?: return@LaunchedEffect
+        val isHidden = displayMode == VideoStageDisplayMode.HIDDEN_AUDIO_ONLY
+        tv.setRenderSuppressed(isHidden)
+        if (!isHidden) {
+            tv.onResume()
+            tv.requestRender()
         }
     }
 
@@ -1569,6 +1572,8 @@ private fun SharedRealVideoEngine(
                     },
                 ).also { tv ->
                     runtime.textureViewRef = tv
+                    tv.isOpaque = displayMode != VideoStageDisplayMode.FLOATING
+                    tv.setRenderSuppressed(displayMode == VideoStageDisplayMode.HIDDEN_AUDIO_ONLY)
                     tv.updateRenderParams(
                         colorAdjust = colorAdjust,
                         videoSizeMode = videoSizeMode,
@@ -1578,6 +1583,11 @@ private fun SharedRealVideoEngine(
                 }
             },
             update = { tv ->
+                val wantOpaque = displayMode != VideoStageDisplayMode.FLOATING
+                if (tv.isOpaque != wantOpaque) {
+                    tv.isOpaque = wantOpaque
+                }
+                tv.setRenderSuppressed(displayMode == VideoStageDisplayMode.HIDDEN_AUDIO_ONLY)
                 tv.updateRenderParams(
                     colorAdjust = colorAdjust,
                     videoSizeMode = videoSizeMode,

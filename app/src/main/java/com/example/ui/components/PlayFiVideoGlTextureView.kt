@@ -70,6 +70,9 @@ class PlayFiVideoGlTextureView(
     @Volatile
     private var paused: Boolean = false
 
+    @Volatile
+    private var renderSuppressed: Boolean = false
+
     private var activeContainerW: Int = 0
     private var activeContainerH: Int = 0
 
@@ -117,10 +120,21 @@ class PlayFiVideoGlTextureView(
         renderThread?.setPaused(true)
     }
 
+    fun setRenderSuppressed(suppressed: Boolean) {
+        if (renderSuppressed == suppressed) return
+        renderSuppressed = suppressed
+        renderThread?.setSuppressed(suppressed)
+        if (!suppressed) {
+            requestRender()
+        }
+    }
+
     fun onResume() {
         paused = false
         renderThread?.setPaused(false)
-        requestRender()
+        if (!renderSuppressed) {
+            requestRender()
+        }
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -165,6 +179,7 @@ class PlayFiVideoGlTextureView(
             initialWidth = width,
             initialHeight = height,
             initiallyPaused = paused,
+            initiallySuppressed = renderSuppressed,
         )
         renderThread = thread
         thread.start()
@@ -226,6 +241,7 @@ class PlayFiVideoGlTextureView(
         initialWidth: Int,
         initialHeight: Int,
         initiallyPaused: Boolean,
+        initiallySuppressed: Boolean,
     ) : Thread("PlayFi-GlTexture") {
 
         private var width = initialWidth.coerceAtLeast(1)
@@ -233,6 +249,7 @@ class PlayFiVideoGlTextureView(
         private var sizeDirty = true
         private var renderDirty = true
         private var threadPaused = initiallyPaused
+        private var threadSuppressed = initiallySuppressed
         private var shouldQuit = false
 
         private var egl: EGL10? = null
@@ -277,6 +294,16 @@ class PlayFiVideoGlTextureView(
             }
         }
 
+        fun setSuppressed(suppressed: Boolean) {
+            synchronized(lock) {
+                threadSuppressed = suppressed
+                if (!suppressed) {
+                    renderDirty = true
+                }
+                lock.notifyAll()
+            }
+        }
+
         fun requestStop() {
             synchronized(lock) {
                 shouldQuit = true
@@ -304,6 +331,7 @@ class PlayFiVideoGlTextureView(
 
                 while (true) {
                     var doSize = false
+                    var suppressedNow = false
                     var curW = 1
                     var curH = 1
                     synchronized(lock) {
@@ -315,11 +343,21 @@ class PlayFiVideoGlTextureView(
                             }
                         }
                         if (shouldQuit) break
-                        doSize = sizeDirty
-                        sizeDirty = false
+                        suppressedNow = threadSuppressed
+                        if (!suppressedNow) {
+                            doSize = sizeDirty
+                            sizeDirty = false
+                        }
                         curW = width
                         curH = height
                         renderDirty = false
+                    }
+
+                    if (suppressedNow) {
+                        // Drain SurfaceTexture without GL shader draws or eglSwapBuffers so MediaCodec never stalls
+                        // while AudioFxScreen covers the video surface.
+                        renderer.drainPendingFrameOnly()
+                        continue
                     }
 
                     if (doSize) {

@@ -1135,25 +1135,32 @@ class PlayFiPcmAudioPlayer(
                     max(minBuf * 8, sr * 6)
                 }
 
-                val builder = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        PlayFiScreenRecordingGuard.applyNoCapturePolicy(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
-                        ).build(),
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sr)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .build(),
-                    )
-                    .setBufferSizeInBytes(targetBuf)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
+                val fallbackBuf = max(minBuf * 4, sr * 2).coerceAtMost(targetBuf)
+                val audioAttrs = PlayFiScreenRecordingGuard.applyNoCapturePolicy(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
+                ).build()
+                val audioFormat = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sr)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
 
-                val newTrack = builder.build()
+                fun tryCreate(bufBytes: Int): AudioTrack = AudioTrack.Builder()
+                    .setAudioAttributes(audioAttrs)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(bufBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                var chosenBuf = targetBuf
+                var newTrack = tryCreate(chosenBuf)
+                if (newTrack.state != AudioTrack.STATE_INITIALIZED && fallbackBuf < targetBuf) {
+                    runCatching { newTrack.release() }
+                    chosenBuf = fallbackBuf
+                    newTrack = tryCreate(chosenBuf)
+                }
                 if (newTrack.state != AudioTrack.STATE_INITIALIZED) {
                     val state = newTrack.state
                     runCatching { newTrack.release() }
@@ -1177,7 +1184,7 @@ class PlayFiPcmAudioPlayer(
                         }
                     }
                 }
-                return newTrack to targetBuf
+                return newTrack to chosenBuf
             }
 
             fun initTrackAndProcessor(sr: Int): AudioTrack {

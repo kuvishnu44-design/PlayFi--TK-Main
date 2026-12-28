@@ -238,7 +238,8 @@ class PlayFiSessionAudioFx {
     private fun applyDynamicsOrEq(config: AudioFxConfig, masterOn: Boolean) {
         val dp = dynamicsProcessing
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dp != null) {
-            runCatching {
+            var dpFailed = false
+            try {
                 if (lastDpEnabled != masterOn) {
                     dp.enabled = masterOn
                     lastDpEnabled = masterOn
@@ -368,8 +369,31 @@ class PlayFiSessionAudioFx {
                     dp.setLimiterAllChannelsTo(limiter)
                     lastDpLimiterConfigured = true
                 }
+            } catch (_: Throwable) {
+                dpFailed = true
             }
-            return
+            if (!dpFailed) return
+            // Disable & release broken DynamicsProcessing instance so fallback session audio stays audible.
+            runCatching { dp.enabled = false }
+            runCatching { dp.release() }
+            dynamicsProcessing = null
+            lastDpEnabled = null
+            lastDpInputGainDb = Float.NaN
+            lastDpPreEqEnabled = null
+            lastDpPreEqBands = null
+            lastDpPostSubActive = null
+            lastDpPostSubVolDb = Float.NaN
+            lastDpPostSub32Db = Float.NaN
+            lastDpPostSub42Db = Float.NaN
+            lastDpPostSub52Db = Float.NaN
+            lastDpPostTrebleActive = null
+            lastDpPostTrebleDb = Float.NaN
+            lastDpLimiterConfigured = false
+            if (legacyEqualizer == null && attachedSessionId > 0) {
+                legacyEqualizer = runCatching {
+                    Equalizer(0, attachedSessionId).apply { enabled = masterOn }
+                }.getOrNull()
+            }
         }
 
         // Legacy Equalizer fallback (API 24–27 or devices without DynamicsProcessing)

@@ -438,7 +438,7 @@ internal class PlayFiVideoGlRenderer(
         GLES20.glViewport(0, 0, viewWidth, viewHeight)
     }
 
-    override fun onDrawFrame(gl: GL10?) {
+    internal fun drainPendingFrameOnly() {
         val st = synchronized(surfaceLock) { surfaceTexture } ?: return
         if (frameAvailable.compareAndSet(true, false)) {
             runCatching {
@@ -451,6 +451,10 @@ internal class PlayFiVideoGlRenderer(
                 }
             }
         }
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        drainPendingFrameOnly()
 
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         if (!hasReceivedFrame || programId == 0 || oesTextureId == 0) {
