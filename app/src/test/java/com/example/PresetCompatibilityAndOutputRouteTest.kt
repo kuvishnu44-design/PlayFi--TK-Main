@@ -49,7 +49,10 @@ class PresetCompatibilityAndOutputRouteTest {
         val speakerIds = BuiltInPresets.presetsFor(AudioFxDestination.SPEAKER).map { it.id }.toSet()
 
         // Speaker list contains ONLY Inbuilt Speaker presets
-        assertEquals(setOf(BuiltInPresets.MONO_SPEAKER_ID), speakerIds)
+        assertEquals(
+            setOf(BuiltInPresets.MONO_SPEAKER_ID, BuiltInPresets.MONO_SPEAKER_REVERB_ID),
+            speakerIds,
+        )
         assertTrue(audioIds.intersect(speakerIds).isEmpty())
         assertTrue(videoIds.intersect(speakerIds).isEmpty())
 
@@ -139,58 +142,116 @@ class PresetCompatibilityAndOutputRouteTest {
     }
 
     @Test
-    fun customPresetsPersistExactPlaybackCategoryAndValuesAndPreventMixing() {
+    fun allSevenDestinationCombinationsPersistAndFilterByPlaybackTypeAndRoute() {
         val vm = PlayFiViewModel(app)
 
-        // Save Audio-only custom preset
+        // 1. Audio only
         vm.updateEqGain(-4f)
         vm.updateEqBand(0, 11f)
         vm.toggleSubEnabled()
         vm.updateSubVolume(9f)
         vm.selectChannelMode(ChannelMode.MONO)
-        vm.saveAudioFxPreset("Bass Club", setOf(AudioFxDestination.AUDIO), saveAsDefault = false)
+        vm.saveAudioFxPreset("Combo A", setOf(AudioFxDestination.AUDIO), saveAsDefault = false)
 
-        // Save Video-only custom preset
+        // 2. Video only
         vm.switchDestination(AudioFxDestination.VIDEO)
         vm.updateEqGain(1f)
-        vm.saveAudioFxPreset("Cinema Night", setOf(AudioFxDestination.VIDEO), saveAsDefault = false)
+        vm.saveAudioFxPreset("Combo V", setOf(AudioFxDestination.VIDEO), saveAsDefault = false)
 
-        // Save Audio & Video custom preset
-        vm.saveAudioFxPreset("Balanced All", setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO), saveAsDefault = false)
+        // 3. Audio & Video
+        vm.saveAudioFxPreset("Combo AV", setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO), saveAsDefault = false)
 
-        // Save Inbuilt Speaker custom preset
+        // 4. Audio & Inbuilt Speaker
+        vm.saveAudioFxPreset("Combo AS", setOf(AudioFxDestination.AUDIO, AudioFxDestination.SPEAKER), saveAsDefault = false)
+
+        // 5. Video & Inbuilt Speaker
+        vm.saveAudioFxPreset("Combo VS", setOf(AudioFxDestination.VIDEO, AudioFxDestination.SPEAKER), saveAsDefault = false)
+
+        // 6. Audio & Video & Inbuilt Speaker
+        vm.saveAudioFxPreset(
+            "Combo AVS",
+            setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO, AudioFxDestination.SPEAKER),
+            saveAsDefault = false,
+        )
+
+        // 7. Inbuilt Speaker only
         vm.switchDestination(AudioFxDestination.SPEAKER)
         vm.updateEqGain(-2f)
-        vm.saveAudioFxPreset("Desk Speaker", setOf(AudioFxDestination.SPEAKER), saveAsDefault = false)
+        vm.saveAudioFxPreset("Combo S", setOf(AudioFxDestination.SPEAKER), saveAsDefault = false)
 
-        // Mixing regular and Speaker in a single save is rejected
-        vm.saveAudioFxPreset("Bad Mix", setOf(AudioFxDestination.AUDIO, AudioFxDestination.SPEAKER), saveAsDefault = false)
-        assertEquals(4, vm.uiState.value.customPresets.size)
+        assertEquals(7, vm.uiState.value.customPresets.size)
 
-        // Reload from fresh ViewModel & verify categories and exact DSP values persisted
+        // Reload from fresh ViewModel & verify all 7 categories and exact DSP values persisted
         val restarted = PlayFiViewModel(app)
         val byName = restarted.uiState.value.customPresets.associateBy { it.name }
-        assertEquals(AudioFxPlaybackCategory.AUDIO_ONLY, byName["Bass Club"]!!.playbackCategory)
-        assertEquals(-4f, byName["Bass Club"]!!.gainDb, 0.001f)
-        assertEquals(11f, byName["Bass Club"]!!.bandsDb[0], 0.001f)
-        assertEquals(9f, byName["Bass Club"]!!.sub!!.volumeDb, 0.001f)
-        assertEquals(ChannelMode.MONO, byName["Bass Club"]!!.channel!!.mode)
+        assertEquals(AudioFxPlaybackCategory.AUDIO_ONLY, byName["Combo A"]!!.playbackCategory)
+        assertEquals(-4f, byName["Combo A"]!!.gainDb, 0.001f)
+        assertEquals(11f, byName["Combo A"]!!.bandsDb[0], 0.001f)
+        assertEquals(9f, byName["Combo A"]!!.sub!!.volumeDb, 0.001f)
+        assertEquals(ChannelMode.MONO, byName["Combo A"]!!.channel!!.mode)
 
-        assertEquals(AudioFxPlaybackCategory.VIDEO_ONLY, byName["Cinema Night"]!!.playbackCategory)
-        assertEquals(AudioFxPlaybackCategory.AUDIO_AND_VIDEO, byName["Balanced All"]!!.playbackCategory)
-        assertEquals(AudioFxPlaybackCategory.INBUILT_SPEAKER, byName["Desk Speaker"]!!.playbackCategory)
+        assertEquals(AudioFxPlaybackCategory.VIDEO_ONLY, byName["Combo V"]!!.playbackCategory)
+        assertEquals(AudioFxPlaybackCategory.AUDIO_AND_VIDEO, byName["Combo AV"]!!.playbackCategory)
+        assertEquals(AudioFxPlaybackCategory.AUDIO_AND_SPEAKER, byName["Combo AS"]!!.playbackCategory)
+        assertEquals(AudioFxPlaybackCategory.VIDEO_AND_SPEAKER, byName["Combo VS"]!!.playbackCategory)
+        assertEquals(AudioFxPlaybackCategory.ALL_DESTINATIONS, byName["Combo AVS"]!!.playbackCategory)
+        assertEquals(AudioFxPlaybackCategory.INBUILT_SPEAKER, byName["Combo S"]!!.playbackCategory)
 
-        // Verify visible presets for each destination strictly respect categories
-        restarted.switchDestination(AudioFxDestination.AUDIO)
-        val audioCustomNames = restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet()
-        assertEquals(setOf("Bass Club", "Balanced All"), audioCustomNames)
+        // Verify Audio + Wired/USB route shows A, AV, AS, AVS only
+        val audioItem = SampleMediaCatalog.items.first { it.id == "aud_ocean_breeze" }
+        val videoItem = SampleMediaCatalog.items.first { it.id == "vid_alpine_village" }
 
-        restarted.switchDestination(AudioFxDestination.VIDEO)
-        val videoCustomNames = restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet()
-        assertEquals(setOf("Cinema Night", "Balanced All"), videoCustomNames)
+        PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.WIRED_OR_USB)
+        shadowOf(Looper.getMainLooper()).idle()
+        restarted.openMedia(audioItem)
+        assertEquals(
+            setOf("Combo A", "Combo AV", "Combo AS", "Combo AVS"),
+            restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet(),
+        )
 
-        restarted.switchDestination(AudioFxDestination.SPEAKER)
-        val speakerCustomNames = restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet()
-        assertEquals(setOf("Desk Speaker"), speakerCustomNames)
+        // Verify Video + Wired/USB route shows V, AV, VS, AVS only
+        restarted.openMedia(videoItem)
+        assertEquals(
+            setOf("Combo V", "Combo AV", "Combo VS", "Combo AVS"),
+            restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet(),
+        )
+        // Save wired/USB video preset so we verify it is preserved when switching to built-in speaker
+        restarted.selectPreset(byName["Combo V"]!!)
+        assertEquals(byName["Combo V"]!!.id, restarted.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+
+        // Verify Video + Inbuilt Speaker route shows VS, AVS, S (not A, V, AV, AS)
+        PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.INBUILT_SPEAKER)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(
+            setOf("Combo VS", "Combo AVS", "Combo S"),
+            restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet(),
+        )
+        assertTrue(restarted.uiState.value.visiblePresets.any { it.id == BuiltInPresets.MONO_SPEAKER_ID })
+
+        // Applying Video & Inbuilt Speaker preset during Video on built-in speaker updates live Speaker DSP
+        // WITHOUT overwriting the saved wired/USB Video config.
+        restarted.selectPreset(byName["Combo VS"]!!)
+        assertEquals(byName["Combo VS"]!!.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(byName["Combo VS"]!!.id, restarted.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals(byName["Combo V"]!!.id, restarted.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+
+        // Rejects Audio & Inbuilt Speaker preset during Video on built-in speaker
+        restarted.selectPreset(byName["Combo AS"]!!)
+        assertEquals(byName["Combo VS"]!!.id, restarted.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertEquals("\"Combo AS\" is for audio playback and inbuilt speaker only", restarted.uiState.value.statusMessage)
+
+        // Verify Audio + Inbuilt Speaker route shows AS, AVS, S (not A, V, AV, VS)
+        restarted.closeVideoOverlay()
+        assertEquals(AudioFxDestination.SPEAKER, restarted.uiState.value.activeAudioFxDestination)
+        assertEquals(
+            setOf("Combo AS", "Combo AVS", "Combo S"),
+            restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet(),
+        )
+
+        // Switching back to Wired/USB during Video restores saved Combo V intact
+        restarted.openMedia(videoItem)
+        PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.WIRED_OR_USB)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(byName["Combo V"]!!.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
     }
 }

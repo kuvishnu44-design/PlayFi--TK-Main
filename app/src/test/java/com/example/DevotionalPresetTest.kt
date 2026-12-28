@@ -64,7 +64,7 @@ class DevotionalPresetTest {
     @Test
     fun devotionalMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(18, list.size)
+        assertEquals(19, list.size)
         assertEquals("devotional", list[13].id)
         assertEquals("Devotional", list[13].name)
 

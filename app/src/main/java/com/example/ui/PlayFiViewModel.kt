@@ -1067,13 +1067,18 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     fun selectPreset(preset: AudioFxPreset) {
         val state = _uiState.value
         val activeDest = state.activeAudioFxDestination
-        val reason = preset.incompatibilityReason(activeDest, state.activeOutputRoute)
+        val isVideoPlayback = state.activeVideoOverlayId != null
+        val reason = preset.incompatibilityReason(activeDest, state.activeOutputRoute, isVideoPlayback)
         if (reason != null) {
             _uiState.update { it.copy(statusMessage = reason) }
             return
         }
         val targets: List<AudioFxDestination> = when {
-            preset.saveForAudioAndVideo && !preset.isSpeakerPreset ->
+            activeDest == AudioFxDestination.VIDEO &&
+                state.activeOutputRoute == AudioOutputRoute.INBUILT_SPEAKER &&
+                AudioFxDestination.SPEAKER in preset.compatibleDestinations ->
+                listOf(AudioFxDestination.SPEAKER)
+            preset.compatibleDestinations == setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO) ->
                 listOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO)
             else -> listOf(activeDest)
         }
@@ -1106,9 +1111,18 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
             )
             PlayFiPlaybackController.updateDestinationConfig(dest, cfg)
         }
-        val activeUpdated = updatedMap[activeDest]
-        if (activeUpdated != null) {
-            PlayFiPlaybackController.applyAudioFxConfig(activeDest, activeUpdated)
+        val isVideoOnSpeaker = activeDest == AudioFxDestination.VIDEO &&
+            state.activeOutputRoute == AudioOutputRoute.INBUILT_SPEAKER &&
+            AudioFxDestination.SPEAKER in updatedMap
+        if (isVideoOnSpeaker) {
+            val preservedVideoCfg = state.destinationConfigs[AudioFxDestination.VIDEO]
+                ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO)
+            PlayFiPlaybackController.applyAudioFxConfig(AudioFxDestination.VIDEO, preservedVideoCfg)
+        } else {
+            val activeUpdated = updatedMap[activeDest]
+            if (activeUpdated != null) {
+                PlayFiPlaybackController.applyAudioFxConfig(activeDest, activeUpdated)
+            }
         }
         _uiState.update { cur ->
             cur.copy(
@@ -1311,14 +1325,6 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         val name = rawName.trim()
         val currentState = _uiState.value
         val targets = destinations.ifEmpty { setOf(currentState.activeAudioFxDestination) }
-        val mixesSpeakerWithRegular = AudioFxDestination.SPEAKER in targets &&
-            (AudioFxDestination.AUDIO in targets || AudioFxDestination.VIDEO in targets)
-        if (mixesSpeakerWithRegular) {
-            _uiState.update {
-                it.copy(statusMessage = "Cannot mix regular and Inbuilt Speaker presets")
-            }
-            return
-        }
         if (saveAsDefault && targets.size > 1) {
             _uiState.update {
                 it.copy(statusMessage = "Save as default applies to one destination at a time")
@@ -1344,6 +1350,9 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                     "${baseId}_$suffix"
                 }
             }
+            val supportsAudio = AudioFxDestination.AUDIO in targets
+            val supportsVideo = AudioFxDestination.VIDEO in targets
+            val supportsSpeaker = AudioFxDestination.SPEAKER in targets
             val speakerOnly = targets == setOf(AudioFxDestination.SPEAKER)
             val audioOnly = targets == setOf(AudioFxDestination.AUDIO)
             val videoOnly = targets == setOf(AudioFxDestination.VIDEO)
@@ -1356,11 +1365,11 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 audioOnly = audioOnly,
                 videoOnly = videoOnly,
                 speakerOnly = speakerOnly,
-                supportsAudio = !speakerOnly && !videoOnly,
-                supportsVideo = !speakerOnly && !audioOnly,
-                supportsSpeaker = speakerOnly,
-                saveForAudioAndVideo = !speakerOnly && !audioOnly && !videoOnly,
-                saveForAllDestinations = false,
+                supportsAudio = supportsAudio,
+                supportsVideo = supportsVideo,
+                supportsSpeaker = supportsSpeaker,
+                saveForAudioAndVideo = supportsAudio && supportsVideo,
+                saveForAllDestinations = supportsAudio && supportsVideo && supportsSpeaker,
                 saveAsDefaultForAllDestinations = false,
                 showCompatibilityIcons = true,
                 reverb = curCfg.reverb,
@@ -1527,6 +1536,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
             val updatedConfig = normalizePresetIdForDestination(
                 state.activeAudioFxDestination,
                 state.audioFxConfig.copy(selectedPresetId = presetId),
+                updatedList,
             )
             commitConfigForDestination(state.activeAudioFxDestination, updatedConfig, saveAsDefault = false)
             PlayFiPlaybackController.applyAudioFxConfig(state.activeAudioFxDestination, updatedConfig)

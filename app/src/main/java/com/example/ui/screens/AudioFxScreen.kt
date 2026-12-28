@@ -1507,12 +1507,8 @@ fun AudioFxSaveDialog(
     }
     var selectedDestinations by remember(activeDestination, selectedPresetId, activePreset) {
         mutableStateOf(
-            when {
-                activePreset?.isSpeakerPreset == true -> setOf(AudioFxDestination.SPEAKER)
-                activePreset?.videoOnly == true -> setOf(AudioFxDestination.VIDEO)
-                activePreset?.saveForAudioAndVideo == true -> setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO)
-                else -> setOf(activeDestination)
-            },
+            activePreset?.compatibleDestinations?.takeIf { it.isNotEmpty() }
+                ?: setOf(activeDestination),
         )
     }
     fun toggleDestinationSelection(dest: AudioFxDestination, checked: Boolean) {
@@ -1521,11 +1517,8 @@ fun AudioFxSaveDialog(
         } else if (saveAsDefault) {
             // Save as default applies strictly to one destination at a time.
             setOf(dest)
-        } else if (dest == AudioFxDestination.SPEAKER) {
-            // Never mix Inbuilt Speaker presets with regular Audio/Video presets.
-            setOf(AudioFxDestination.SPEAKER)
         } else {
-            (selectedDestinations - AudioFxDestination.SPEAKER) + dest
+            selectedDestinations + dest
         }
     }
     var renameTarget by remember { mutableStateOf<AudioFxPreset?>(null) }
@@ -1601,6 +1594,30 @@ fun AudioFxSaveDialog(
                         }
                     }
                 }
+
+                val selectedComboLabel = remember(selectedDestinations) {
+                    val hasA = AudioFxDestination.AUDIO in selectedDestinations
+                    val hasV = AudioFxDestination.VIDEO in selectedDestinations
+                    val hasS = AudioFxDestination.SPEAKER in selectedDestinations
+                    when {
+                        hasA && hasV && hasS -> "Audio & Video & Inbuilt Speaker"
+                        hasA && hasV -> "Audio & Video"
+                        hasA && hasS -> "Audio & Inbuilt Speaker"
+                        hasV && hasS -> "Video & Inbuilt Speaker"
+                        hasA -> "Audio only"
+                        hasV -> "Video only"
+                        hasS -> "Inbuilt Speaker only"
+                        else -> "Select at least one destination"
+                    }
+                }
+                Text(
+                    text = "Compatibility: $selectedComboLabel",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = if (selectedDestinations.isNotEmpty()) PlayFiBlue else TextSecondary,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    modifier = Modifier.testTag("save_dialog_compatibility_summary"),
+                )
 
                 // "Save as default" option applies strictly to a single destination at a time
                 Surface(

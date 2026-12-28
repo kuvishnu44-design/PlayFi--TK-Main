@@ -109,7 +109,7 @@ class AudioFxSaveAsDefaultTest {
         assertFalse(repo.hasCustomDefault(AudioFxDestination.AUDIO))
         assertFalse(repo.hasCustomDefault(AudioFxDestination.VIDEO))
         assertFalse(repo.hasCustomDefault(AudioFxDestination.SPEAKER))
-        assertEquals("Cannot mix regular and Inbuilt Speaker presets", vm.uiState.value.statusMessage)
+        assertEquals("Save as default applies to one destination at a time", vm.uiState.value.statusMessage)
 
         vm.saveAudioFxPreset(
             rawName = "",

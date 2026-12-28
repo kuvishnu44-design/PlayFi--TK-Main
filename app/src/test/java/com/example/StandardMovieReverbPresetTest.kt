@@ -86,7 +86,7 @@ class StandardMovieReverbPresetTest {
     @Test
     fun standardMovieReverbMatchesExactParametersAndStaysSeparateFromStandardMovie() {
         val list = BuiltInPresets.list
-        assertEquals(18, list.size)
+        assertEquals(19, list.size)
         assertEquals("standard_movie", list[16].id)
         assertEquals("standard_movie_reverb", list[17].id)
         assertEquals("Standard Movie + Reverb", list[17].name)

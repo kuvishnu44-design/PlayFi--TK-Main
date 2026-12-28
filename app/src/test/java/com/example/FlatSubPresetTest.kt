@@ -62,7 +62,7 @@ class FlatSubPresetTest {
     @Test
     fun flatSubIsPlacedImmediatelyAfterFlatWithExactSettingsAndCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(18, list.size)
+        assertEquals(19, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("normal_reverb", list[1].id)
         assertEquals("flat", list[2].id)

@@ -144,12 +144,39 @@ class AudioFxRepository(context: Context) {
                     val bands = List(EqualizerState.BAND_COUNT) { idx ->
                         bandsJson.optDouble(idx, 0.0).toFloat().coerceIn(-20f, 20f)
                     }
-                    val speakerOnly = obj.optBoolean("speakerOnly", false)
-                    val audioOnly = !speakerOnly && obj.optBoolean("audioOnly", false)
-                    val videoOnly = !speakerOnly && !audioOnly && obj.optBoolean("videoOnly", false)
-                    val supportsAudio = !speakerOnly && !videoOnly
-                    val supportsVideo = !speakerOnly && !audioOnly
-                    val supportsSpeaker = speakerOnly
+                    val hasIndependentFlags = obj.has("supportsAudio") ||
+                        obj.has("supportsVideo") ||
+                        obj.has("supportsSpeaker")
+                    val rawSupportsAudio: Boolean
+                    val rawSupportsVideo: Boolean
+                    val rawSupportsSpeaker: Boolean
+                    if (hasIndependentFlags) {
+                        rawSupportsAudio = obj.optBoolean("supportsAudio", false)
+                        rawSupportsVideo = obj.optBoolean("supportsVideo", false)
+                        rawSupportsSpeaker = obj.optBoolean("supportsSpeaker", false)
+                    } else {
+                        val legacySpeakerOnly = obj.optBoolean("speakerOnly", false)
+                        val legacyAudioOnly = !legacySpeakerOnly && obj.optBoolean("audioOnly", false)
+                        val legacyVideoOnly = !legacySpeakerOnly && !legacyAudioOnly && obj.optBoolean("videoOnly", false)
+                        rawSupportsAudio = !legacySpeakerOnly && !legacyVideoOnly
+                        rawSupportsVideo = !legacySpeakerOnly && !legacyAudioOnly
+                        rawSupportsSpeaker = legacySpeakerOnly
+                    }
+                    val supportsAudio: Boolean
+                    val supportsVideo: Boolean
+                    val supportsSpeaker: Boolean
+                    if (!rawSupportsAudio && !rawSupportsVideo && !rawSupportsSpeaker) {
+                        supportsAudio = true
+                        supportsVideo = true
+                        supportsSpeaker = false
+                    } else {
+                        supportsAudio = rawSupportsAudio
+                        supportsVideo = rawSupportsVideo
+                        supportsSpeaker = rawSupportsSpeaker
+                    }
+                    val audioOnly = supportsAudio && !supportsVideo && !supportsSpeaker
+                    val videoOnly = !supportsAudio && supportsVideo && !supportsSpeaker
+                    val speakerOnly = !supportsAudio && !supportsVideo && supportsSpeaker
                     add(
                         AudioFxPreset(
                             id = obj.getString("id"),
@@ -163,8 +190,8 @@ class AudioFxRepository(context: Context) {
                             supportsAudio = supportsAudio,
                             supportsVideo = supportsVideo,
                             supportsSpeaker = supportsSpeaker,
-                            saveForAudioAndVideo = !speakerOnly && !audioOnly && !videoOnly,
-                            saveForAllDestinations = false,
+                            saveForAudioAndVideo = supportsAudio && supportsVideo,
+                            saveForAllDestinations = supportsAudio && supportsVideo && supportsSpeaker,
                             saveAsDefaultForAllDestinations = false,
                             showCompatibilityIcons = obj.optBoolean("showCompatibilityIcons", true),
                             reverb = obj.optJSONObject("reverb")?.let(::decodeReverb),
@@ -185,18 +212,24 @@ class AudioFxRepository(context: Context) {
         val arr = JSONArray()
         presets.filter { it.isCustom }.forEach { preset ->
             val obj = JSONObject()
+            val dests = preset.compatibleDestinations
+            val hasA = AudioFxDestination.AUDIO in dests
+            val hasV = AudioFxDestination.VIDEO in dests
+            val hasS = AudioFxDestination.SPEAKER in dests
             obj.put("id", preset.id)
             obj.put("name", preset.name)
             obj.put("gainDb", preset.gainDb.toDouble())
             val bandsJson = JSONArray()
             preset.bandsDb.forEach { bandsJson.put(it.toDouble()) }
             obj.put("bands", bandsJson)
-            if (preset.speakerOnly) {
-                obj.put("speakerOnly", true)
-            } else {
-                if (preset.audioOnly) obj.put("audioOnly", true)
-                if (preset.videoOnly) obj.put("videoOnly", true)
-            }
+            obj.put("supportsAudio", hasA)
+            obj.put("supportsVideo", hasV)
+            obj.put("supportsSpeaker", hasS)
+            if (hasA && !hasV && !hasS) obj.put("audioOnly", true)
+            if (!hasA && hasV && !hasS) obj.put("videoOnly", true)
+            if (!hasA && !hasV && hasS) obj.put("speakerOnly", true)
+            obj.put("saveForAudioAndVideo", hasA && hasV)
+            obj.put("saveForAllDestinations", hasA && hasV && hasS)
             obj.put("showCompatibilityIcons", preset.showCompatibilityIcons)
             preset.reverb?.let { obj.put("reverb", encodeReverb(it)) }
             preset.sub?.let { obj.put("sub", encodeSub(it)) }

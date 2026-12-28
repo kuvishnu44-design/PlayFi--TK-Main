@@ -64,7 +64,7 @@ class DevotionalReverbPresetTest {
     @Test
     fun devotionalReverbMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(18, list.size)
+        assertEquals(19, list.size)
         assertEquals("devotional", list[13].id)
         assertEquals("devotional_reverb", list[14].id)
         assertEquals("Devotional Reverb", list[14].name)

@@ -66,7 +66,7 @@ class MovieMinimalReverbPresetTest {
     @Test
     fun movieMinimalReverbPresetMatchesExactParametersAndVideoOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(18, list.size)
+        assertEquals(19, list.size)
         assertEquals("movie_minimal_reverb", list[12].id)
         assertEquals("Movie Reverb", list[12].name)
 

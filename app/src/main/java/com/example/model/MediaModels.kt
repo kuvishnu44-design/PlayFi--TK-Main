@@ -239,7 +239,13 @@ data class PlayFiUiState(
     }
 
     val visiblePresets: List<AudioFxPreset> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        allPresets.filter { it.isCompatibleWithDestination(activeAudioFxDestination) }
+        allPresets.filter {
+            it.isCompatibleWith(
+                destination = activeAudioFxDestination,
+                outputRoute = activeOutputRoute,
+                isVideoPlayback = activeVideoOverlayId != null,
+            )
+        }
     }
     val videos: List<MediaItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         sorted(mediaItems.filter { it.type == MediaType.VIDEO })

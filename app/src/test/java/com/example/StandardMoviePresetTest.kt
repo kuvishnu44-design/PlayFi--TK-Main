@@ -86,7 +86,7 @@ class StandardMoviePresetTest {
     @Test
     fun standardMovieMatchesExactParametersAndVideoOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(18, list.size)
+        assertEquals(19, list.size)
         assertEquals("standard_movie", list[16].id)
         assertEquals("Standard Movie", list[16].name)
 
