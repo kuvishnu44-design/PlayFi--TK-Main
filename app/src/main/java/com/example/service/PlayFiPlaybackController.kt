@@ -490,12 +490,10 @@ object PlayFiPlaybackController {
         AudioOutputRoute.OTHER_EXTERNAL -> BuiltInPresets.bypassConfig()
         AudioOutputRoute.INBUILT_SPEAKER -> if (destination == AudioFxDestination.SPEAKER) {
             config
-        } else if (_state.value.activeVideoOverlayId != null) {
-            // Video playing through the built-in speaker uses Speaker config live
-            // without overwriting the saved Video configuration.
-            fallbackSpeakerConfig ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
         } else {
-            config
+            // Audio/Video routed through the built-in speaker uses Speaker config live
+            // without overwriting the saved wired/USB Audio or Video configuration.
+            fallbackSpeakerConfig ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
         }
         AudioOutputRoute.WIRED_OR_USB -> config
     }
@@ -578,19 +576,19 @@ object PlayFiPlaybackController {
         val hasVideoOverlay = _state.value.activeVideoOverlayId != null
         when (route) {
             AudioOutputRoute.INBUILT_SPEAKER -> {
-                if (hasVideoOverlay) {
+                if (hasVideoOverlay || activeAudioFxDestination == AudioFxDestination.VIDEO) {
                     // Apply Speaker config live to the DSP without clobbering saved Video config.
                     val speakerCfg = loadCachedOrRepoConfig(ctx, AudioFxDestination.SPEAKER)
                     applyLiveDspOnly(speakerCfg)
-                } else if (activeAudioFxDestination != AudioFxDestination.VIDEO) {
+                } else {
                     applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.SPEAKER)
                 }
             }
             AudioOutputRoute.WIRED_OR_USB -> {
-                if (hasVideoOverlay) {
+                if (hasVideoOverlay || activeAudioFxDestination == AudioFxDestination.VIDEO) {
                     val videoCfg = loadCachedOrRepoConfig(ctx, AudioFxDestination.VIDEO)
                     applyLiveDspOnly(videoCfg)
-                } else if (activeAudioFxDestination != AudioFxDestination.VIDEO) {
+                } else {
                     applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.AUDIO)
                 }
             }

@@ -545,7 +545,7 @@ private fun PlayFiRoot(
 
         if (state.isAudioFxScreenVisible) {
             AudioFxScreen(
-                config = state.audioFxConfig,
+                config = state.displayedAudioFxConfig,
                 presets = state.visiblePresets,
                 activeElement = state.activeAudioFxElement,
                 activeDestination = state.activeAudioFxDestination,
@@ -617,10 +617,10 @@ private fun PlayFiRoot(
 
     if (state.isAudioFxSaveDialogVisible) {
         AudioFxSaveDialog(
-            activeDestination = state.activeAudioFxDestination,
+            activeDestination = state.effectiveAudioFxDestination,
             customPresets = state.customPresets,
             allPresets = state.allPresets,
-            selectedPresetId = state.audioFxConfig.selectedPresetId,
+            selectedPresetId = state.displayedAudioFxConfig.selectedPresetId,
             customDefaultDestinations = state.customDefaultDestinations,
             onSaveAudioFx = { name, destinations, saveAsDefault ->
                 val targets = destinations.ifEmpty { setOf(AudioFxDestination.AUDIO) }

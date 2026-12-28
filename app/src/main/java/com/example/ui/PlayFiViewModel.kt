@@ -685,6 +685,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     fun onAppForegrounded() {
         isAppInBackground = false
         PlayFiPlaybackController.onVideoAppForegrounded()
+        PlayFiPlaybackController.refreshHeadphonesConnected()
         if (pendingStorageRefreshOnForeground) {
             pendingStorageRefreshOnForeground = false
             scheduleStorageRefresh(250L)
@@ -981,8 +982,10 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     // -------------------------------------------------------------------------
 
     fun setAudioFxScreenVisible(visible: Boolean) {
-        val current = _uiState.value
         if (visible) {
+            PlayFiPlaybackController.refreshHeadphonesConnected()
+            val freshRoute = PlayFiPlaybackController.activeOutputRoute.value
+            val current = _uiState.value
             val isInVideoContext = current.activeVideoOverlayId != null ||
                 current.isVideoLibraryVisible ||
                 current.currentTab == PlayFiTab.VIDEOS
@@ -1002,13 +1005,14 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             activeAudioFxDestination = AudioFxDestination.VIDEO,
+                            activeOutputRoute = freshRoute,
                             isAudioFxScreenVisible = true,
                         )
                     }
                 }
                 isInAudioContext && current.activeAudioFxDestination == AudioFxDestination.VIDEO -> {
                     flushPendingAudioFxSave()
-                    val targetDest = if (PlayFiPlaybackController.inbuiltSpeakerActive.value) {
+                    val targetDest = if (freshRoute == AudioOutputRoute.INBUILT_SPEAKER) {
                         AudioFxDestination.SPEAKER
                     } else {
                         AudioFxDestination.AUDIO
@@ -1021,13 +1025,52 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             activeAudioFxDestination = targetDest,
+                            activeOutputRoute = freshRoute,
                             isAudioFxScreenVisible = true,
                         )
                     }
                 }
-                else -> _uiState.update { it.copy(isAudioFxScreenVisible = true) }
+                isInAudioContext &&
+                    freshRoute == AudioOutputRoute.INBUILT_SPEAKER &&
+                    current.activeAudioFxDestination != AudioFxDestination.SPEAKER -> {
+                    flushPendingAudioFxSave()
+                    val speakerCfg = _uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]
+                        ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
+                    audioFxRepository.saveActiveDestination(AudioFxDestination.SPEAKER)
+                    PlayFiPlaybackController.applyAudioFxConfig(AudioFxDestination.SPEAKER, speakerCfg)
+                    _uiState.update {
+                        it.copy(
+                            activeAudioFxDestination = AudioFxDestination.SPEAKER,
+                            activeOutputRoute = freshRoute,
+                            isAudioFxScreenVisible = true,
+                        )
+                    }
+                }
+                isInAudioContext &&
+                    freshRoute == AudioOutputRoute.WIRED_OR_USB &&
+                    current.activeAudioFxDestination == AudioFxDestination.SPEAKER -> {
+                    flushPendingAudioFxSave()
+                    val audioCfg = _uiState.value.destinationConfigs[AudioFxDestination.AUDIO]
+                        ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
+                    audioFxRepository.saveActiveDestination(AudioFxDestination.AUDIO)
+                    PlayFiPlaybackController.applyAudioFxConfig(AudioFxDestination.AUDIO, audioCfg)
+                    _uiState.update {
+                        it.copy(
+                            activeAudioFxDestination = AudioFxDestination.AUDIO,
+                            activeOutputRoute = freshRoute,
+                            isAudioFxScreenVisible = true,
+                        )
+                    }
+                }
+                else -> _uiState.update {
+                    it.copy(
+                        activeOutputRoute = freshRoute,
+                        isAudioFxScreenVisible = true,
+                    )
+                }
             }
         } else {
+            val current = _uiState.value
             flushPendingAudioFxSave()
             val restoreDest = previousAudioFxDestination
             if (current.activeVideoOverlayId == null &&
@@ -1067,7 +1110,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     fun selectPreset(preset: AudioFxPreset) {
         val state = _uiState.value
         val activeDest = state.activeAudioFxDestination
-        val isVideoPlayback = state.activeVideoOverlayId != null
+        val isVideoPlayback = state.activeVideoOverlayId != null || activeDest == AudioFxDestination.VIDEO
         val reason = preset.incompatibilityReason(activeDest, state.activeOutputRoute, isVideoPlayback)
         if (reason != null) {
             _uiState.update { it.copy(statusMessage = reason) }
@@ -1324,7 +1367,8 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         flushPendingAudioFxSave()
         val name = rawName.trim()
         val currentState = _uiState.value
-        val targets = destinations.ifEmpty { setOf(currentState.activeAudioFxDestination) }
+        val effectiveDest = currentState.effectiveAudioFxDestination
+        val targets = destinations.ifEmpty { setOf(effectiveDest) }
         if (saveAsDefault && targets.size > 1) {
             _uiState.update {
                 it.copy(statusMessage = "Save as default applies to one destination at a time")
@@ -1333,9 +1377,9 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         var updatedPresets = currentState.customPresets
-        var configToSave = currentState.audioFxConfig
+        var configToSave = currentState.displayedAudioFxConfig
         if (name.isNotEmpty()) {
-            val curCfg = currentState.audioFxConfig
+            val curCfg = currentState.displayedAudioFxConfig
             val eq = curCfg.equalizer
             val existingByName = updatedPresets.firstOrNull { it.name.equals(name, ignoreCase = true) }
             val id = existingByName?.id ?: run {
@@ -1394,7 +1438,14 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
             commitConfigForDestination(dest, cfg, saveAsDefault = saveAsDefault)
             PlayFiPlaybackController.updateDestinationConfig(dest, cfg)
         }
-        if (currentState.activeAudioFxDestination in targets) {
+        val isVideoOnSpeaker = currentState.activeAudioFxDestination == AudioFxDestination.VIDEO &&
+            currentState.activeOutputRoute == AudioOutputRoute.INBUILT_SPEAKER
+        if (isVideoOnSpeaker && AudioFxDestination.SPEAKER in targets) {
+            val preservedVideoCfg = configByDest[AudioFxDestination.VIDEO]
+                ?: currentState.destinationConfigs[AudioFxDestination.VIDEO]
+                ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO)
+            PlayFiPlaybackController.applyAudioFxConfig(AudioFxDestination.VIDEO, preservedVideoCfg)
+        } else if (currentState.activeAudioFxDestination in targets) {
             PlayFiPlaybackController.applyAudioFxConfig(
                 currentState.activeAudioFxDestination,
                 configByDest[currentState.activeAudioFxDestination] ?: configToSave,
@@ -1450,7 +1501,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         val name = rawName.trim()
         if (name.isEmpty()) return
         flushPendingAudioFxSave()
-        val curCfg = _uiState.value.audioFxConfig
+        val curCfg = _uiState.value.displayedAudioFxConfig
         val eq = curCfg.equalizer
         _uiState.update { state ->
             val existingByName = state.customPresets.firstOrNull { it.name.equals(name, ignoreCase = true) }
@@ -1466,7 +1517,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                     "${baseId}_$suffix"
                 }
             }
-            val dest = state.activeAudioFxDestination
+            val dest = state.effectiveAudioFxDestination
             val speakerOnly = dest == AudioFxDestination.SPEAKER
             val audioOnly = dest == AudioFxDestination.AUDIO
             val videoOnly = dest == AudioFxDestination.VIDEO
@@ -1498,12 +1549,12 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 state.customPresets + newPreset
             }
             audioFxRepository.saveCustomPresets(updatedList)
-            val updatedConfig = state.audioFxConfig.copy(selectedPresetId = id)
-            commitConfigForDestination(state.activeAudioFxDestination, updatedConfig, saveAsDefault = false)
-            PlayFiPlaybackController.applyAudioFxConfig(state.activeAudioFxDestination, updatedConfig)
+            val updatedConfig = state.displayedAudioFxConfig.copy(selectedPresetId = id)
+            commitConfigForDestination(dest, updatedConfig, saveAsDefault = false)
+            applyEffectiveConfigToController(state, dest, updatedConfig)
             state.copy(
                 customPresets = updatedList,
-                destinationConfigs = state.destinationConfigs + (state.activeAudioFxDestination to updatedConfig),
+                destinationConfigs = state.destinationConfigs + (dest to updatedConfig),
                 isAudioFxSaveDialogVisible = false,
                 statusMessage = if (existingByName != null) {
                     "Updated preset \"$name\""
@@ -1518,7 +1569,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         val currentState = _uiState.value
         val target = currentState.customPresets.firstOrNull { it.isCustom && it.id == presetId } ?: return
         flushPendingAudioFxSave()
-        val curCfg = currentState.audioFxConfig
+        val curCfg = currentState.displayedAudioFxConfig
         val eq = curCfg.equalizer
         val updatedPreset = target.copy(
             gainDb = eq.gainDb,
@@ -1531,18 +1582,19 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
             adjust = curCfg.adjust,
         )
         _uiState.update { state ->
+            val effectiveDest = state.effectiveAudioFxDestination
             val updatedList = state.customPresets.map { if (it.id == presetId) updatedPreset else it }
             audioFxRepository.saveCustomPresets(updatedList)
             val updatedConfig = normalizePresetIdForDestination(
-                state.activeAudioFxDestination,
-                state.audioFxConfig.copy(selectedPresetId = presetId),
+                effectiveDest,
+                state.displayedAudioFxConfig.copy(selectedPresetId = presetId),
                 updatedList,
             )
-            commitConfigForDestination(state.activeAudioFxDestination, updatedConfig, saveAsDefault = false)
-            PlayFiPlaybackController.applyAudioFxConfig(state.activeAudioFxDestination, updatedConfig)
+            commitConfigForDestination(effectiveDest, updatedConfig, saveAsDefault = false)
+            applyEffectiveConfigToController(state, effectiveDest, updatedConfig)
             state.copy(
                 customPresets = updatedList,
-                destinationConfigs = state.destinationConfigs + (state.activeAudioFxDestination to updatedConfig),
+                destinationConfigs = state.destinationConfigs + (effectiveDest to updatedConfig),
                 isAudioFxSaveDialogVisible = false,
                 statusMessage = "Updated preset \"${target.name}\"",
             )
@@ -1577,11 +1629,12 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun resetActiveAudioFx() {
-        val dest = _uiState.value.activeAudioFxDestination
+        val stateSnapshot = _uiState.value
+        val dest = stateSnapshot.effectiveAudioFxDestination
         val hasCustomDefault = audioFxRepository.hasCustomDefault(dest)
         val defaults = audioFxRepository.loadDefaultConfig(dest)
         commitConfigForDestination(dest, defaults, saveAsDefault = false)
-        PlayFiPlaybackController.applyAudioFxConfig(dest, defaults)
+        applyEffectiveConfigToController(stateSnapshot, dest, defaults)
         _uiState.update { state ->
             state.copy(
                 destinationConfigs = state.destinationConfigs + (dest to defaults),
@@ -1594,14 +1647,32 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun applyEffectiveConfigToController(
+        state: PlayFiUiState,
+        effectiveDest: AudioFxDestination,
+        updated: AudioFxConfig,
+    ) {
+        val isVideoOnSpeaker = state.activeAudioFxDestination == AudioFxDestination.VIDEO &&
+            state.activeOutputRoute == AudioOutputRoute.INBUILT_SPEAKER &&
+            effectiveDest == AudioFxDestination.SPEAKER
+        if (isVideoOnSpeaker) {
+            PlayFiPlaybackController.updateDestinationConfig(AudioFxDestination.SPEAKER, updated)
+            val preservedVideoCfg = state.destinationConfigs[AudioFxDestination.VIDEO]
+                ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO)
+            PlayFiPlaybackController.applyAudioFxConfig(AudioFxDestination.VIDEO, preservedVideoCfg)
+        } else {
+            PlayFiPlaybackController.applyAudioFxConfig(effectiveDest, updated)
+        }
+    }
+
     private fun mutateActiveConfig(transform: (AudioFxConfig) -> AudioFxConfig) {
         val state = _uiState.value
-        val dest = state.activeAudioFxDestination
-        val previous = state.audioFxConfig
+        val dest = state.effectiveAudioFxDestination
+        val previous = state.displayedAudioFxConfig
         val updated = transform(previous)
         if (updated == previous) return
         // Apply live DSP change immediately with zero disk I/O blocking the drag frame
-        PlayFiPlaybackController.applyAudioFxConfig(dest, updated)
+        applyEffectiveConfigToController(state, dest, updated)
         scheduleAudioFxSave(dest, updated)
         _uiState.update { cur ->
             cur.copy(destinationConfigs = cur.destinationConfigs + (dest to updated))

@@ -181,11 +181,14 @@ fun AudioFxScreen(
     var presetMenuTargetId by remember { mutableStateOf<String?>(null) }
     var renameTarget by remember { mutableStateOf<AudioFxPreset?>(null) }
 
-    LaunchedEffect(config.selectedPresetId, activeDestination, presets) {
-        if (config.selectedPresetId == BuiltInPresets.FLAT_ID) return@LaunchedEffect
+    LaunchedEffect(config.selectedPresetId, activeDestination, activeOutputRoute, presets) {
         val selectedIndex = presets.indexOfFirst { it.id == config.selectedPresetId }
         if (selectedIndex >= 0) {
-            presetListState.scrollToItem(selectedIndex)
+            if (config.selectedPresetId != BuiltInPresets.FLAT_ID) {
+                presetListState.scrollToItem(selectedIndex)
+            }
+        } else if (presets.isNotEmpty()) {
+            presetListState.scrollToItem(0)
         }
     }
 
