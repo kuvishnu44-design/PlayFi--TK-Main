@@ -43,6 +43,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -112,6 +113,7 @@ import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.EqualizerState
 import com.example.audio.ReverbState
+import com.example.ui.components.PlayFiMenuAppInfoFooter
 import com.example.ui.components.SubtleHairlineDivider
 import com.example.ui.theme.CharcoalBackground
 import com.example.ui.theme.CharcoalSurface
@@ -168,6 +170,7 @@ fun AudioFxScreen(
     onOpenSaveDialog: () -> Unit,
     onResetAudioFx: () -> Unit,
     onOpenAbout: () -> Unit,
+    onOpenPrivacyPolicy: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     BackHandler { onBack() }
@@ -347,13 +350,25 @@ fun AudioFxScreen(
                     )
                     SubtleHairlineDivider()
                     DropdownMenuItem(
-                        text = { Text("About PlayFi", color = TextPrimary) },
+                        text = { Text(stringResource(R.string.menu_about), color = TextPrimary) },
                         leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null, tint = TextSecondary) },
                         onClick = {
                             menuExpanded = false
                             onOpenAbout()
                         },
+                        modifier = Modifier.testTag("audiofx_menu_item_about"),
                     )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.menu_privacy_policy), color = TextPrimary) },
+                        leadingIcon = { Icon(Icons.Outlined.PrivacyTip, contentDescription = null, tint = TextSecondary) },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenPrivacyPolicy()
+                        },
+                        modifier = Modifier.testTag("audiofx_menu_item_privacy_policy"),
+                    )
+                    SubtleHairlineDivider()
+                    PlayFiMenuAppInfoFooter()
                 }
             }
         }

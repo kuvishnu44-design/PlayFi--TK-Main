@@ -22,6 +22,7 @@ import com.example.audio.AudioOutputRoute
 import com.example.audio.BuiltInPresets
 import com.example.audio.PlayFiAudioEngine
 import com.example.audio.PlayFiPcmAudioPlayer
+import com.example.audio.PlayFiScreenRecordingGuard
 import com.example.audio.PlayFiSessionAudioFx
 import com.example.audio.PlayFiVolumeRampScheduler
 import com.example.model.MediaItem
@@ -245,6 +246,8 @@ object PlayFiPlaybackController {
     val headphonesConnected: StateFlow<Boolean> = _headphonesConnected.asStateFlow()
     private val _inbuiltSpeakerActive = MutableStateFlow(false)
     val inbuiltSpeakerActive: StateFlow<Boolean> = _inbuiltSpeakerActive.asStateFlow()
+    private val _isScreenRecordingActive = MutableStateFlow(false)
+    val isScreenRecordingActive: StateFlow<Boolean> = _isScreenRecordingActive.asStateFlow()
     @Volatile
     private var lastAppliedLiveDspConfig: AudioFxConfig? = null
     private var audioDeviceCallbackRegistered = false
@@ -278,10 +281,12 @@ object PlayFiPlaybackController {
             if (appContext == null) {
                 appContext = ctx
                 audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                PlayFiScreenRecordingGuard.applyGlobalNoCapturePolicy(audioManager)
                 registerHeadphoneDetection()
             }
             if (!isInitialized) {
                 isInitialized = true
+                PlayFiScreenRecordingGuard.applyGlobalNoCapturePolicy(audioManager)
                 runCatching {
                     val repo = AudioFxRepository(ctx)
                     val loadedByDest = AudioFxDestination.entries.associateWith { repo.loadConfig(it) }
@@ -680,6 +685,18 @@ object PlayFiPlaybackController {
     }
 
     /**
+     * Immediately blocks/restores PlayFi internal playback audio while Android screen recording
+     * is active, without pausing, stopping, or altering AudioFX, playback position, or routes.
+     */
+    fun setScreenRecordingActive(active: Boolean) {
+        if (_isScreenRecordingActive.value == active) return
+        _isScreenRecordingActive.value = active
+        audioEngine.setScreenRecordingMuted(active)
+        pcmAudioPlayer?.setScreenRecordingMuted(active)
+        fallbackSessionFx.setScreenRecordingMuted(active)
+    }
+
+    /**
      * Centralized AudioFocus state machine invoked by Android's OnAudioFocusChangeListener
      * (and directly testable in Robolectric unit tests).
      *
@@ -788,10 +805,11 @@ object PlayFiPlaybackController {
                 val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     val request = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                         .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build(),
+                            PlayFiScreenRecordingGuard.applyNoCapturePolicy(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
+                            ).build(),
                         )
                         .setAcceptsDelayedFocusGain(true)
                         .setWillPauseWhenDucked(false)
@@ -1868,6 +1886,7 @@ object PlayFiPlaybackController {
             initialSpeed = _state.value.playbackSpeed,
             initialDucked = _state.value.isDucked,
             startPaused = startPaused,
+            initialScreenRecordingMuted = _isScreenRecordingActive.value,
             onPrepared = { durMs ->
                 if (durMs > 0) {
                     mainHandler.post {
@@ -1921,10 +1940,11 @@ object PlayFiPlaybackController {
         try {
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build(),
+                    PlayFiScreenRecordingGuard.applyNoCapturePolicy(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
+                    ).build(),
                 )
                 setDataSource(ctx, Uri.parse(uriString))
                 // Begin muted until effects attach and playback starts so AudioFlinger cannot spike
@@ -1934,6 +1954,7 @@ object PlayFiPlaybackController {
                         if (mediaPlayer !== player) return@synchronized
                         mediaPlayerPrepared = true
                         fallbackTransportScale = 0f
+                        fallbackSessionFx.setScreenRecordingMuted(_isScreenRecordingActive.value)
                         fallbackSessionFx.attach(
                             mediaPlayer = player,
                             initialConfig = _audioFxConfig.value,
@@ -2763,8 +2784,10 @@ object PlayFiPlaybackController {
             _activeOutputRoute.value = AudioOutputRoute.UNKNOWN
             _headphonesConnected.value = false
             _inbuiltSpeakerActive.value = false
+            _isScreenRecordingActive.value = false
             audioEngine.setHeadphonesConnected(false)
             audioEngine.setDucking(false)
+            audioEngine.setScreenRecordingMuted(false)
         }
     }
 }

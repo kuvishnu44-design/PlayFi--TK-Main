@@ -345,6 +345,7 @@ class PlayFiPcmAudioPlayer(
     private val onCompletion: () -> Unit = {},
     private val onError: (Throwable) -> Unit = {},
     private val onPlaybackStarted: (positionMs: Long) -> Unit = {},
+    initialScreenRecordingMuted: Boolean = false,
 ) {
     private data class FormatChangeBarrier(
         val generation: Long,
@@ -397,6 +398,9 @@ class PlayFiPcmAudioPlayer(
 
     @Volatile
     private var targetGain = if (initialDucked) 0.28f else 1.0f
+
+    @Volatile
+    private var screenRecordingMuted: Boolean = initialScreenRecordingMuted
 
     // Strictly monotonic internal coordination seek sequence (never collides across seeks)
     @Volatile
@@ -558,6 +562,30 @@ class PlayFiPcmAudioPlayer(
         val nextGain = if (ducked) 0.28f else 1.0f
         if (targetGain == nextGain) return
         targetGain = nextGain
+    }
+
+    fun setScreenRecordingMuted(muted: Boolean) {
+        if (screenRecordingMuted == muted) return
+        val track: AudioTrack?
+        val startedNow: Boolean
+        val shouldFadeIn: Boolean
+        val gen: Long
+        synchronized(lock) {
+            if (released) return
+            screenRecordingMuted = muted
+            track = audioTrackRef
+            startedNow = trackStartedFlag
+            gen = ++volumeRampGeneration
+            shouldFadeIn = !muted && !paused && startedNow
+        }
+        if (track != null) {
+            if (muted) {
+                currentTrackVolume = 0f
+                runCatching { track.setVolume(0f) }
+            } else if (shouldFadeIn) {
+                startTrackFadeIn(track, currentTrackVolume.coerceIn(0f, 1f), gen)
+            }
+        }
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -891,16 +919,22 @@ class PlayFiPcmAudioPlayer(
     }
 
     private fun startTrackFadeIn(track: AudioTrack, startGain: Float, gen: Long) {
+        if (screenRecordingMuted) {
+            currentTrackVolume = 0f
+            runCatching { track.setVolume(0f) }
+            return
+        }
         PlayFiVolumeRampScheduler.scheduleRamp(
             startGain = startGain,
             targetGain = 1f,
             durationMs = START_FADE_IN_MS,
             isStillValid = {
-                gen == volumeRampGeneration && !paused && !released && audioTrackRef === track
+                gen == volumeRampGeneration && !paused && !released && !screenRecordingMuted && audioTrackRef === track
             },
             onStep = { vol ->
-                currentTrackVolume = vol
-                runCatching { track.setVolume(vol) }
+                val outVol = if (screenRecordingMuted) 0f else vol
+                currentTrackVolume = outVol
+                runCatching { track.setVolume(outVol) }
             },
         )
     }
@@ -1005,10 +1039,11 @@ class PlayFiPcmAudioPlayer(
 
                 val builder = AudioTrack.Builder()
                     .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build(),
+                        PlayFiScreenRecordingGuard.applyNoCapturePolicy(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
+                        ).build(),
                     )
                     .setAudioFormat(
                         AudioFormat.Builder()
@@ -1549,16 +1584,21 @@ class PlayFiPcmAudioPlayer(
                         .toFloat().coerceIn(0.0005f, 0.02f)
                 }
                 val duckAlpha = cachedDuckAlpha
-                val gTarget = targetGain
-                for (f in 0 until chunkFrames) {
-                    smoothGain += (gTarget - smoothGain) * duckAlpha
-                    val base = f * 2
-                    val rawL = outputFloatScratch[base] * smoothGain
-                    val rawR = outputFloatScratch[base + 1] * smoothGain
-                    val lOut = if (rawL.isFinite()) rawL.coerceIn(-1f, 1f) else 0f
-                    val rOut = if (rawR.isFinite()) rawR.coerceIn(-1f, 1f) else 0f
-                    outputPcmScratch[base] = (lOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
-                    outputPcmScratch[base + 1] = (rOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
+                val gTarget = if (screenRecordingMuted) 0f else targetGain
+                if (screenRecordingMuted) {
+                    smoothGain = 0f
+                    outputPcmScratch.fill(0, 0, chunkFrames * 2)
+                } else {
+                    for (f in 0 until chunkFrames) {
+                        smoothGain += (gTarget - smoothGain) * duckAlpha
+                        val base = f * 2
+                        val rawL = outputFloatScratch[base] * smoothGain
+                        val rawR = outputFloatScratch[base + 1] * smoothGain
+                        val lOut = if (rawL.isFinite()) rawL.coerceIn(-1f, 1f) else 0f
+                        val rOut = if (rawR.isFinite()) rawR.coerceIn(-1f, 1f) else 0f
+                        outputPcmScratch[base] = (lOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
+                        outputPcmScratch[base + 1] = (rOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
+                    }
                 }
 
                 // 11. Feed AudioTrack cleanly without blocking Decoder or spamming HAL Binder IPC

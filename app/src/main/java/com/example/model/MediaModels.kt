@@ -201,6 +201,8 @@ data class PlayFiUiState(
     val isSleepTimerDialogVisible: Boolean = false,
     val isSortDialogVisible: Boolean = false,
     val isAboutDialogVisible: Boolean = false,
+    val isAboutScreenVisible: Boolean = false,
+    val isPrivacyPolicyScreenVisible: Boolean = false,
     val detailsItemId: String? = null,
     val sleepTimerMinutes: Int? = null,
     val connectedCastDevice: CastDevice? = null,

@@ -49,8 +49,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.DeviceMediaScanner
 import com.example.audio.AudioFxDestination
+import com.example.audio.PlayFiScreenRecordingGuard
 import com.example.model.MediaItem
 import com.example.model.PlayFiTab
+import com.example.service.PlayFiPlaybackController
 import com.example.service.PlayFiPlaybackService
 import com.example.ui.PlayFiViewModel
 import com.example.ui.components.AddToPlaylistDialog
@@ -67,12 +69,14 @@ import com.example.ui.components.SortOptionDialog
 import com.example.ui.components.UniversalAddToPlaylistDialog
 import com.example.ui.components.UniversalDeleteMediaDialog
 import com.example.ui.components.AboutPlayFiDialog
+import com.example.ui.screens.AboutScreen
 import com.example.ui.screens.AudioFxSaveDialog
 import com.example.ui.screens.AudioFxScreen
 import com.example.ui.screens.AudioLibraryScreen
 import com.example.ui.screens.AudioPlayerScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlayFiSplashScreen
+import com.example.ui.screens.PrivacyPolicyScreen
 import com.example.ui.screens.VideoLibraryScreen
 import com.example.ui.screens.VideoPlayerScreen
 import com.example.ui.screens.VideosScreen
@@ -83,6 +87,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: PlayFiViewModel by viewModels()
     private var launchedFromNotification by mutableStateOf(false)
+    private var screenRecordingRegistration: PlayFiScreenRecordingGuard.Registration? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -124,6 +129,10 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.onAppForegrounded()
+        screenRecordingRegistration?.unregister()
+        screenRecordingRegistration = PlayFiScreenRecordingGuard.register(this) { isRecording ->
+            PlayFiPlaybackController.setScreenRecordingActive(isRecording)
+        }
     }
 
     override fun onResume() {
@@ -155,6 +164,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        screenRecordingRegistration?.unregister()
+        screenRecordingRegistration = null
         val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
         viewModel.onAppBackgrounded(isInPip = inPip, isConfigChange = isChangingConfigurations)
         super.onStop()
@@ -259,7 +270,9 @@ private fun PlayFiRoot(
         enabled = !showFullVideoOverlay &&
             !state.isAudioFxScreenVisible &&
             !state.isSearchVisible &&
-            !state.isVideoLibraryVisible,
+            !state.isVideoLibraryVisible &&
+            !state.isAboutScreenVisible &&
+            !state.isPrivacyPolicyScreenVisible,
     ) {
         if (state.currentTab != PlayFiTab.HOME) {
             viewModel.selectTab(PlayFiTab.HOME)
@@ -283,7 +296,8 @@ private fun PlayFiRoot(
     val onAudioFxClick = remember(viewModel) { { viewModel.setAudioFxScreenVisible(true) } }
     val onSleepTimerClick = remember(viewModel) { { viewModel.setSleepTimerDialogVisible(true) } }
     val onSortClick = remember(viewModel) { { viewModel.setSortDialogVisible(true) } }
-    val onAboutClick = remember(viewModel) { { viewModel.setAboutDialogVisible(true) } }
+    val onAboutClick = remember(viewModel) { { viewModel.setAboutScreenVisible(true) } }
+    val onPrivacyPolicyClick = remember(viewModel) { { viewModel.setPrivacyPolicyScreenVisible(true) } }
     val onTabSelected = remember(viewModel) { { tab: PlayFiTab -> viewModel.selectTab(tab) } }
     val onTogglePlayPause = remember(viewModel) { { viewModel.togglePlayPause() } }
     val onSeekTo = remember(viewModel) { { sec: Int -> viewModel.seekTo(sec) } }
@@ -321,6 +335,7 @@ private fun PlayFiRoot(
                         onSleepTimerClick = onSleepTimerClick,
                         onSortClick = onSortClick,
                         onAboutClick = onAboutClick,
+                        onPrivacyPolicyClick = onPrivacyPolicyClick,
                         transparentBackground = true,
                     )
                 }
@@ -562,7 +577,8 @@ private fun PlayFiRoot(
                 onSelectAdjustPosition = { viewModel.selectAdjustPosition(it) },
                 onOpenSaveDialog = { viewModel.setAudioFxSaveDialogVisible(true) },
                 onResetAudioFx = { viewModel.resetActiveAudioFx() },
-                onOpenAbout = { viewModel.setAboutDialogVisible(true) },
+                onOpenAbout = { viewModel.setAboutScreenVisible(true) },
+                onOpenPrivacyPolicy = { viewModel.setPrivacyPolicyScreenVisible(true) },
             )
         }
 
@@ -582,6 +598,19 @@ private fun PlayFiRoot(
                 onShare = { shareMediaItem(context, it) },
                 onAddToPlaylist = { viewModel.openPlaylistPicker(it) },
                 onRequestDelete = { viewModel.requestDeleteMedia(it) },
+            )
+        }
+
+        if (state.isAboutScreenVisible) {
+            AboutScreen(
+                onBack = { viewModel.setAboutScreenVisible(false) },
+                onOpenPrivacyPolicy = { viewModel.setPrivacyPolicyScreenVisible(true) },
+            )
+        }
+
+        if (state.isPrivacyPolicyScreenVisible) {
+            PrivacyPolicyScreen(
+                onBack = { viewModel.setPrivacyPolicyScreenVisible(false) },
             )
         }
     }

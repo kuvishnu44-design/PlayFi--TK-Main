@@ -1733,6 +1733,19 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isAboutDialogVisible = visible) }
     }
 
+    fun setAboutScreenVisible(visible: Boolean) {
+        _uiState.update {
+            it.copy(
+                isAboutScreenVisible = visible,
+                isAboutDialogVisible = false,
+            )
+        }
+    }
+
+    fun setPrivacyPolicyScreenVisible(visible: Boolean) {
+        _uiState.update { it.copy(isPrivacyPolicyScreenVisible = visible) }
+    }
+
     // -------------------------------------------------------------------------
     // Dedicated Video Library State & Storage Access Framework Handlers
     // -------------------------------------------------------------------------

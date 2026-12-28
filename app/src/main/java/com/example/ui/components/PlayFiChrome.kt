@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.OndemandVideo
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.VideoLibrary
@@ -66,6 +67,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -79,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.MediaItem
 import com.example.model.PlayFiTab
+import com.example.util.PlayFiAppInfo
 import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.CharcoalBackground
 import com.example.ui.theme.CharcoalSurface
@@ -122,6 +125,7 @@ fun PlayFiTopBar(
     onSleepTimerClick: () -> Unit,
     onSortClick: () -> Unit,
     onAboutClick: () -> Unit,
+    onPrivacyPolicyClick: () -> Unit = {},
     showBackButton: Boolean = false,
     onBackClick: () -> Unit = {},
     transparentBackground: Boolean = true,
@@ -344,7 +348,7 @@ fun PlayFiTopBar(
                     )
                     SubtleHairlineDivider()
                     DropdownMenuItem(
-                        text = { Text("About PlayFi", color = TextPrimary) },
+                        text = { Text(stringResource(R.string.menu_about), color = TextPrimary) },
                         leadingIcon = {
                             Icon(Icons.Outlined.Info, contentDescription = null, tint = TextSecondary)
                         },
@@ -352,13 +356,83 @@ fun PlayFiTopBar(
                             menuExpanded = false
                             onAboutClick()
                         },
+                        modifier = Modifier.testTag("menu_item_about"),
                     )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.menu_privacy_policy), color = TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.PrivacyTip, contentDescription = null, tint = TextSecondary)
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onPrivacyPolicyClick()
+                        },
+                        modifier = Modifier.testTag("menu_item_privacy_policy"),
+                    )
+                    SubtleHairlineDivider()
+                    PlayFiMenuAppInfoFooter()
                 }
             }
         }
         if (!transparentBackground) {
             SubtleHairlineDivider()
         }
+    }
+}
+
+/**
+ * Compact app information footer rendered at the bottom of PlayFi navigation menus.
+ */
+@Composable
+fun PlayFiMenuAppInfoFooter(
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val appInfo = remember(context) { PlayFiAppInfo.resolve(context) }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .testTag("menu_footer_app_info"),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = appInfo.appDisplayName,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontFamily = PlusJakartaSans,
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 11.5.sp,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = appInfo.brandName,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = PlusJakartaSans,
+                color = PlayFiBlue,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.5.sp,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = stringResource(
+                R.string.menu_footer_version_updated,
+                appInfo.versionName,
+                appInfo.updatedDate,
+            ),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = PlusJakartaSans,
+                color = TextSecondary,
+                fontSize = 10.sp,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

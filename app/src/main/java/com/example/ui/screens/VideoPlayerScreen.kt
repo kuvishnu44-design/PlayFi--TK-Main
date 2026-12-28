@@ -961,6 +961,7 @@ private fun RealVideoPlaybackEngine(
 
     val liveAudioFxConfig by com.example.service.PlayFiPlaybackController.audioFxConfig.collectAsStateWithLifecycle()
     val liveHeadphonesConnected by com.example.service.PlayFiPlaybackController.headphonesConnected.collectAsStateWithLifecycle()
+    val isScreenRecordingActive by com.example.service.PlayFiPlaybackController.isScreenRecordingActive.collectAsStateWithLifecycle()
     val initialIsDucked = remember(realVideoUri) {
         com.example.service.PlayFiPlaybackController.state.value.isDucked
     }
@@ -1319,6 +1320,9 @@ private fun RealVideoPlaybackEngine(
                         runtime.observedUsingFallbackFx = true
                         PlayerReleaseExecutor.execute { runCatching { pcmVideoAudio.release() } }
                         if (runtime.isPlayerPrepared) {
+                            runtime.videoSessionFx.setScreenRecordingMuted(
+                                com.example.service.PlayFiPlaybackController.isScreenRecordingActive.value,
+                            )
                             runtime.videoSessionFx.attach(
                                 mediaPlayer = mp,
                                 initialConfig = com.example.service.PlayFiPlaybackController.audioFxConfig.value,
@@ -1339,6 +1343,7 @@ private fun RealVideoPlaybackEngine(
             runtime.videoAudioPlayer = pcmVideoAudio
             runtime.observedAudioPlayer = pcmVideoAudio
             pcmVideoAudio.setHeadphonesConnected(com.example.service.PlayFiPlaybackController.headphonesConnected.value)
+            pcmVideoAudio.setScreenRecordingMuted(com.example.service.PlayFiPlaybackController.isScreenRecordingActive.value)
             pcmVideoAudio.start()
 
             runtime.mediaPlayer = mp
@@ -1353,10 +1358,11 @@ private fun RealVideoPlaybackEngine(
                     mp.setDataSource(context, parsedUri)
                 }
                 mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build(),
+                    com.example.audio.PlayFiScreenRecordingGuard.applyNoCapturePolicy(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
+                    ).build(),
                 )
                 mp.setVolume(0f, 0f)
                 mp.setSurface(surface)
@@ -1636,6 +1642,14 @@ private fun RealVideoPlaybackEngine(
             audioPlayer.setDucking(isAudioDucked)
         } else if (runtime.observedUsingFallbackFx) {
             runtime.videoSessionFx.setDucking(isAudioDucked)
+        }
+    }
+    LaunchedEffect(isScreenRecordingActive, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {
+        val audioPlayer = runtime.observedAudioPlayer
+        if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
+            audioPlayer.setScreenRecordingMuted(isScreenRecordingActive)
+        } else if (runtime.observedUsingFallbackFx) {
+            runtime.videoSessionFx.setScreenRecordingMuted(isScreenRecordingActive)
         }
     }
 

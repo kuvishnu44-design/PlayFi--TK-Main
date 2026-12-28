@@ -61,10 +61,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -91,6 +93,7 @@ import com.example.ui.theme.PlayFiBlue
 import com.example.ui.theme.SubtleDivider
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.util.PlayFiAppInfo
 
 @Composable
 fun SearchOverlay(
@@ -947,6 +950,9 @@ fun AddToPlaylistDialog(
 
 @Composable
 fun AboutPlayFiDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val appInfo = remember(context) { PlayFiAppInfo.resolve(context) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CharcoalSurface,
@@ -958,17 +964,33 @@ fun AboutPlayFiDialog(onDismiss: () -> Unit) {
                     modifier = Modifier.size(28.dp),
                 )
                 Spacer(modifier = Modifier.width(10.dp))
-                Text("PlayFi – TEK INFINE", style = MaterialTheme.typography.titleMedium)
+                Text(appInfo.appDisplayName, style = MaterialTheme.typography.titleMedium)
             }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Version 1.0", style = MaterialTheme.typography.bodyMedium)
-                Text("Package: com.tekinfine.playfi", style = MaterialTheme.typography.bodySmall)
+                Text(appInfo.brandName, style = MaterialTheme.typography.titleSmall, color = PlayFiBlue)
+                Text(
+                    stringResource(R.string.about_value_version_format, appInfo.versionName, appInfo.versionCode),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    stringResource(R.string.privacy_policy_updated_label, appInfo.updatedDate),
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    "Premium audio and video player featuring AudioFX sound tuning, smart library filters, cast controls, and crisp charcoal design.",
+                    stringResource(R.string.about_app_summary),
                     style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = appInfo.contactEmail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PlayFiBlue,
+                    modifier = Modifier.clickable {
+                        PlayFiAppInfo.openContactEmail(context, appInfo.contactEmail)
+                    },
                 )
             }
         },
