@@ -83,6 +83,10 @@ class PlayFiSessionAudioFx {
         isDucked = ducked
         transportScale = initialTransportScale.coerceIn(0f, 1f)
         lastConfig = initialConfig
+        // Always invalidate cached MediaPlayer volume so a reused audioSessionId or a player
+        // previously muted via mp.setVolume(0f, 0f) is guaranteed to be unmuted.
+        lastAppliedLeftGain = Float.NaN
+        lastAppliedRightGain = Float.NaN
 
         if (sessionId <= 0 || sessionId == attachedSessionId) {
             applyConfig(initialConfig)

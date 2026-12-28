@@ -199,6 +199,41 @@ object PlayFiPlaybackController {
             }
         }
     }
+    interface ExternalVideoAudioSink {
+        fun applyConfig(config: AudioFxConfig)
+        fun onOutputRouteChanged(
+            route: AudioOutputRoute,
+            preferredDevice: AudioDeviceInfo?,
+            forceRecovery: Boolean,
+        )
+        fun setDucking(ducked: Boolean)
+        fun setScreenRecordingMuted(muted: Boolean)
+    }
+
+    @Volatile
+    private var externalVideoAudioSink: ExternalVideoAudioSink? = null
+
+    fun registerExternalVideoAudioSink(sink: ExternalVideoAudioSink) {
+        externalVideoAudioSink = sink
+        sink.applyConfig(_audioFxConfig.value)
+        val route = _activeOutputRoute.value
+        if (route != AudioOutputRoute.UNKNOWN) {
+            sink.onOutputRouteChanged(
+                route = route,
+                preferredDevice = preferredOutputDeviceFor(route),
+                forceRecovery = false,
+            )
+        }
+        sink.setDucking(_state.value.isDucked)
+        sink.setScreenRecordingMuted(_isScreenRecordingActive.value)
+    }
+
+    fun unregisterExternalVideoAudioSink(sink: ExternalVideoAudioSink) {
+        if (externalVideoAudioSink === sink) {
+            externalVideoAudioSink = null
+        }
+    }
+
     private val fallbackSessionFx = PlayFiSessionAudioFx()
     private var pcmAudioPlayer: PlayFiPcmAudioPlayer? = null
     private var pcmAudioUri: String? = null
@@ -569,6 +604,7 @@ object PlayFiPlaybackController {
         _audioFxConfig.value = liveDspConfig
         audioEngineInstance?.applyConfig(liveDspConfig)
         pcmAudioPlayer?.applyConfig(liveDspConfig)
+        externalVideoAudioSink?.applyConfig(liveDspConfig)
         fallbackSessionFx.applyConfig(liveDspConfig)
     }
 
@@ -744,6 +780,11 @@ object PlayFiPlaybackController {
             preferredDevice = preferred,
             forceRecovery = forceRecovery,
         )
+        externalVideoAudioSink?.onOutputRouteChanged(
+            route = route,
+            preferredDevice = preferred,
+            forceRecovery = forceRecovery,
+        )
         applyFallbackMediaPlayerRoute(
             mp = mediaPlayer,
             route = route,
@@ -846,6 +887,7 @@ object PlayFiPlaybackController {
         _audioFxConfig.value = config
         audioEngineInstance?.applyConfig(config)
         pcmAudioPlayer?.applyConfig(config)
+        externalVideoAudioSink?.applyConfig(config)
         fallbackSessionFx.applyConfig(config)
     }
 
@@ -934,6 +976,7 @@ object PlayFiPlaybackController {
         if (_state.value.isDucked == ducked) return
         audioEngineInstance?.setDucking(ducked)
         pcmAudioPlayer?.setDucking(ducked)
+        externalVideoAudioSink?.setDucking(ducked)
         fallbackSessionFx.setDucking(ducked)
         _state.update { it.copy(isDucked = ducked) }
     }
@@ -947,6 +990,7 @@ object PlayFiPlaybackController {
         _isScreenRecordingActive.value = active
         audioEngineInstance?.setScreenRecordingMuted(active)
         pcmAudioPlayer?.setScreenRecordingMuted(active)
+        externalVideoAudioSink?.setScreenRecordingMuted(active)
         fallbackSessionFx.setScreenRecordingMuted(active)
     }
 
@@ -3016,6 +3060,7 @@ object PlayFiPlaybackController {
      */
     internal fun resetForTesting(context: Context, clearPersistedPrefs: Boolean = true) {
         synchronized(playbackLock) {
+            externalVideoAudioSink = null
             releaseRealAudioPlayers()
             stopEngineAndTicker(keepWarm = false)
             abandonAudioFocus()

@@ -47,6 +47,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.audio.AudioFxConfig
 import com.example.audio.AudioOutputRoute
 import com.example.audio.PlayFiPcmAudioPlayer
 import com.example.audio.PlayFiScreenRecordingGuard
@@ -194,6 +195,9 @@ private class SharedVideoPlaybackRuntime(
 
     @Volatile
     var videoAudioPlayer: PlayFiPcmAudioPlayer? = null
+
+    @Volatile
+    var externalAudioSink: PlayFiPlaybackController.ExternalVideoAudioSink? = null
 
     @Volatile
     var usingFallbackSessionFx: Boolean = false
@@ -744,6 +748,8 @@ private fun SharedRealVideoEngine(
         runtime.currentDriftRatio = 1.0f
         runtime.usingFallbackSessionFx = false
         runtime.observedUsingFallbackFx = false
+        runtime.externalAudioSink?.let { PlayFiPlaybackController.unregisterExternalVideoAudioSink(it) }
+        runtime.externalAudioSink = null
         runtime.videoAudioPlayer = null
         runtime.observedAudioPlayer = null
         runtime.videoSessionFx.release()
@@ -886,17 +892,62 @@ private fun SharedRealVideoEngine(
             )
             runtime.videoAudioPlayer = pcmVideoAudio
             runtime.observedAudioPlayer = pcmVideoAudio
-            val initialRoute = PlayFiPlaybackController.activeOutputRoute.value
-            if (initialRoute != AudioOutputRoute.UNKNOWN) {
-                pcmVideoAudio.onOutputRouteChanged(
-                    route = initialRoute,
-                    preferredDevice = PlayFiPlaybackController.preferredOutputDeviceFor(initialRoute),
-                    forceRecovery = false,
-                )
-            } else {
+            val sink = object : PlayFiPlaybackController.ExternalVideoAudioSink {
+                override fun applyConfig(config: AudioFxConfig) {
+                    if (!runtime.usingFallbackSessionFx) {
+                        runtime.videoAudioPlayer?.applyConfig(config)
+                    } else {
+                        runtime.videoSessionFx.applyConfig(config)
+                    }
+                }
+
+                override fun onOutputRouteChanged(
+                    route: AudioOutputRoute,
+                    preferredDevice: android.media.AudioDeviceInfo?,
+                    forceRecovery: Boolean,
+                ) {
+                    if (!runtime.usingFallbackSessionFx) {
+                        runtime.videoAudioPlayer?.onOutputRouteChanged(
+                            route = route,
+                            preferredDevice = preferredDevice,
+                            forceRecovery = forceRecovery,
+                        )
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && runtime.isPlayerPrepared) {
+                        val activeMp = runtime.mediaPlayer
+                        if (activeMp != null) {
+                            runCatching {
+                                if (!activeMp.setPreferredDevice(preferredDevice) && preferredDevice != null) {
+                                    activeMp.setPreferredDevice(null)
+                                }
+                            }.onFailure {
+                                if (preferredDevice != null) runCatching { activeMp.setPreferredDevice(null) }
+                            }
+                        }
+                    }
+                }
+
+                override fun setDucking(ducked: Boolean) {
+                    if (!runtime.usingFallbackSessionFx) {
+                        runtime.videoAudioPlayer?.setDucking(ducked)
+                    } else {
+                        runtime.videoSessionFx.setDucking(ducked)
+                    }
+                }
+
+                override fun setScreenRecordingMuted(muted: Boolean) {
+                    if (!runtime.usingFallbackSessionFx) {
+                        runtime.videoAudioPlayer?.setScreenRecordingMuted(muted)
+                    } else {
+                        runtime.videoSessionFx.setScreenRecordingMuted(muted)
+                    }
+                }
+            }
+            runtime.externalAudioSink?.let { PlayFiPlaybackController.unregisterExternalVideoAudioSink(it) }
+            runtime.externalAudioSink = sink
+            if (PlayFiPlaybackController.activeOutputRoute.value == AudioOutputRoute.UNKNOWN) {
                 pcmVideoAudio.setHeadphonesConnected(PlayFiPlaybackController.headphonesConnected.value)
             }
-            pcmVideoAudio.setScreenRecordingMuted(PlayFiPlaybackController.isScreenRecordingActive.value)
+            PlayFiPlaybackController.registerExternalVideoAudioSink(sink)
             pcmVideoAudio.start()
 
             runtime.mediaPlayer = mp
