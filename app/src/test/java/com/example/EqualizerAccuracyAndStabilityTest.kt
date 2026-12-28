@@ -470,17 +470,17 @@ class EqualizerAccuracyAndStabilityTest {
 
         // Strict mid-bass isolation (80-160 Hz) even at maximum +20 dB boost
         assertTrue("42Hz +20dB must center at 42Hz (+20dB), got ${map42[42.0]}", map42[42.0]!! > 19.7)
-        assertTrue("42Hz +20dB must not bleed into 64Hz (${map42[64.0]} dB)", map42[64.0]!! < 2.5)
-        assertTrue("42Hz +20dB must stay <1.2 dB at 80Hz (${map42[80.0]} dB)", map42[80.0]!! < 1.2)
-        assertTrue("42Hz +20dB must stay <0.7 dB at 100Hz (${map42[100.0]} dB)", map42[100.0]!! < 0.7)
-        assertTrue("42Hz +20dB must stay <0.4 dB at 128-160Hz (${map42[128.0]} / ${map42[160.0]} dB)", map42[128.0]!! < 0.4 && map42[160.0]!! < 0.3)
+        assertTrue("42Hz +20dB must not bleed into 64Hz (${map42[64.0]} dB)", map42[64.0]!! < 2.0)
+        assertTrue("42Hz +20dB must stay <0.95 dB at 80Hz (${map42[80.0]} dB)", map42[80.0]!! < 0.95)
+        assertTrue("42Hz +20dB must stay <0.55 dB at 100Hz (${map42[100.0]} dB)", map42[100.0]!! < 0.55)
+        assertTrue("42Hz +20dB must stay <0.30 dB at 128-160Hz (${map42[128.0]} / ${map42[160.0]} dB)", map42[128.0]!! < 0.30 && map42[160.0]!! < 0.25)
 
         assertTrue("64Hz +20dB must center at 64Hz (+20dB), got ${map64[64.0]}", map64[64.0]!! > 19.7)
-        assertTrue("64Hz +20dB must not interfere with 42Hz (${map64[42.0]} dB)", map64[42.0]!! < 2.2)
-        assertTrue("64Hz +20dB must drop sharply by 80Hz (${map64[80.0]} dB)", map64[80.0]!! < 4.8)
-        assertTrue("64Hz +20dB must stay <1.8 dB at 100Hz (${map64[100.0]} dB)", map64[100.0]!! < 1.8)
-        assertTrue("64Hz +20dB must stay <0.9 dB at 128Hz (${map64[128.0]} dB)", map64[128.0]!! < 0.9)
-        assertTrue("64Hz +20dB must stay <0.5 dB at 160Hz (${map64[160.0]} dB)", map64[160.0]!! < 0.5)
+        assertTrue("64Hz +20dB must not interfere with 42Hz (${map64[42.0]} dB)", map64[42.0]!! < 1.7)
+        assertTrue("64Hz +20dB must drop sharply by 80Hz (${map64[80.0]} dB)", map64[80.0]!! < 4.3)
+        assertTrue("64Hz +20dB must stay <1.5 dB at 100Hz (${map64[100.0]} dB)", map64[100.0]!! < 1.5)
+        assertTrue("64Hz +20dB must stay <0.7 dB at 128Hz (${map64[128.0]} dB)", map64[128.0]!! < 0.7)
+        assertTrue("64Hz +20dB must stay <0.4 dB at 160Hz (${map64[160.0]} dB)", map64[160.0]!! < 0.4)
 
         // Check louder playback sweep (amp=0.25) -> 42/64 Hz peaks remain strictly below 80-160 Hz mid-bass
         val loud42At42 = measureToneGainDb(42.0, cfg42, base, amp = 0.25)

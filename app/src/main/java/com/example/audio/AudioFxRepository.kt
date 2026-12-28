@@ -12,62 +12,102 @@ class AudioFxRepository(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun loadActiveDestination(): AudioFxDestination {
+    fun loadActiveDestination(): AudioFxDestination = synchronized(storeLock) {
         val key = prefs.getString(KEY_ACTIVE_DESTINATION, AudioFxDestination.AUDIO.key)
-        return AudioFxDestination.entries.firstOrNull { it.key == key } ?: AudioFxDestination.AUDIO
+        AudioFxDestination.entries.firstOrNull { it.key == key } ?: AudioFxDestination.AUDIO
     }
 
     fun saveActiveDestination(destination: AudioFxDestination) {
-        prefs.edit().putString(KEY_ACTIVE_DESTINATION, destination.key).apply()
-    }
-
-    fun loadConfig(destination: AudioFxDestination): AudioFxConfig {
-        val fallback = loadDefaultConfig(destination)
-        val raw = prefs.getString(KEY_DEST_PREFIX + destination.key, null)
-            ?: return fallback
-        return decodeValidatedConfig(raw, destination, fallback) {
-            saveConfig(destination, fallback)
+        synchronized(storeLock) {
+            prefs.edit().putString(KEY_ACTIVE_DESTINATION, destination.key).apply()
         }
     }
 
-    fun saveConfig(destination: AudioFxDestination, config: AudioFxConfig) {
-        prefs.edit()
-            .putString(KEY_DEST_PREFIX + destination.key, encodeConfig(config).toString())
-            .apply()
+    fun loadConfig(destination: AudioFxDestination): AudioFxConfig = synchronized(storeLock) {
+        val fallback = loadDefaultConfigLocked(destination)
+        val raw = prefs.getString(KEY_DEST_PREFIX + destination.key, null)
+            ?: return@synchronized fallback
+        decodeValidatedConfig(
+            raw = raw,
+            destination = destination,
+            fallbackOnInvalid = fallback,
+            fieldFallback = BuiltInPresets.defaultConfigFor(destination),
+        ) {
+            saveConfigLocked(destination, fallback, commit = false)
+        }
     }
 
-    fun loadDefaultConfig(destination: AudioFxDestination): AudioFxConfig {
+    fun saveConfig(destination: AudioFxDestination, config: AudioFxConfig, commit: Boolean = false) {
+        synchronized(storeLock) {
+            saveConfigLocked(destination, config, commit)
+        }
+    }
+
+    private fun saveConfigLocked(destination: AudioFxDestination, config: AudioFxConfig, commit: Boolean) {
+        val editor = prefs.edit()
+            .putString(KEY_DEST_PREFIX + destination.key, encodeConfig(config).toString())
+        if (commit) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
+    }
+
+    fun loadDefaultConfig(destination: AudioFxDestination): AudioFxConfig = synchronized(storeLock) {
+        loadDefaultConfigLocked(destination)
+    }
+
+    private fun loadDefaultConfigLocked(destination: AudioFxDestination): AudioFxConfig {
         val factoryDefault = BuiltInPresets.defaultConfigFor(destination)
         val raw = prefs.getString(KEY_DEFAULT_PREFIX + destination.key, null)
             ?: return factoryDefault
-        return decodeValidatedConfig(raw, destination, factoryDefault) {
-            clearDefaultConfig(destination)
+        return decodeValidatedConfig(
+            raw = raw,
+            destination = destination,
+            fallbackOnInvalid = factoryDefault,
+            fieldFallback = factoryDefault,
+        ) {
+            clearDefaultConfigLocked(destination)
         }
     }
 
     fun saveDefaultConfig(destination: AudioFxDestination, config: AudioFxConfig) {
-        prefs.edit()
-            .putString(KEY_DEFAULT_PREFIX + destination.key, encodeConfig(config).toString())
-            .apply()
+        synchronized(storeLock) {
+            // Atomically replace the single active default snapshot for this destination.
+            prefs.edit()
+                .putString(KEY_DEFAULT_PREFIX + destination.key, encodeConfig(config).toString())
+                .commit()
+        }
     }
 
-    fun hasCustomDefault(destination: AudioFxDestination): Boolean =
+    fun hasCustomDefault(destination: AudioFxDestination): Boolean = synchronized(storeLock) {
         prefs.contains(KEY_DEFAULT_PREFIX + destination.key)
+    }
 
     fun clearDefaultConfig(destination: AudioFxDestination) {
-        prefs.edit().remove(KEY_DEFAULT_PREFIX + destination.key).apply()
+        synchronized(storeLock) {
+            clearDefaultConfigLocked(destination)
+        }
     }
 
-    fun loadCustomDefaultDestinations(): Set<AudioFxDestination> =
-        AudioFxDestination.entries.filterTo(mutableSetOf()) { hasCustomDefault(it) }
+    private fun clearDefaultConfigLocked(destination: AudioFxDestination) {
+        prefs.edit().remove(KEY_DEFAULT_PREFIX + destination.key).commit()
+    }
+
+    fun loadCustomDefaultDestinations(): Set<AudioFxDestination> = synchronized(storeLock) {
+        AudioFxDestination.entries.filterTo(mutableSetOf()) {
+            prefs.contains(KEY_DEFAULT_PREFIX + it.key)
+        }
+    }
 
     private fun decodeValidatedConfig(
         raw: String,
         destination: AudioFxDestination,
-        fallback: AudioFxConfig,
+        fallbackOnInvalid: AudioFxConfig,
+        fieldFallback: AudioFxConfig,
         onInvalidId: () -> Unit,
     ): AudioFxConfig = try {
-        val decoded = decodeConfig(JSONObject(raw), fallback)
+        val decoded = decodeConfig(JSONObject(raw), fieldFallback)
         val isBuiltInAllowed = decoded.selectedPresetId == BuiltInPresets.NORMAL_ID ||
             decoded.selectedPresetId == BuiltInPresets.NORMAL_REVERB_ID ||
             decoded.selectedPresetId == BuiltInPresets.FLAT_ID ||
@@ -91,15 +131,15 @@ class AudioFxRepository(context: Context) {
             decoded
         } else {
             onInvalidId()
-            fallback
+            fallbackOnInvalid
         }
     } catch (_: Throwable) {
-        fallback
+        fallbackOnInvalid
     }
 
-    fun loadCustomPresets(): List<AudioFxPreset> {
-        val raw = prefs.getString(KEY_CUSTOM_PRESETS, null) ?: return emptyList()
-        return try {
+    fun loadCustomPresets(): List<AudioFxPreset> = synchronized(storeLock) {
+        val raw = prefs.getString(KEY_CUSTOM_PRESETS, null) ?: return@synchronized emptyList()
+        try {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -150,7 +190,9 @@ class AudioFxRepository(context: Context) {
             preset.adjust?.let { obj.put("adjust", encodeAdjust(it)) }
             arr.put(obj)
         }
-        prefs.edit().putString(KEY_CUSTOM_PRESETS, arr.toString()).apply()
+        synchronized(storeLock) {
+            prefs.edit().putString(KEY_CUSTOM_PRESETS, arr.toString()).commit()
+        }
     }
 
     private fun encodeConfig(config: AudioFxConfig): JSONObject {
@@ -291,6 +333,7 @@ class AudioFxRepository(context: Context) {
     }
 
     companion object {
+        private val storeLock = Any()
         private const val PREFS_NAME = "playfi_audiofx_store"
         private const val KEY_ACTIVE_DESTINATION = "active_destination"
         private const val KEY_DEST_PREFIX = "config_"

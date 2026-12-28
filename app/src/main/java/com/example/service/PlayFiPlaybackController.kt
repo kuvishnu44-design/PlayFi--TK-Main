@@ -231,6 +231,10 @@ object PlayFiPlaybackController {
         }
     }
 
+    private val destinationConfigsLock = Any()
+    @Volatile
+    private var activeAudioFxDestination: AudioFxDestination = AudioFxDestination.AUDIO
+    private val destinationConfigs = java.util.EnumMap<AudioFxDestination, AudioFxConfig>(AudioFxDestination::class.java)
     private val _audioFxConfig = MutableStateFlow(BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO))
     val audioFxConfig: StateFlow<AudioFxConfig> = _audioFxConfig.asStateFlow()
 
@@ -275,13 +279,19 @@ object PlayFiPlaybackController {
                 isInitialized = true
                 runCatching {
                     val repo = AudioFxRepository(ctx)
+                    val loadedByDest = AudioFxDestination.entries.associateWith { repo.loadConfig(it) }
                     val persistedDest = repo.loadActiveDestination()
                     val effectiveDest = if (persistedDest == AudioFxDestination.AUDIO && _inbuiltSpeakerActive.value) {
                         AudioFxDestination.SPEAKER
                     } else {
                         persistedDest
                     }
-                    val savedFx = repo.loadConfig(effectiveDest)
+                    val savedFx = loadedByDest[effectiveDest] ?: BuiltInPresets.defaultConfigFor(effectiveDest)
+                    synchronized(destinationConfigsLock) {
+                        destinationConfigs.clear()
+                        destinationConfigs.putAll(loadedByDest)
+                        activeAudioFxDestination = effectiveDest
+                    }
                     _audioFxConfig.value = savedFx
                     audioEngine.applyConfig(savedFx)
                     fallbackSessionFx.applyConfig(savedFx)
@@ -445,12 +455,28 @@ object PlayFiPlaybackController {
         }
     }
 
-    fun applyAudioFxConfig(config: AudioFxConfig) {
-        if (_audioFxConfig.value == config) return
+    fun updateDestinationConfig(destination: AudioFxDestination, config: AudioFxConfig) {
+        synchronized(destinationConfigsLock) {
+            destinationConfigs[destination] = config
+        }
+    }
+
+    fun applyAudioFxConfig(destination: AudioFxDestination, config: AudioFxConfig) {
+        val changed: Boolean
+        synchronized(destinationConfigsLock) {
+            activeAudioFxDestination = destination
+            destinationConfigs[destination] = config
+            changed = _audioFxConfig.value != config
+        }
+        if (!changed) return
         _audioFxConfig.value = config
         audioEngine.applyConfig(config)
         pcmAudioPlayer?.applyConfig(config)
         fallbackSessionFx.applyConfig(config)
+    }
+
+    fun applyAudioFxConfig(config: AudioFxConfig) {
+        applyAudioFxConfig(activeAudioFxDestination, config)
     }
 
     private fun registerHeadphoneDetection() {
@@ -481,28 +507,40 @@ object PlayFiPlaybackController {
             pcmAudioPlayer?.setHeadphonesConnected(connected)
             return
         }
+        // Ignore transient empty-output callback frames so track transitions/handoffs never flip presets.
+        if (!connected && !inbuiltSpeakerActive) {
+            return
+        }
         _headphonesConnected.value = connected
         _inbuiltSpeakerActive.value = inbuiltSpeakerActive
         audioEngine.setHeadphonesConnected(connected)
         pcmAudioPlayer?.setHeadphonesConnected(connected)
         val ctx = appContext
-        if (ctx != null && _state.value.activeVideoOverlayId == null) {
+        if (ctx != null &&
+            _state.value.activeVideoOverlayId == null &&
+            activeAudioFxDestination != AudioFxDestination.VIDEO
+        ) {
             when {
                 inbuiltSpeakerActive && !prevSpeakerActive -> {
-                    applyDestinationConfigFromRepo(ctx, AudioFxDestination.SPEAKER)
+                    applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.SPEAKER)
                 }
                 connected && prevSpeakerActive -> {
-                    applyDestinationConfigFromRepo(ctx, AudioFxDestination.AUDIO)
+                    applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.AUDIO)
                 }
             }
         }
     }
 
-    private fun applyDestinationConfigFromRepo(ctx: Context, destination: AudioFxDestination) {
+    private fun applyDestinationConfigFromLiveOrRepo(ctx: Context, destination: AudioFxDestination) {
+        val cached = synchronized(destinationConfigsLock) { destinationConfigs[destination] }
+        if (cached != null) {
+            applyAudioFxConfig(destination, cached)
+            return
+        }
         runCatching {
             val repo = AudioFxRepository(ctx)
             val cfg = repo.loadConfig(destination)
-            applyAudioFxConfig(cfg)
+            applyAudioFxConfig(destination, cfg)
         }
     }
 
@@ -1787,6 +1825,8 @@ object PlayFiPlaybackController {
             },
         )
         pcmAudioPlayer = pcmPlayer
+        // Re-sync in case applyAudioFxConfig ran between capturing initialConfig and publishing pcmAudioPlayer.
+        pcmPlayer.applyConfig(_audioFxConfig.value)
         pcmPlayer.setHeadphonesConnected(_headphonesConnected.value)
         if (startPaused) {
             pcmPlayer.pause()
@@ -2637,6 +2677,10 @@ object PlayFiPlaybackController {
                 context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
             }
             _state.value = PlaybackSnapshot()
+            synchronized(destinationConfigsLock) {
+                activeAudioFxDestination = AudioFxDestination.AUDIO
+                destinationConfigs.clear()
+            }
             _audioFxConfig.value = BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
             _headphonesConnected.value = false
             _inbuiltSpeakerActive.value = false
