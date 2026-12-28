@@ -208,7 +208,7 @@ class PlayFiVideoGlTextureView(
         if (thread != null) {
             thread.requestStop()
             if (Thread.currentThread() !== thread) {
-                runCatching { thread.join(600L) }
+                runCatching { thread.join(250L) }
             }
         }
         val fallback = directFallbackSurface
@@ -323,7 +323,7 @@ class PlayFiVideoGlTextureView(
                     }
 
                     if (doSize) {
-                        renderer.onSurfaceChanged(null, curW, curH)
+                        renderer.onSurfaceChangedDirect(curW, curH)
                     }
                     renderer.onDrawFrame(null)
                     val display = eglDisplay
@@ -423,7 +423,7 @@ class PlayFiVideoGlTextureView(
                 if (eglContext != EGL10.EGL_NO_CONTEXT) {
                     runCatching { localEgl.eglDestroyContext(display, eglContext) }
                 }
-                runCatching { localEgl.eglTerminate(display) }
+                // Do NOT call eglTerminate on EGL_DEFAULT_DISPLAY: it is shared process-wide with HWUI/Compose.
             }
             eglSurface = EGL10.EGL_NO_SURFACE
             eglContext = EGL10.EGL_NO_CONTEXT

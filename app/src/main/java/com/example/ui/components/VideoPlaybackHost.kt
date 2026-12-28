@@ -623,7 +623,7 @@ private fun SharedRealVideoEngine(
 
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
+                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST_SYNC)
             } else {
                 player.seekTo(targetMs.toInt())
             }
@@ -1034,7 +1034,7 @@ private fun SharedRealVideoEngine(
                     if (clampedStartMs > 0L) {
                         runCatching {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                player.seekTo(clampedStartMs, MediaPlayer.SEEK_CLOSEST)
+                                player.seekTo(clampedStartMs, MediaPlayer.SEEK_CLOSEST_SYNC)
                             } else {
                                 player.seekTo(clampedStartMs.toInt())
                             }
@@ -1308,7 +1308,7 @@ private fun SharedRealVideoEngine(
                 runtime.lastScrubPreviewSeekWallMs = SystemClock.elapsedRealtime()
                 runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        mp.seekTo(previewMs, MediaPlayer.SEEK_CLOSEST)
+                        mp.seekTo(previewMs, MediaPlayer.SEEK_PREVIOUS_SYNC)
                     } else {
                         mp.seekTo(previewMs.toInt())
                     }

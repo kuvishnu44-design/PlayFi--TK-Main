@@ -91,7 +91,12 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val initial = _uiState.value
-        PlayFiPlaybackController.ensureInitialized(application.applicationContext, initial.mediaItems)
+        PlayFiPlaybackController.ensureInitialized(
+            context = application.applicationContext,
+            initialCatalog = initial.mediaItems,
+            preloadedDestinationConfigs = initial.destinationConfigs,
+            preloadedActiveDestination = initial.activeAudioFxDestination,
+        )
         val initialRoute = PlayFiPlaybackController.activeOutputRoute.value
         val initialDest = when {
             initialRoute == AudioOutputRoute.INBUILT_SPEAKER &&
@@ -102,10 +107,12 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         }
         val initialAudioFxCfg = initial.destinationConfigs[initialDest]
             ?: BuiltInPresets.defaultConfigFor(initialDest)
-        initial.destinationConfigs.forEach { (dest, cfg) ->
-            PlayFiPlaybackController.updateDestinationConfig(dest, cfg)
+        if (PlayFiPlaybackController.audioFxConfig.value != initialAudioFxCfg) {
+            initial.destinationConfigs.forEach { (dest, cfg) ->
+                PlayFiPlaybackController.updateDestinationConfig(dest, cfg)
+            }
+            PlayFiPlaybackController.applyAudioFxConfig(initialDest, initialAudioFxCfg)
         }
-        PlayFiPlaybackController.applyAudioFxConfig(initialDest, initialAudioFxCfg)
         // Reconnect UI state immediately to any active background playback session
         val snap = PlayFiPlaybackController.state.value
         _uiState.update { state ->

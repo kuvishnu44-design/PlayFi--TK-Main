@@ -39,7 +39,9 @@ import com.example.R
 import com.example.ui.theme.PlusJakartaSans
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * PlayFi branded launch splash screen rendered on pure black to blend seamlessly
@@ -55,19 +57,28 @@ fun PlayFiSplashScreen(
     val textAlpha = remember { Animatable(0f) }
 
     LaunchedEffect(Unit) {
-        logoAlpha.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
-        )
-        logoScale.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 560, easing = FastOutSlowInEasing),
-        )
-        textAlpha.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
-        )
-        delay(1_100L)
+        coroutineScope {
+            launch {
+                logoAlpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                )
+            }
+            launch {
+                logoScale.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                )
+            }
+            launch {
+                delay(60L)
+                textAlpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                )
+            }
+        }
+        delay(250L)
         onFinished()
     }
 

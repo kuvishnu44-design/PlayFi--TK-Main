@@ -305,7 +305,12 @@ object PlayFiPlaybackController {
     @Volatile
     private var lastPersistPositionSeconds = -1
 
-    fun ensureInitialized(context: Context, initialCatalog: List<MediaItem>? = null) {
+    fun ensureInitialized(
+        context: Context,
+        initialCatalog: List<MediaItem>? = null,
+        preloadedDestinationConfigs: Map<AudioFxDestination, AudioFxConfig>? = null,
+        preloadedActiveDestination: AudioFxDestination? = null,
+    ) {
         synchronized(playbackLock) {
             val ctx = context.applicationContext
             if (appContext == null) {
@@ -318,9 +323,10 @@ object PlayFiPlaybackController {
                 isInitialized = true
                 PlayFiScreenRecordingGuard.applyGlobalNoCapturePolicy(audioManager)
                 runCatching {
-                    val repo = AudioFxRepository(ctx)
-                    val loadedByDest = AudioFxDestination.entries.associateWith { repo.loadConfig(it) }
-                    val persistedDest = repo.loadActiveDestination()
+                    val repo by lazy(LazyThreadSafetyMode.NONE) { AudioFxRepository(ctx) }
+                    val loadedByDest = preloadedDestinationConfigs?.takeIf { it.isNotEmpty() }
+                        ?: AudioFxDestination.entries.associateWith { repo.loadConfig(it) }
+                    val persistedDest = preloadedActiveDestination ?: repo.loadActiveDestination()
                     val effectiveDest = when {
                         persistedDest == AudioFxDestination.AUDIO &&
                             _activeOutputRoute.value == AudioOutputRoute.INBUILT_SPEAKER -> AudioFxDestination.SPEAKER

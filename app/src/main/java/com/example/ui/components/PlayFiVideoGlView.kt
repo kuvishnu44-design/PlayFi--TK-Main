@@ -412,10 +412,14 @@ internal class PlayFiVideoGlRenderer(
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        onSurfaceChangedDirect(width, height)
+        requestRenderCallback()
+    }
+
+    internal fun onSurfaceChangedDirect(width: Int, height: Int) {
         viewWidth = width.coerceAtLeast(1)
         viewHeight = height.coerceAtLeast(1)
         GLES20.glViewport(0, 0, viewWidth, viewHeight)
-        requestRenderCallback()
     }
 
     override fun onDrawFrame(gl: GL10?) {
