@@ -1,7 +1,12 @@
 package com.example.service
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -128,6 +133,8 @@ object PlayFiPlaybackController {
     private const val VIDEO_RESUME_MIN_MS = 1_000L
     private const val VIDEO_RESUME_END_MARGIN_MS = 2_000L
     private const val MAX_SAVED_VIDEO_POSITIONS = 100
+    private const val ROUTE_SETTLE_REFRESH_MS = 180L
+    private const val ROUTE_SETTLE_FOLLOWUP_MS = 450L
 
     private val playbackLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -248,16 +255,39 @@ object PlayFiPlaybackController {
     val inbuiltSpeakerActive: StateFlow<Boolean> = _inbuiltSpeakerActive.asStateFlow()
     private val _isScreenRecordingActive = MutableStateFlow(false)
     val isScreenRecordingActive: StateFlow<Boolean> = _isScreenRecordingActive.asStateFlow()
+    private val _outputRouteChangeSeq = MutableStateFlow(0L)
+    val outputRouteChangeSeq: StateFlow<Long> = _outputRouteChangeSeq.asStateFlow()
     @Volatile
     private var lastAppliedLiveDspConfig: AudioFxConfig? = null
     private var audioDeviceCallbackRegistered = false
+    private var outputBroadcastReceiverRegistered = false
+    private val routeSettleRunnable = Runnable {
+        refreshHeadphonesConnected(forceRouteRecovery = true)
+    }
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            refreshHeadphonesConnected()
+            handleAudioDevicesChanged()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            refreshHeadphonesConnected()
+            handleAudioDevicesRemoved(removedDevices)
+        }
+    }
+    private val audioOutputReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> handleOutputBecomingNoisy()
+                Intent.ACTION_HEADSET_PLUG -> {
+                    val state = intent.getIntExtra("state", -1)
+                    if (state == 0) {
+                        handleWiredHeadsetDisconnected()
+                    } else if (state == 1) {
+                        handleAudioDevicesChanged()
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> handleUsbDeviceDetached(intent)
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> handleAudioDevicesChanged()
+            }
         }
     }
 
@@ -282,8 +312,8 @@ object PlayFiPlaybackController {
                 appContext = ctx
                 audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 PlayFiScreenRecordingGuard.applyGlobalNoCapturePolicy(audioManager)
-                registerHeadphoneDetection()
             }
+            registerHeadphoneDetection()
             if (!isInitialized) {
                 isInitialized = true
                 PlayFiScreenRecordingGuard.applyGlobalNoCapturePolicy(audioManager)
@@ -527,19 +557,142 @@ object PlayFiPlaybackController {
     }
 
     private fun registerHeadphoneDetection() {
-        val am = audioManager ?: return
-        refreshHeadphonesConnected()
-        if (!audioDeviceCallbackRegistered) {
+        val am = audioManager
+        if (am != null) {
+            refreshHeadphonesConnected()
+            if (!audioDeviceCallbackRegistered) {
+                runCatching {
+                    am.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+                    audioDeviceCallbackRegistered = true
+                }
+            }
+        }
+        val ctx = appContext
+        if (ctx != null && !outputBroadcastReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+                addAction(Intent.ACTION_HEADSET_PLUG)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            }
             runCatching {
-                am.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper()))
-                audioDeviceCallbackRegistered = true
+                ContextCompat.registerReceiver(
+                    ctx,
+                    audioOutputReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                outputBroadcastReceiverRegistered = true
             }
         }
     }
 
-    internal fun refreshHeadphonesConnected() {
+    private fun scheduleRouteSettleRefresh(delayMs: Long = ROUTE_SETTLE_REFRESH_MS) {
+        mainHandler.removeCallbacks(routeSettleRunnable)
+        mainHandler.postDelayed(routeSettleRunnable, delayMs)
+    }
+
+    internal fun handleAudioDevicesChanged() {
+        refreshHeadphonesConnected(forceRouteRecovery = true)
+        scheduleRouteSettleRefresh(ROUTE_SETTLE_REFRESH_MS)
+    }
+
+    internal fun handleAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+        val removedIds = HashSet<Int>()
+        var removedWiredOrUsb = false
+        if (removedDevices != null) {
+            for (device in removedDevices) {
+                removedIds.add(device.id)
+                if (isWiredOrUsbType(device.type)) {
+                    removedWiredOrUsb = true
+                }
+            }
+        }
+        val detected = detectActiveOutputRoute(
+            am = audioManager,
+            excludedDeviceIds = removedIds,
+        )
+        val resolved = when {
+            detected != AudioOutputRoute.UNKNOWN -> detected
+            removedWiredOrUsb -> AudioOutputRoute.INBUILT_SPEAKER
+            else -> AudioOutputRoute.UNKNOWN
+        }
+        setActiveOutputRouteInternal(resolved, forceRouteRecovery = true)
+        scheduleRouteSettleRefresh(ROUTE_SETTLE_REFRESH_MS)
+    }
+
+    internal fun handleWiredHeadsetDisconnected() {
+        val excluded = setOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        )
+        val detected = detectActiveOutputRoute(
+            am = audioManager,
+            excludedTypes = excluded,
+        )
+        val resolved = if (detected == AudioOutputRoute.UNKNOWN) {
+            AudioOutputRoute.INBUILT_SPEAKER
+        } else {
+            detected
+        }
+        setActiveOutputRouteInternal(resolved, forceRouteRecovery = true)
+        scheduleRouteSettleRefresh(ROUTE_SETTLE_REFRESH_MS)
+    }
+
+    internal fun handleUsbDeviceDetached(intent: Intent?) {
+        val detachedDevice: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+        val likelyAudioUsb = detachedDevice == null || isLikelyUsbAudioDevice(detachedDevice)
+        if (!likelyAudioUsb) return
+        val usbTypes = buildSet {
+            add(AudioDeviceInfo.TYPE_USB_DEVICE)
+            add(AudioDeviceInfo.TYPE_USB_ACCESSORY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                add(AudioDeviceInfo.TYPE_USB_HEADSET)
+            }
+        }
+        val detected = detectActiveOutputRoute(
+            am = audioManager,
+            excludedTypes = usbTypes,
+        )
+        val resolved = if (detected == AudioOutputRoute.UNKNOWN) {
+            AudioOutputRoute.INBUILT_SPEAKER
+        } else {
+            detected
+        }
+        setActiveOutputRouteInternal(resolved, forceRouteRecovery = true)
+        scheduleRouteSettleRefresh(ROUTE_SETTLE_REFRESH_MS)
+    }
+
+    /**
+     * Handles ACTION_AUDIO_BECOMING_NOISY when wired earphones or USB audio disconnect.
+     * PlayFi continues playback seamlessly through the built-in speaker (or any remaining
+     * active external device) with the appropriate AudioFX configuration rather than pausing
+     * or muting.
+     */
+    internal fun handleOutputBecomingNoisy() {
+        val detected = detectActiveOutputRoute(audioManager)
+        val resolved = when (detected) {
+            AudioOutputRoute.OTHER_EXTERNAL -> AudioOutputRoute.OTHER_EXTERNAL
+            AudioOutputRoute.INBUILT_SPEAKER -> AudioOutputRoute.INBUILT_SPEAKER
+            // Becoming noisy may arrive milliseconds before AudioManager drops the unplugged
+            // wired/USB device (or with an empty device list during HAL teardown). Switch
+            // immediately to the built-in speaker and let the settle refresh re-confirm.
+            AudioOutputRoute.WIRED_OR_USB,
+            AudioOutputRoute.UNKNOWN,
+            -> AudioOutputRoute.INBUILT_SPEAKER
+        }
+        setActiveOutputRouteInternal(resolved, forceRouteRecovery = true)
+        scheduleRouteSettleRefresh(ROUTE_SETTLE_FOLLOWUP_MS)
+    }
+
+    internal fun refreshHeadphonesConnected(forceRouteRecovery: Boolean = false) {
         val route = detectActiveOutputRoute(audioManager)
-        setActiveOutputRouteInternal(route)
+        setActiveOutputRouteInternal(route, forceRouteRecovery = forceRouteRecovery)
     }
 
     internal fun setHeadphonesConnectedInternal(
@@ -554,7 +707,83 @@ object PlayFiPlaybackController {
         setActiveOutputRouteInternal(route)
     }
 
-    internal fun setActiveOutputRouteInternal(route: AudioOutputRoute) {
+    internal fun preferredOutputDeviceFor(route: AudioOutputRoute): AudioDeviceInfo? {
+        if (route != AudioOutputRoute.INBUILT_SPEAKER) return null
+        return findBuiltinSpeakerDevice(audioManager)
+    }
+
+    private fun findBuiltinSpeakerDevice(am: AudioManager?): AudioDeviceInfo? {
+        if (am == null) return null
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return null
+        var safeSpeaker: AudioDeviceInfo? = null
+        for (device in outputs) {
+            when {
+                device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> return device
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> safeSpeaker = device
+            }
+        }
+        return safeSpeaker
+    }
+
+    private fun dispatchRouteToLivePlayers(route: AudioOutputRoute, forceRecovery: Boolean) {
+        val preferred = preferredOutputDeviceFor(route)
+        val connected = route == AudioOutputRoute.WIRED_OR_USB
+        audioEngine.setHeadphonesConnected(connected)
+        pcmAudioPlayer?.onOutputRouteChanged(
+            route = route,
+            preferredDevice = preferred,
+            forceRecovery = forceRecovery,
+        )
+        applyFallbackMediaPlayerRoute(
+            mp = mediaPlayer,
+            route = route,
+            preferredDevice = preferred,
+            forceRecovery = forceRecovery,
+        )
+        if (forceRecovery) {
+            _outputRouteChangeSeq.update { it + 1L }
+        }
+    }
+
+    private fun applyFallbackMediaPlayerRoute(
+        mp: MediaPlayer?,
+        route: AudioOutputRoute,
+        preferredDevice: AudioDeviceInfo?,
+        forceRecovery: Boolean,
+    ) {
+        if (mp == null || !mediaPlayerPrepared) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val ok = mp.setPreferredDevice(preferredDevice)
+                if (!ok && preferredDevice != null) {
+                    mp.setPreferredDevice(null)
+                }
+            }.onFailure {
+                if (preferredDevice != null) {
+                    runCatching { mp.setPreferredDevice(null) }
+                }
+            }
+        }
+        if (!forceRecovery) return
+        val snap = _state.value
+        if (snap.isPlaying && snap.activeVideoOverlayId == null && !_isScreenRecordingActive.value) {
+            runCatching {
+                if (!mp.isPlaying) {
+                    mp.start()
+                }
+            }
+            if (fallbackTransportScale < 0.99f) {
+                val gen = ++fallbackRampGeneration
+                startFallbackFadeIn(mp, fallbackTransportScale.coerceIn(0f, 1f), gen)
+            }
+        }
+    }
+
+    internal fun setActiveOutputRouteInternal(
+        route: AudioOutputRoute,
+        forceRouteRecovery: Boolean = false,
+    ) {
         // Ignore transient empty-output callback frames so track transitions/handoffs never flip presets.
         if (route == AudioOutputRoute.UNKNOWN) {
             return
@@ -563,15 +792,13 @@ object PlayFiPlaybackController {
         val connected = route == AudioOutputRoute.WIRED_OR_USB
         val speakerActive = route == AudioOutputRoute.INBUILT_SPEAKER
         if (prevRoute == route) {
-            audioEngine.setHeadphonesConnected(connected)
-            pcmAudioPlayer?.setHeadphonesConnected(connected)
+            dispatchRouteToLivePlayers(route, forceRecovery = forceRouteRecovery)
             return
         }
         _activeOutputRoute.value = route
         _headphonesConnected.value = connected
         _inbuiltSpeakerActive.value = speakerActive
-        audioEngine.setHeadphonesConnected(connected)
-        pcmAudioPlayer?.setHeadphonesConnected(connected)
+        dispatchRouteToLivePlayers(route, forceRecovery = true)
         val ctx = appContext ?: return
         val hasVideoOverlay = _state.value.activeVideoOverlayId != null
         when (route) {
@@ -625,7 +852,28 @@ object PlayFiPlaybackController {
         applyAudioFxConfig(destination, cfg)
     }
 
-    internal fun detectActiveOutputRoute(am: AudioManager?): AudioOutputRoute {
+    private fun isWiredOrUsbType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            type == AudioDeviceInfo.TYPE_USB_ACCESSORY ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET)
+
+    private fun isLikelyUsbAudioDevice(device: UsbDevice): Boolean {
+        if (device.deviceClass == UsbConstants.USB_CLASS_AUDIO) return true
+        for (i in 0 until device.interfaceCount) {
+            if (device.getInterface(i).interfaceClass == UsbConstants.USB_CLASS_AUDIO) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun detectActiveOutputRoute(
+        am: AudioManager?,
+        excludedDeviceIds: Set<Int> = emptySet(),
+        excludedTypes: Set<Int> = emptySet(),
+    ): AudioOutputRoute {
         if (am == null) return AudioOutputRoute.UNKNOWN
         val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
             ?: return AudioOutputRoute.UNKNOWN
@@ -634,13 +882,11 @@ object PlayFiPlaybackController {
         var hasOtherExternal = false
         var hasBuiltinSpeaker = false
         for (device in outputs) {
+            if (device.id in excludedDeviceIds) continue
             val type = device.type
+            if (type in excludedTypes) continue
             when {
-                type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-                    type == AudioDeviceInfo.TYPE_USB_ACCESSORY ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) -> {
+                isWiredOrUsbType(type) -> {
                     hasWiredOrUsb = true
                 }
                 type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
@@ -926,6 +1172,7 @@ object PlayFiPlaybackController {
         resetCycleAnchor: Boolean = true,
     ) {
         synchronized(playbackLock) {
+            registerHeadphoneDetection()
             val maxDurMs = item.durationSeconds.coerceAtLeast(0).toLong() * 1000L
             val rawStartMs = startPositionMsOverride ?: (startPositionSeconds.coerceAtLeast(0).toLong() * 1000L)
             val clampedMs = if (maxDurMs > 0L) rawStartMs.coerceIn(0L, maxDurMs) else rawStartMs.coerceAtLeast(0L)
@@ -1921,7 +2168,16 @@ object PlayFiPlaybackController {
         pcmAudioPlayer = pcmPlayer
         // Re-sync in case applyAudioFxConfig ran between capturing initialConfig and publishing pcmAudioPlayer.
         pcmPlayer.applyConfig(_audioFxConfig.value)
-        pcmPlayer.setHeadphonesConnected(_headphonesConnected.value)
+        val currentRoute = _activeOutputRoute.value
+        if (currentRoute != AudioOutputRoute.UNKNOWN) {
+            pcmPlayer.onOutputRouteChanged(
+                route = currentRoute,
+                preferredDevice = preferredOutputDeviceFor(currentRoute),
+                forceRecovery = false,
+            )
+        } else {
+            pcmPlayer.setHeadphonesConnected(_headphonesConnected.value)
+        }
         if (startPaused) {
             pcmPlayer.pause()
         }
@@ -1951,6 +2207,15 @@ object PlayFiPlaybackController {
                     synchronized(playbackLock) {
                         if (mediaPlayer !== player) return@synchronized
                         mediaPlayerPrepared = true
+                        val currentRoute = _activeOutputRoute.value
+                        if (currentRoute != AudioOutputRoute.UNKNOWN) {
+                            applyFallbackMediaPlayerRoute(
+                                mp = player,
+                                route = currentRoute,
+                                preferredDevice = preferredOutputDeviceFor(currentRoute),
+                                forceRecovery = false,
+                            )
+                        }
                         fallbackTransportScale = 0f
                         fallbackSessionFx.setScreenRecordingMuted(_isScreenRecordingActive.value)
                         fallbackSessionFx.attach(
@@ -2762,6 +3027,12 @@ object PlayFiPlaybackController {
             lastPersistedVideoMap = null
             lastPersistedVideoMapJson = "{}"
             PlayFiMediaSessionHost.releaseForTesting()
+            mainHandler.removeCallbacks(routeSettleRunnable)
+            val prevCtx = appContext
+            if (outputBroadcastReceiverRegistered && prevCtx != null) {
+                runCatching { prevCtx.unregisterReceiver(audioOutputReceiver) }
+            }
+            outputBroadcastReceiverRegistered = false
             appContext = context.applicationContext
             val oldAm = audioManager
             if (audioDeviceCallbackRegistered && oldAm != null) {
@@ -2783,6 +3054,7 @@ object PlayFiPlaybackController {
             _headphonesConnected.value = false
             _inbuiltSpeakerActive.value = false
             _isScreenRecordingActive.value = false
+            _outputRouteChangeSeq.value = 0L
             audioEngine.setHeadphonesConnected(false)
             audioEngine.setDucking(false)
             audioEngine.setScreenRecordingMuted(false)

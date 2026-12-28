@@ -1,6 +1,8 @@
 package com.example.ui.components
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.PlaybackParams
@@ -45,6 +47,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.audio.AudioOutputRoute
 import com.example.audio.PlayFiPcmAudioPlayer
 import com.example.audio.PlayFiScreenRecordingGuard
 import com.example.audio.PlayFiSeekCoordinator
@@ -426,6 +429,14 @@ private fun SharedRealVideoEngine(
     onVideoCompleted: () -> Unit,
 ) {
     val context = LocalContext.current
+    val hostActivity = remember(context) {
+        var ctx: Context? = context
+        while (ctx is ContextWrapper) {
+            if (ctx is Activity) break
+            ctx = ctx.baseContext
+        }
+        ctx as? Activity
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val errorProbeScope = rememberCoroutineScope()
@@ -438,6 +449,8 @@ private fun SharedRealVideoEngine(
 
     val liveAudioFxConfig by PlayFiPlaybackController.audioFxConfig.collectAsStateWithLifecycle()
     val liveHeadphonesConnected by PlayFiPlaybackController.headphonesConnected.collectAsStateWithLifecycle()
+    val liveOutputRoute by PlayFiPlaybackController.activeOutputRoute.collectAsStateWithLifecycle()
+    val outputRouteChangeSeq by PlayFiPlaybackController.outputRouteChangeSeq.collectAsStateWithLifecycle()
     val isScreenRecordingActive by PlayFiPlaybackController.isScreenRecordingActive.collectAsStateWithLifecycle()
     val initialIsDucked = remember(realVideoUri) {
         PlayFiPlaybackController.state.value.isDucked
@@ -713,15 +726,21 @@ private fun SharedRealVideoEngine(
                     runtime.textureViewRef?.requestRender()
                 }
                 Lifecycle.Event.ON_PAUSE -> {
-                    if (!latestIsAudioFxOpen && !latestIsInPip) {
+                    val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                        hostActivity?.isInPictureInPictureMode == true
+                    val keepAliveForPip = latestIsInPip || inSystemPip
+                    if (!latestIsAudioFxOpen && !keepAliveForPip) {
                         captureLiveVideoPosition(runtime.mediaPlayer, runtime.mediaPlayerVideoId, persist = true)
                     }
-                    if (!latestIsInPip) {
+                    if (!keepAliveForPip) {
                         runtime.textureViewRef?.onPause()
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    if (!latestIsAudioFxOpen && !latestIsInPip) {
+                    val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                        hostActivity?.isInPictureInPictureMode == true
+                    val keepAliveForPip = latestIsInPip || inSystemPip
+                    if (!latestIsAudioFxOpen && !keepAliveForPip) {
                         captureLiveVideoPosition(runtime.mediaPlayer, runtime.mediaPlayerVideoId, persist = true)
                         runtime.videoAudioPlayer?.pause()
                         val mp = runtime.mediaPlayer
@@ -814,6 +833,17 @@ private fun SharedRealVideoEngine(
                             runtime.videoSessionFx.setScreenRecordingMuted(
                                 PlayFiPlaybackController.isScreenRecordingActive.value,
                             )
+                            val activeRoute = PlayFiPlaybackController.activeOutputRoute.value
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && activeRoute != AudioOutputRoute.UNKNOWN) {
+                                val preferred = PlayFiPlaybackController.preferredOutputDeviceFor(activeRoute)
+                                runCatching {
+                                    if (!mp.setPreferredDevice(preferred) && preferred != null) {
+                                        mp.setPreferredDevice(null)
+                                    }
+                                }.onFailure {
+                                    if (preferred != null) runCatching { mp.setPreferredDevice(null) }
+                                }
+                            }
                             runtime.videoSessionFx.attach(
                                 mediaPlayer = mp,
                                 initialConfig = PlayFiPlaybackController.audioFxConfig.value,
@@ -833,7 +863,16 @@ private fun SharedRealVideoEngine(
             )
             runtime.videoAudioPlayer = pcmVideoAudio
             runtime.observedAudioPlayer = pcmVideoAudio
-            pcmVideoAudio.setHeadphonesConnected(PlayFiPlaybackController.headphonesConnected.value)
+            val initialRoute = PlayFiPlaybackController.activeOutputRoute.value
+            if (initialRoute != AudioOutputRoute.UNKNOWN) {
+                pcmVideoAudio.onOutputRouteChanged(
+                    route = initialRoute,
+                    preferredDevice = PlayFiPlaybackController.preferredOutputDeviceFor(initialRoute),
+                    forceRecovery = false,
+                )
+            } else {
+                pcmVideoAudio.setHeadphonesConnected(PlayFiPlaybackController.headphonesConnected.value)
+            }
             pcmVideoAudio.setScreenRecordingMuted(PlayFiPlaybackController.isScreenRecordingActive.value)
             pcmVideoAudio.start()
 
@@ -1127,10 +1166,57 @@ private fun SharedRealVideoEngine(
             runtime.videoSessionFx.applyConfig(liveAudioFxConfig)
         }
     }
-    LaunchedEffect(liveHeadphonesConnected, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {
+    LaunchedEffect(
+        liveHeadphonesConnected,
+        liveOutputRoute,
+        outputRouteChangeSeq,
+        runtime.observedAudioPlayer,
+        runtime.observedMediaPlayer,
+        runtime.observedUsingFallbackFx,
+    ) {
         val audioPlayer = runtime.observedAudioPlayer
+        val mp = runtime.observedMediaPlayer
+        val preferredDevice = PlayFiPlaybackController.preferredOutputDeviceFor(liveOutputRoute)
+        val forceRecovery = outputRouteChangeSeq > 0L
         if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
-            audioPlayer.setHeadphonesConnected(liveHeadphonesConnected)
+            if (liveOutputRoute != AudioOutputRoute.UNKNOWN) {
+                audioPlayer.onOutputRouteChanged(
+                    route = liveOutputRoute,
+                    preferredDevice = preferredDevice,
+                    forceRecovery = forceRecovery,
+                )
+            } else {
+                audioPlayer.setHeadphonesConnected(liveHeadphonesConnected)
+            }
+        } else if (runtime.observedUsingFallbackFx && mp != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val ok = mp.setPreferredDevice(preferredDevice)
+                    if (!ok && preferredDevice != null) {
+                        mp.setPreferredDevice(null)
+                    }
+                }.onFailure {
+                    if (preferredDevice != null) {
+                        runCatching { mp.setPreferredDevice(null) }
+                    }
+                }
+            }
+            if (forceRecovery && !isScreenRecordingActive) {
+                runtime.videoSessionFx.setTransportScale(1.0f)
+            }
+        }
+        if (forceRecovery &&
+            mp != null &&
+            runtime.observedPrepared &&
+            latestIsPlaying &&
+            !stageState.isUserSeeking &&
+            !runtime.seekCoordinator.isSeeking
+        ) {
+            runCatching {
+                if (!mp.isPlaying) {
+                    mp.start()
+                }
+            }
         }
     }
     LaunchedEffect(isAudioDucked, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {

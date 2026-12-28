@@ -2,6 +2,7 @@ package com.example.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
@@ -368,6 +369,22 @@ class PlayFiPcmAudioPlayer(
     private var headphonesConnected: Boolean = true
 
     @Volatile
+    private var preferredOutputRoute: AudioOutputRoute = AudioOutputRoute.UNKNOWN
+
+    @Volatile
+    private var preferredSpeakerDevice: AudioDeviceInfo? = null
+
+    @Volatile
+    private var pendingRouteRecovery: Boolean = false
+
+    @Volatile
+    private var routeRecoveryRecheckAtNs: Long = 0L
+
+    @Volatile
+    internal var routeRecoveryCount: Int = 0
+        private set
+
+    @Volatile
     private var released = false
 
     @Volatile
@@ -556,6 +573,62 @@ class PlayFiPcmAudioPlayer(
         if (headphonesConnected == connected) return
         headphonesConnected = connected
         processor?.setHeadphonesConnected(connected)
+    }
+
+    /**
+     * Updates the physical output route and requests a non-destructive AudioTrack routing/health
+     * check on the audio worker thread so wired/USB disconnections continue seamlessly through
+     * the built-in speaker without pausing, muting, or restarting playback.
+     */
+    fun onOutputRouteChanged(
+        route: AudioOutputRoute,
+        preferredDevice: AudioDeviceInfo? = null,
+        forceRecovery: Boolean = false,
+    ) {
+        if (route == AudioOutputRoute.UNKNOWN && !forceRecovery) return
+        val connected = route == AudioOutputRoute.WIRED_OR_USB
+        val routeChanged = route != AudioOutputRoute.UNKNOWN && preferredOutputRoute != route
+        val deviceChanged = preferredSpeakerDevice?.id != preferredDevice?.id
+        synchronized(lock) {
+            if (released) return
+            if (route != AudioOutputRoute.UNKNOWN) {
+                preferredOutputRoute = route
+                headphonesConnected = connected
+                preferredSpeakerDevice = if (route == AudioOutputRoute.INBUILT_SPEAKER) preferredDevice else null
+            }
+            if (routeChanged || deviceChanged || forceRecovery) {
+                pendingRouteRecovery = true
+                routeRecoveryRecheckAtNs = System.nanoTime() + ROUTE_RECHECK_DELAY_NS
+                lock.notifyAll()
+            }
+        }
+        if (route != AudioOutputRoute.UNKNOWN) {
+            processor?.setHeadphonesConnected(connected)
+        }
+        ringBufferRef?.wakeConsumer()
+    }
+
+    internal fun currentPreferredOutputRoute(): AudioOutputRoute = preferredOutputRoute
+
+    internal fun hasPendingRouteRecovery(): Boolean = pendingRouteRecovery
+
+    private fun applyPreferredDeviceToTrack(track: AudioTrack) {
+        val targetDevice = if (preferredOutputRoute == AudioOutputRoute.INBUILT_SPEAKER) {
+            preferredSpeakerDevice
+        } else {
+            null
+        }
+        runCatching {
+            val accepted = track.setPreferredDevice(targetDevice)
+            if (!accepted && targetDevice != null) {
+                // Fall back to default system output routing (built-in speaker after unplug).
+                track.setPreferredDevice(null)
+            }
+        }.onFailure {
+            if (targetDevice != null) {
+                runCatching { track.setPreferredDevice(null) }
+            }
+        }
     }
 
     fun setDucking(ducked: Boolean) {
@@ -1068,6 +1141,7 @@ class PlayFiPcmAudioPlayer(
                 pendingSpeedUpdate = false
                 pendingDriftUpdate = false
                 runCatching { newTrack.setVolume(0f) }
+                applyPreferredDeviceToTrack(newTrack)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && targetSpeed != 1.0f) {
                     reusablePlaybackParams?.let { params ->
@@ -1277,6 +1351,108 @@ class PlayFiPcmAudioPlayer(
                 }
             }
 
+            fun checkAndHandlePendingRouteRecovery(activeTrack: AudioTrack?) {
+                val nowNs = System.nanoTime()
+                val shouldCheckNow = pendingRouteRecovery ||
+                    (routeRecoveryRecheckAtNs != 0L && nowNs >= routeRecoveryRecheckAtNs)
+                if (!shouldCheckNow || activeTrack == null || released) return
+
+                val isFollowUp = !pendingRouteRecovery
+                synchronized(lock) {
+                    if (released) return
+                    pendingRouteRecovery = false
+                    if (isFollowUp) {
+                        routeRecoveryRecheckAtNs = 0L
+                    }
+                }
+                routeRecoveryCount++
+
+                val state = runCatching { activeTrack.state }.getOrDefault(AudioTrack.STATE_UNINITIALIZED)
+                if (state != AudioTrack.STATE_INITIALIZED) {
+                    if (!paused || (awaitingSyncedStart && prefillNotifiedCallbackGen != activeCallbackSeekGen)) {
+                        val rebuilt = rebuildDeadTrack()
+                        if (rebuilt != null) {
+                            lastCachedHeadFrames = 0L
+                            lastHeadQueryNs = 0L
+                            headOffsetFrames = 0L
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                            }
+                        }
+                    } else {
+                        synchronized(lock) {
+                            if (!released && !errored && !completed) {
+                                needsTrackRebuild = true
+                                trackStartedFlag = false
+                                currentTrackVolume = 0f
+                            }
+                        }
+                    }
+                    return
+                }
+
+                // Force AudioTrack onto the active route (built-in speaker on unplug, null/auto on wired/USB connect).
+                applyPreferredDeviceToTrack(activeTrack)
+
+                if (paused || awaitingSyncedStart || !trackStartedFlag) return
+
+                val playState = runCatching { activeTrack.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
+                if (playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    val canRestart = synchronized(lock) {
+                        !paused && !released && !awaitingSyncedStart && track === activeTrack
+                    }
+                    var restartGen: Long? = null
+                    if (canRestart) {
+                        val ok = runCatching {
+                            activeTrack.setVolume(0f)
+                            activeTrack.play()
+                            applyTrackPlaybackSpeed(activeTrack, targetSpeed)
+                            true
+                        }.getOrDefault(false)
+                        if (ok) {
+                            var rollbackPause = false
+                            restartGen = synchronized(lock) {
+                                if (paused || released || awaitingSyncedStart || track !== activeTrack) {
+                                    rollbackPause = true
+                                    null
+                                } else {
+                                    currentTrackVolume = 0f
+                                    ++volumeRampGeneration
+                                }
+                            }
+                            if (rollbackPause) {
+                                runCatching { activeTrack.pause() }
+                            }
+                        } else {
+                            val rebuilt = rebuildDeadTrack()
+                            if (rebuilt != null) {
+                                lastCachedHeadFrames = 0L
+                                lastHeadQueryNs = 0L
+                                headOffsetFrames = 0L
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                    lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                }
+                            }
+                        }
+                    }
+                    if (restartGen != null) {
+                        startTrackFadeIn(activeTrack, 0f, restartGen)
+                    }
+                } else if (!screenRecordingMuted && currentTrackVolume < 0.99f) {
+                    // Never leave an active playing track stuck muted after a route disconnect transition.
+                    val restoreGen = synchronized(lock) {
+                        if (paused || released || awaitingSyncedStart || screenRecordingMuted || track !== activeTrack) {
+                            null
+                        } else {
+                            ++volumeRampGeneration
+                        }
+                    }
+                    if (restoreGen != null) {
+                        startTrackFadeIn(activeTrack, currentTrackVolume.coerceIn(0f, 1f), restoreGen)
+                    }
+                }
+            }
+
             while (!released) {
                 decoderFailure.get()?.let { throw it }
 
@@ -1404,6 +1580,7 @@ class PlayFiPcmAudioPlayer(
                     }
                 }
                 checkAndHandlePendingResume(track)
+                checkAndHandlePendingRouteRecovery(track)
 
                 // 5. Handle EOS when ring has drained cleanly for current generation
                 val curGen = outputExecSeq
@@ -1705,6 +1882,12 @@ class PlayFiPcmAudioPlayer(
                     }
                     writeErrors = 0
                     if (res == 0) {
+                        if (pendingRouteRecovery) {
+                            checkAndHandlePendingRouteRecovery(track)
+                            targetTrack = track
+                            zeroWriteStartNs = 0L
+                            continue
+                        }
                         if (awaitingSyncedStart && prefillBytes > 0) {
                             notifySeekPrefillReadyIfNeeded()
                             break
@@ -2520,6 +2703,7 @@ class PlayFiPcmAudioPlayer(
         private const val UNDERRUN_QUERY_INTERVAL_NS = 250_000_000L
         private const val STUCK_CHECK_INTERVAL_NS = 1_500_000_000L
         private const val STUCK_HEAD_TIMEOUT_NS = 3_500_000_000L
+        private const val ROUTE_RECHECK_DELAY_NS = 320_000_000L
         private const val PLAYBACK_PARAMS_MIN_INTERVAL_NS = 450_000_000L
         private const val DRIFT_UPDATE_MIN_DELTA = 0.005f
         private const val MAX_TRIM_SECONDS = 15L

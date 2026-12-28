@@ -1,17 +1,25 @@
 package com.example
 
 import android.Manifest
+import android.app.AppOpsManager
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -25,6 +33,9 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -110,6 +121,22 @@ class MainActivity : ComponentActivity() {
     private var screenRecordingRegistration: PlayFiScreenRecordingGuard.Registration? = null
     private var activeVideoWidthPx: Int = 0
     private var activeVideoHeightPx: Int = 0
+    private var activeVideoSourceRect: Rect? = null
+    private var hasActiveVideo: Boolean = false
+    private var isActiveVideoPlaying: Boolean = false
+    private var isAudioFxVisible: Boolean = false
+    private var pipReceiverRegistered: Boolean = false
+
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_PIP_CONTROL) return
+            when (intent.getIntExtra(EXTRA_PIP_CONTROL_TYPE, -1)) {
+                PIP_CONTROL_PREVIOUS -> viewModel.previousVideo(forcePrevious = true)
+                PIP_CONTROL_PLAY_PAUSE -> viewModel.togglePlayPause()
+                PIP_CONTROL_NEXT -> viewModel.nextVideo()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -122,6 +149,7 @@ class MainActivity : ComponentActivity() {
         )
         hideSystemStatusBar()
         handleIncomingIntent(intent)
+        registerPipActionReceiver()
 
         setContent {
             PlayFiTheme(darkTheme = true) {
@@ -129,14 +157,42 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     skipSplash = launchedFromNotification,
                     onVideoDimensionsChanged = { w, h ->
-                        activeVideoWidthPx = w
-                        activeVideoHeightPx = h
+                        if (activeVideoWidthPx != w || activeVideoHeightPx != h) {
+                            activeVideoWidthPx = w
+                            activeVideoHeightPx = h
+                            updatePipParamsSafe()
+                        }
                     },
-                    onEnterPip = { enterPipSafe() },
+                    onPipStateChanged = { videoActive, playing, audioFxOpen ->
+                        if (hasActiveVideo != videoActive ||
+                            isActiveVideoPlaying != playing ||
+                            isAudioFxVisible != audioFxOpen
+                        ) {
+                            hasActiveVideo = videoActive
+                            isActiveVideoPlaying = playing
+                            isAudioFxVisible = audioFxOpen
+                            updatePipParamsSafe()
+                        }
+                    },
+                    onVideoSourceRectChanged = { rect ->
+                        if (activeVideoSourceRect != rect) {
+                            activeVideoSourceRect = rect
+                            updatePipParamsSafe()
+                        }
+                    },
+                    onEnterPip = { enterPipSafe(fromUserLeaveHint = false) },
                     onExit = { finish() },
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (pipReceiverRegistered) {
+            runCatching { unregisterReceiver(pipActionReceiver) }
+            pipReceiverRegistered = false
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -197,12 +253,25 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            shouldAutoEnterPip() &&
+            !isInPictureInPictureMode
+        ) {
+            enterPipSafe(fromUserLeaveHint = true)
+        }
+    }
+
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         viewModel.setInPictureInPicture(isInPictureInPictureMode)
+        if (!isInPictureInPictureMode) {
+            updatePipParamsSafe()
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -217,17 +286,157 @@ class MainActivity : ComponentActivity() {
         MediaThumbnailCache.trimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
     }
 
-    private fun enterPipSafe() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    private fun shouldAutoEnterPip(): Boolean =
+        hasActiveVideo && isActiveVideoPlaying && !isAudioFxVisible
+
+    private fun registerPipActionReceiver() {
+        if (pipReceiverRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                pipActionReceiver,
+                IntentFilter(ACTION_PIP_CONTROL),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            pipReceiverRegistered = true
+        }
+    }
+
+    private fun isPipAllowedBySettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        val appOps = getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return true
+        val mode = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_PICTURE_IN_PICTURE,
+                    Process.myUid(),
+                    packageName,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_PICTURE_IN_PICTURE,
+                    Process.myUid(),
+                    packageName,
+                )
+            }
+        }.getOrDefault(AppOpsManager.MODE_ALLOWED)
+        return mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_DEFAULT
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipRemoteActions(isPlaying: Boolean): List<RemoteAction> {
+        fun actionIntent(requestCode: Int, controlType: Int): PendingIntent {
+            val intent = Intent(ACTION_PIP_CONTROL)
+                .setPackage(packageName)
+                .putExtra(EXTRA_PIP_CONTROL_TYPE, controlType)
+            return PendingIntent.getBroadcast(
+                this,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        val prevLabel = getString(R.string.action_previous)
+        val playPauseLabel = getString(if (isPlaying) R.string.action_pause else R.string.action_play)
+        val nextLabel = getString(R.string.action_next)
+
+        return listOf(
+            RemoteAction(
+                Icon.createWithResource(this, R.drawable.ic_notif_previous),
+                prevLabel,
+                prevLabel,
+                actionIntent(REQUEST_PIP_PREVIOUS, PIP_CONTROL_PREVIOUS),
+            ),
+            RemoteAction(
+                Icon.createWithResource(
+                    this,
+                    if (isPlaying) R.drawable.ic_notif_pause else R.drawable.ic_notif_play,
+                ),
+                playPauseLabel,
+                playPauseLabel,
+                actionIntent(REQUEST_PIP_PLAY_PAUSE, PIP_CONTROL_PLAY_PAUSE),
+            ),
+            RemoteAction(
+                Icon.createWithResource(this, R.drawable.ic_notif_next),
+                nextLabel,
+                nextLabel,
+                actionIntent(REQUEST_PIP_NEXT, PIP_CONTROL_NEXT),
+            ),
+        )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(computeSafePipAspectRatio(activeVideoWidthPx, activeVideoHeightPx))
+            .setActions(buildPipRemoteActions(isActiveVideoPlaying))
+        activeVideoSourceRect?.takeIf { !it.isEmpty && it.width() > 0 && it.height() > 0 }?.let { rect ->
+            builder.setSourceRectHint(rect)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(shouldAutoEnterPip())
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParamsSafe() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        if (isDestroyed || isFinishing) return
+        runCatching {
+            setPictureInPictureParams(buildPipParams())
+        }
+    }
+
+    private fun enterPipSafe(fromUserLeaveHint: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         ) {
-            runCatching {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(computeSafePipAspectRatio(activeVideoWidthPx, activeVideoHeightPx))
-                    .build()
-                enterPictureInPictureMode(params)
+            if (!fromUserLeaveHint) {
+                Toast.makeText(this, getString(R.string.pip_not_supported), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        if (!hasActiveVideo) return
+        if (!isPipAllowedBySettings()) {
+            if (!fromUserLeaveHint) {
+                Toast.makeText(this, getString(R.string.pip_disabled_in_settings), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val launch = {
+            if (!isDestroyed && !isFinishing && hasActiveVideo && !isInPictureInPictureMode) {
+                val entered = runCatching {
+                    enterPictureInPictureMode(buildPipParams())
+                }.getOrDefault(false)
+                if (entered) {
+                    // Mark PiP immediately so ON_PAUSE never freezes the GL video surface before recomposition.
+                    viewModel.setInPictureInPicture(true)
+                } else if (!fromUserLeaveHint) {
+                    Toast.makeText(this, getString(R.string.pip_disabled_in_settings), Toast.LENGTH_SHORT).show()
+                }
             }
         }
+        if (fromUserLeaveHint) {
+            launch()
+        } else {
+            // Defer one UI frame so the overflow DropdownMenu popup dismisses cleanly before PiP transition.
+            window.decorView.post { launch() }
+        }
+    }
+
+    companion object {
+        internal const val ACTION_PIP_CONTROL = "com.tekinfine.playfi.action.PIP_CONTROL"
+        private const val EXTRA_PIP_CONTROL_TYPE = "extra_pip_control_type"
+        private const val PIP_CONTROL_PREVIOUS = 1
+        private const val PIP_CONTROL_PLAY_PAUSE = 2
+        private const val PIP_CONTROL_NEXT = 3
+        private const val REQUEST_PIP_PREVIOUS = 301
+        private const val REQUEST_PIP_PLAY_PAUSE = 302
+        private const val REQUEST_PIP_NEXT = 303
     }
 }
 
@@ -236,6 +445,8 @@ private fun PlayFiRoot(
     viewModel: PlayFiViewModel,
     skipSplash: Boolean,
     onVideoDimensionsChanged: (Int, Int) -> Unit,
+    onPipStateChanged: (videoActive: Boolean, isPlaying: Boolean, isAudioFxOpen: Boolean) -> Unit,
+    onVideoSourceRectChanged: (Rect?) -> Unit,
     onEnterPip: () -> Unit,
     onExit: () -> Unit,
 ) {
@@ -305,6 +516,18 @@ private fun PlayFiRoot(
     }
     LaunchedEffect(videoStageState.videoWidthPx, videoStageState.videoHeightPx) {
         onVideoDimensionsChanged(videoStageState.videoWidthPx, videoStageState.videoHeightPx)
+    }
+    LaunchedEffect(activeVideo?.id, state.isPlaying, state.isAudioFxScreenVisible) {
+        onPipStateChanged(
+            activeVideo != null,
+            state.isPlaying,
+            state.isAudioFxScreenVisible,
+        )
+    }
+    LaunchedEffect(activeVideo?.id) {
+        if (activeVideo == null) {
+            onVideoSourceRectChanged(null)
+        }
     }
 
     val isAudioTab = state.currentTab == PlayFiTab.AUDIO_PLAYER
@@ -613,7 +836,20 @@ private fun PlayFiRoot(
                     .graphicsLayer { alpha = 0f }
             }
 
-            Box(modifier = hostModifier) {
+            Box(
+                modifier = hostModifier.onGloballyPositioned { coords ->
+                    if (!state.isInPictureInPicture && videoDisplayMode != VideoStageDisplayMode.HIDDEN_AUDIO_ONLY) {
+                        val bounds = coords.boundsInWindow()
+                        val left = bounds.left.roundToInt()
+                        val top = bounds.top.roundToInt()
+                        val right = bounds.right.roundToInt()
+                        val bottom = bounds.bottom.roundToInt()
+                        if (right > left && bottom > top) {
+                            onVideoSourceRectChanged(Rect(left, top, right, bottom))
+                        }
+                    }
+                },
+            ) {
                 SharedVideoPlaybackEngine(
                     video = activeVideo,
                     isPlaying = state.isPlaying,

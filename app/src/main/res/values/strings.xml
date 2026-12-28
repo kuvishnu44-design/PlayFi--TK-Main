@@ -101,6 +101,10 @@
     <string name="video_error_action_next">Next video</string>
     <string name="cd_video_error_icon">Playback error</string>
 
+    <!-- Picture-in-Picture -->
+    <string name="pip_not_supported">Picture-in-picture is not supported on this device</string>
+    <string name="pip_disabled_in_settings">Enable Picture-in-picture in app settings</string>
+
     <!-- Brand, About & Privacy Policy -->
     <string name="brand_parent_name">Tek Infine</string>
     <string name="brand_full_app_name">PlayFi – Audio &amp; Video Player</string>

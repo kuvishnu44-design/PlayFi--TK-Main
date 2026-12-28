@@ -162,10 +162,14 @@ class BackgroundPlaybackServiceTest {
             shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID).extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
         )
 
-        // Headphone disconnection (ACTION_AUDIO_BECOMING_NOISY) pauses playback cleanly
+        // Headphone/USB disconnection (ACTION_AUDIO_BECOMING_NOISY) keeps playback playing and routes to built-in speaker
         app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         shadowOf(android.os.Looper.getMainLooper()).idle()
-        assertFalse(PlayFiPlaybackController.state.value.isPlaying)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+        assertEquals(
+            com.example.audio.AudioOutputRoute.INBUILT_SPEAKER,
+            PlayFiPlaybackController.activeOutputRoute.value,
+        )
 
         // Explicit Stop removes notification & stops service
         service.onStartCommand(

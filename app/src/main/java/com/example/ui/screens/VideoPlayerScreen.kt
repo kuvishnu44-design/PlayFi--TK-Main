@@ -488,6 +488,9 @@ private fun VideoSystemSideEffects(
 
     val landscapeRequested = uiState.isLandscapeRequested
     LaunchedEffect(landscapeRequested, isAudioFxOpen) {
+        val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            activity?.isInPictureInPictureMode == true
+        if (inSystemPip) return@LaunchedEffect
         activity?.requestedOrientation = when {
             isAudioFxOpen -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             landscapeRequested -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -568,7 +571,9 @@ private fun VideoSystemSideEffects(
         )
 
         val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && !latestIsAudioFxOpen) {
+            val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                activity?.isInPictureInPictureMode == true
+            if (event == Lifecycle.Event.ON_RESUME && !latestIsAudioFxOpen && !inSystemPip) {
                 applyImmersiveFullscreen(
                     activity = activity,
                     view = view,
@@ -581,7 +586,9 @@ private fun VideoSystemSideEffects(
         lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
 
         val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            if (hasFocus && !latestIsAudioFxOpen) {
+            val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                activity?.isInPictureInPictureMode == true
+            if (hasFocus && !latestIsAudioFxOpen && !inSystemPip) {
                 applyImmersiveFullscreen(
                     activity = activity,
                     view = view,
@@ -598,19 +605,23 @@ private fun VideoSystemSideEffects(
             if (view.viewTreeObserver.isAlive) {
                 view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
             }
-            applyImmersiveFullscreen(
-                activity = activity,
-                view = view,
-                hideSystemBars = false,
-                originalCutoutMode = originalCutoutMode,
-                originalWasFullscreen = originalWasFullscreen,
-            )
-            activity?.window?.let { window ->
-                val lp = window.attributes
-                lp.screenBrightness = originalBrightness
-                window.attributes = lp
+            val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                activity?.isInPictureInPictureMode == true
+            if (!inSystemPip) {
+                applyImmersiveFullscreen(
+                    activity = activity,
+                    view = view,
+                    hideSystemBars = false,
+                    originalCutoutMode = originalCutoutMode,
+                    originalWasFullscreen = originalWasFullscreen,
+                )
+                activity?.window?.let { window ->
+                    val lp = window.attributes
+                    lp.screenBrightness = originalBrightness
+                    window.attributes = lp
+                }
+                activity?.requestedOrientation = originalOrientation
             }
-            activity?.requestedOrientation = originalOrientation
         }
     }
 

@@ -54,7 +54,7 @@ import java.util.concurrent.atomic.AtomicLong
  *    Previous, Play/Pause, Next, Close/Stop).
  *  - Delegates AudioFocus state transitions to the single process-wide PlayFiPlaybackController
  *    so external video playback never spawns competing focus requests or kills PlayFi.
- *  - Handles headphone disconnection (ACTION_AUDIO_BECOMING_NOISY).
+ *  - Handles headphone/USB disconnection (ACTION_AUDIO_BECOMING_NOISY) by routing to the built-in speaker.
  *  - Holds a partial WakeLock ONLY while audio is actively playing with screen off.
  *  - Keeps foreground active during transient focus interruptions and survives Recent Apps clearing.
  */
@@ -82,12 +82,7 @@ class PlayFiPlaybackService : Service() {
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                if (PlayFiPlaybackController.state.value.isPlaying) {
-                    PlayFiPlaybackController.pausePlayback(
-                        fromUserStop = false,
-                        reason = PauseReason.BECOMING_NOISY,
-                    )
-                }
+                PlayFiPlaybackController.handleOutputBecomingNoisy()
             }
         }
     }
