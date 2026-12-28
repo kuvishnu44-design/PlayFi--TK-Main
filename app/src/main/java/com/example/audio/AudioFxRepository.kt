@@ -108,25 +108,17 @@ class AudioFxRepository(context: Context) {
         onInvalidId: () -> Unit,
     ): AudioFxConfig = try {
         val decoded = decodeConfig(JSONObject(raw), fieldFallback)
-        val isBuiltInAllowed = decoded.selectedPresetId == BuiltInPresets.NORMAL_ID ||
-            decoded.selectedPresetId == BuiltInPresets.NORMAL_REVERB_ID ||
-            decoded.selectedPresetId == BuiltInPresets.FLAT_ID ||
-            (decoded.selectedPresetId == BuiltInPresets.FLAT_SUB_ID && destination != AudioFxDestination.SPEAKER) ||
-            ((decoded.selectedPresetId == BuiltInPresets.MOVIE_ID ||
-                decoded.selectedPresetId == BuiltInPresets.MOVIE_MINIMAL_REVERB_ID) && destination == AudioFxDestination.VIDEO) ||
-            (decoded.selectedPresetId == BuiltInPresets.MONO_SPEAKER_ID && destination == AudioFxDestination.SPEAKER) ||
-            ((decoded.selectedPresetId == BuiltInPresets.STANDARD_SUB_ID ||
-                decoded.selectedPresetId == BuiltInPresets.STANDARD_REVERB_SUB_ID ||
-                decoded.selectedPresetId == BuiltInPresets.DEEP_SUB_ID ||
-                decoded.selectedPresetId == BuiltInPresets.DEEP_SUB_REVERB_ID ||
-                decoded.selectedPresetId == BuiltInPresets.EXTREME_DEEP_SUB_ID ||
-                decoded.selectedPresetId == BuiltInPresets.EXTREME_DEEP_SUB_REVERB_ID ||
-                decoded.selectedPresetId == BuiltInPresets.DREAM_NIGHT_ID ||
-                decoded.selectedPresetId == BuiltInPresets.DEVOTIONAL_ID ||
-                decoded.selectedPresetId == BuiltInPresets.DEVOTIONAL_REVERB_ID) && destination == AudioFxDestination.AUDIO)
+        val builtInMatch = BuiltInPresets.list.firstOrNull { it.id == decoded.selectedPresetId }
+        val isBuiltInAllowed = builtInMatch?.isCompatibleWithDestination(destination) == true
+        val isCustomAllowed = if (decoded.selectedPresetId.startsWith("custom_")) {
+            val matchingCustom = loadCustomPresetsLocked().firstOrNull { it.id == decoded.selectedPresetId }
+            matchingCustom == null || matchingCustom.isCompatibleWithDestination(destination)
+        } else {
+            false
+        }
         val isKnownId = isBuiltInAllowed ||
             decoded.selectedPresetId == "custom" ||
-            decoded.selectedPresetId.startsWith("custom_")
+            isCustomAllowed
         if (isKnownId) {
             decoded
         } else {
@@ -138,8 +130,12 @@ class AudioFxRepository(context: Context) {
     }
 
     fun loadCustomPresets(): List<AudioFxPreset> = synchronized(storeLock) {
-        val raw = prefs.getString(KEY_CUSTOM_PRESETS, null) ?: return@synchronized emptyList()
-        try {
+        loadCustomPresetsLocked()
+    }
+
+    private fun loadCustomPresetsLocked(): List<AudioFxPreset> {
+        val raw = prefs.getString(KEY_CUSTOM_PRESETS, null) ?: return emptyList()
+        return try {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -148,6 +144,12 @@ class AudioFxRepository(context: Context) {
                     val bands = List(EqualizerState.BAND_COUNT) { idx ->
                         bandsJson.optDouble(idx, 0.0).toFloat().coerceIn(-20f, 20f)
                     }
+                    val speakerOnly = obj.optBoolean("speakerOnly", false)
+                    val audioOnly = !speakerOnly && obj.optBoolean("audioOnly", false)
+                    val videoOnly = !speakerOnly && !audioOnly && obj.optBoolean("videoOnly", false)
+                    val supportsAudio = !speakerOnly && !videoOnly
+                    val supportsVideo = !speakerOnly && !audioOnly
+                    val supportsSpeaker = speakerOnly
                     add(
                         AudioFxPreset(
                             id = obj.getString("id"),
@@ -155,8 +157,16 @@ class AudioFxRepository(context: Context) {
                             gainDb = obj.optDouble("gainDb", 0.0).toFloat().coerceIn(-20f, 20f),
                             bandsDb = bands,
                             isCustom = true,
-                            audioOnly = obj.optBoolean("audioOnly", false),
-                            videoOnly = obj.optBoolean("videoOnly", false),
+                            audioOnly = audioOnly,
+                            videoOnly = videoOnly,
+                            speakerOnly = speakerOnly,
+                            supportsAudio = supportsAudio,
+                            supportsVideo = supportsVideo,
+                            supportsSpeaker = supportsSpeaker,
+                            saveForAudioAndVideo = !speakerOnly && !audioOnly && !videoOnly,
+                            saveForAllDestinations = false,
+                            saveAsDefaultForAllDestinations = false,
+                            showCompatibilityIcons = obj.optBoolean("showCompatibilityIcons", true),
                             reverb = obj.optJSONObject("reverb")?.let(::decodeReverb),
                             sub = obj.optJSONObject("sub")?.let(::decodeSub),
                             treble = obj.optJSONObject("treble")?.let(::decodeTreble),
@@ -181,8 +191,13 @@ class AudioFxRepository(context: Context) {
             val bandsJson = JSONArray()
             preset.bandsDb.forEach { bandsJson.put(it.toDouble()) }
             obj.put("bands", bandsJson)
-            if (preset.audioOnly) obj.put("audioOnly", true)
-            if (preset.videoOnly) obj.put("videoOnly", true)
+            if (preset.speakerOnly) {
+                obj.put("speakerOnly", true)
+            } else {
+                if (preset.audioOnly) obj.put("audioOnly", true)
+                if (preset.videoOnly) obj.put("videoOnly", true)
+            }
+            obj.put("showCompatibilityIcons", preset.showCompatibilityIcons)
             preset.reverb?.let { obj.put("reverb", encodeReverb(it)) }
             preset.sub?.let { obj.put("sub", encodeSub(it)) }
             preset.treble?.let { obj.put("treble", encodeTreble(it)) }

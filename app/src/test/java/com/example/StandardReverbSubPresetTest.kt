@@ -23,6 +23,7 @@ import com.example.audio.AudioFxRepository
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
+import com.example.audio.PlayFiReverbAlgorithm
 import com.example.model.SampleMediaCatalog
 import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
@@ -61,7 +62,7 @@ class StandardReverbSubPresetTest {
     @Test
     fun builtInPresetOrderAndExactStandardReverbSubSettings() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("Normal", list[0].name)
         assertEquals("normal_reverb", list[1].id)
@@ -73,7 +74,7 @@ class StandardReverbSubPresetTest {
         assertEquals("standard_sub", list[4].id)
         assertEquals("Standard + Sub", list[4].name)
         assertEquals("standard_reverb_sub", list[5].id)
-        assertEquals("Standard + Reverb + Sub", list[5].name)
+        assertEquals("Standard Sub + Reverb", list[5].name)
         assertEquals("deep_sub", list[6].id)
         assertEquals("Deep Sub", list[6].name)
         assertEquals("deep_sub_reverb", list[7].id)
@@ -93,23 +94,24 @@ class StandardReverbSubPresetTest {
         assertFalse(preset.saveForAllDestinations)
         assertTrue(preset.showCompatibilityIcons)
 
-        // 1. Equalizer: ON, -5 dB overall, [+14, +6, 0, 0, 0, 0, 0, +1, +4, +9]
+        // 1. Equalizer: ON, -5 dB overall, [+14, +6, 0, 0, +2, +2, +2, +2, +10, +5]
         assertEquals(-5f, preset.gainDb, 0.001f)
-        assertEquals(listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f), preset.bandsDb)
+        assertEquals(listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f), preset.bandsDb)
 
-        // 2. Reverb: ON, Volume 22%, Distance 49%, Spread 78%
+        // 2. Reverb: ON, Concert Stage, Volume 34%, Distance 59%, Spread 83%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
-        assertEquals(22f, reverb.volumePercent, 0.001f)
-        assertEquals(49f, reverb.distancePercent, 0.001f)
-        assertEquals(78f, reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CONCERT_STAGE.id, reverb.algorithmId)
+        assertEquals(34f, reverb.volumePercent, 0.001f)
+        assertEquals(59f, reverb.distancePercent, 0.001f)
+        assertEquals(83f, reverb.spreadPercent, 0.001f)
 
-        // 3. Sub Bass: ON, Volume +12 dB, 32Hz +15 dB, 42Hz +18 dB, 52Hz +15 dB, Mono Sub ON
+        // 3. Sub Bass: ON, Volume +15 dB, 32Hz +8 dB, 42Hz +8 dB, 52Hz +15 dB, Mono Sub ON
         val sub = preset.sub!!
         assertTrue(sub.enabled)
-        assertEquals(12f, sub.volumeDb, 0.001f)
-        assertEquals(15f, sub.gain32HzDb, 0.001f)
-        assertEquals(18f, sub.gain42HzDb, 0.001f)
+        assertEquals(15f, sub.volumeDb, 0.001f)
+        assertEquals(8f, sub.gain32HzDb, 0.001f)
+        assertEquals(8f, sub.gain42HzDb, 0.001f)
         assertEquals(15f, sub.gain52HzDb, 0.001f)
         assertTrue(sub.monoSubEnabled)
 
@@ -127,7 +129,7 @@ class StandardReverbSubPresetTest {
     fun selectingPresetUpdatesDspPreservesChannelAndPersistsAcrossRestart() {
         val vm = PlayFiViewModel(app)
 
-        // Set a distinct Channel Output configuration first — must NOT be overwritten by Standard + Reverb + Sub
+        // Set a distinct Channel Output configuration first — must NOT be overwritten by Standard Sub + Reverb
         vm.selectChannelMode(ChannelMode.MONO)
         assertEquals(ChannelMode.MONO, vm.uiState.value.audioFxConfig.channel.mode)
 
@@ -142,19 +144,20 @@ class StandardReverbSubPresetTest {
         // Verify Equalizer
         assertTrue(live.equalizer.enabled)
         assertEquals(-5f, live.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f), live.equalizer.bandsDb)
+        assertEquals(listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f), live.equalizer.bandsDb)
 
         // Verify Reverb
         assertTrue(live.reverb.enabled)
-        assertEquals(22f, live.reverb.volumePercent, 0.001f)
-        assertEquals(49f, live.reverb.distancePercent, 0.001f)
-        assertEquals(78f, live.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CONCERT_STAGE.id, live.reverb.algorithmId)
+        assertEquals(34f, live.reverb.volumePercent, 0.001f)
+        assertEquals(59f, live.reverb.distancePercent, 0.001f)
+        assertEquals(83f, live.reverb.spreadPercent, 0.001f)
 
         // Verify Sub Bass + Mono Sub
         assertTrue(live.sub.enabled)
-        assertEquals(12f, live.sub.volumeDb, 0.001f)
-        assertEquals(15f, live.sub.gain32HzDb, 0.001f)
-        assertEquals(18f, live.sub.gain42HzDb, 0.001f)
+        assertEquals(15f, live.sub.volumeDb, 0.001f)
+        assertEquals(8f, live.sub.gain32HzDb, 0.001f)
+        assertEquals(8f, live.sub.gain42HzDb, 0.001f)
         assertEquals(15f, live.sub.gain52HzDb, 0.001f)
         assertTrue(live.sub.monoSubEnabled)
 
@@ -368,26 +371,26 @@ class StandardReverbSubPresetTest {
         composeRule.onNodeWithTag("preset_standard_reverb_sub_audio_icon", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithTag("preset_standard_reverb_sub_video_icon", useUnmergedTree = true).assertDoesNotExist()
 
-        // Verify EQ values: -5 overall, +14, +6, 0(x5), +1, +4, +9
+        // Verify EQ values: -5 overall, +14, +6, 0(x2), +2(x4), +10, +5
         composeRule.onNodeWithText("-5").assertIsDisplayed()
         composeRule.onNodeWithText("14").assertIsDisplayed()
         composeRule.onNodeWithText("6").assertIsDisplayed()
-        composeRule.onAllNodesWithText("0").assertCountEquals(5)
-        composeRule.onNodeWithText("1").assertIsDisplayed()
-        composeRule.onNodeWithText("4").assertIsDisplayed()
-        composeRule.onNodeWithText("9").assertIsDisplayed()
+        composeRule.onAllNodesWithText("0").assertCountEquals(2)
+        composeRule.onAllNodesWithText("2").assertCountEquals(4)
+        composeRule.onNodeWithText("10").assertIsDisplayed()
+        composeRule.onNodeWithText("5").assertIsDisplayed()
 
-        // Verify Reverb values: 22%, 49%, 78%
-        composeRule.onNodeWithText("22%").assertIsDisplayed()
-        composeRule.onNodeWithText("49%").assertIsDisplayed()
-        composeRule.onNodeWithText("78%").assertIsDisplayed()
+        // Verify Reverb values: Concert Stage, 34%, 59%, 83%
+        composeRule.onNodeWithText("Concert Stage").assertIsDisplayed()
+        composeRule.onNodeWithText("34%").assertIsDisplayed()
+        composeRule.onNodeWithText("59%").assertIsDisplayed()
+        composeRule.onNodeWithText("83%").assertIsDisplayed()
 
-        // Switch to Sub tab -> Volume +12 dB, 32Hz +15 dB, 42Hz +18 dB, 52Hz +15 dB, Mono Sub ON
+        // Switch to Sub tab -> Volume +15 dB, 32Hz +8 dB, 42Hz +8 dB, 52Hz +15 dB, Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("+12 dB").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("+15 dB").assertCountEquals(2)
-        composeRule.onNodeWithText("+18 dB").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("+8 dB").assertCountEquals(2)
 
         // Switch to Treble tab -> +2 dB
         composeRule.onNodeWithTag("element_treble").performClick()

@@ -64,7 +64,7 @@ class MoviePresetTest {
     @Test
     fun moviePresetMatchesExactParametersAndVideoOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("movie", list[11].id)
         assertEquals("Movie", list[11].name)
 

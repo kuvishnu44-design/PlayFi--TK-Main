@@ -6,6 +6,7 @@ import com.example.audio.AudioFxConfig
 import com.example.audio.AudioFxDestination
 import com.example.audio.AudioFxElement
 import com.example.audio.AudioFxPreset
+import com.example.audio.AudioOutputRoute
 import com.example.audio.BuiltInPresets
 
 enum class MediaType {
@@ -80,12 +81,12 @@ enum class EqPreset(val label: String, val bands: List<Float>) {
     FLAT("Flat", listOf(0f, 0f, 0f, 0f, 0f)),
     FLAT_SUB("Flat + Sub", listOf(0f, 0f, 0f, 0f, 0f)),
     STANDARD_SUB("Standard + Sub", listOf(14f, 6f, 0f, 1f, 9f)),
-    STANDARD_REVERB_SUB("Standard + Reverb + Sub", listOf(14f, 6f, 0f, 1f, 9f)),
+    STANDARD_REVERB_SUB("Standard Sub + Reverb", listOf(14f, 6f, 0f, 1f, 9f)),
     DEEP_SUB("Deep Sub", listOf(15f, 6f, 0f, 1f, 10f)),
     DEEP_SUB_REVERB("Deep Sub + Reverb", listOf(15f, 6f, 0f, 1f, 10f)),
     EXTREME_DEEP_SUB("Extreme Deep Sub", listOf(15f, 6f, 0f, 1f, 10f)),
     EXTREME_DEEP_SUB_REVERB("Extreme Deep Sub + Reverb", listOf(15f, 6f, 0f, 1f, 10f)),
-    DREAM_NIGHT("Dream Night", listOf(15f, 7f, 1f, 1f, 6f)),
+    DREAM_NIGHT("Dream Night", listOf(15f, 7f, 1f, 1f, 4f)),
 }
 
 data class MediaItem(
@@ -206,6 +207,7 @@ data class PlayFiUiState(
     val castDevices: List<CastDevice> = emptyList(),
     val activeAudioFxElement: AudioFxElement = AudioFxElement.REVERB,
     val activeAudioFxDestination: AudioFxDestination = AudioFxDestination.AUDIO,
+    val activeOutputRoute: AudioOutputRoute = AudioOutputRoute.UNKNOWN,
     val destinationConfigs: Map<AudioFxDestination, AudioFxConfig> = mapOf(
         AudioFxDestination.AUDIO to BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO),
         AudioFxDestination.VIDEO to BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO),
@@ -235,11 +237,7 @@ data class PlayFiUiState(
     }
 
     val visiblePresets: List<AudioFxPreset> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        when (activeAudioFxDestination) {
-            AudioFxDestination.VIDEO -> allPresets.filterNot { it.audioOnly || it.speakerOnly }
-            AudioFxDestination.AUDIO -> allPresets.filterNot { it.videoOnly || it.speakerOnly }
-            AudioFxDestination.SPEAKER -> allPresets.filterNot { it.videoOnly }
-        }
+        allPresets.filter { it.isCompatibleWithDestination(activeAudioFxDestination) }
     }
     val videos: List<MediaItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         sorted(mediaItems.filter { it.type == MediaType.VIDEO })

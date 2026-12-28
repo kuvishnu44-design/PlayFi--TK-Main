@@ -62,7 +62,7 @@ class DeepSubReverbPresetTest {
     @Test
     fun deepSubReverbMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("deep_sub", list[6].id)
         assertEquals("deep_sub_reverb", list[7].id)
         assertEquals("Deep Sub + Reverb", list[7].name)

@@ -107,6 +107,7 @@ import com.example.audio.AudioFxConfig
 import com.example.audio.AudioFxDestination
 import com.example.audio.AudioFxElement
 import com.example.audio.AudioFxPreset
+import com.example.audio.AudioOutputRoute
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.EqualizerState
@@ -138,6 +139,7 @@ fun AudioFxScreen(
     presets: List<AudioFxPreset>,
     activeElement: AudioFxElement,
     activeDestination: AudioFxDestination,
+    activeOutputRoute: AudioOutputRoute = AudioOutputRoute.UNKNOWN,
     onBack: () -> Unit,
     onToggleMaster: () -> Unit,
     onSelectPreset: (AudioFxPreset) -> Unit,
@@ -236,6 +238,37 @@ fun AudioFxScreen(
                     fontSize = 21.sp,
                     letterSpacing = (-0.4).sp,
                 )
+            }
+
+            if (activeOutputRoute != AudioOutputRoute.UNKNOWN) {
+                val routeText = when (activeOutputRoute) {
+                    AudioOutputRoute.WIRED_OR_USB -> "Wired/USB"
+                    AudioOutputRoute.INBUILT_SPEAKER -> "Speaker"
+                    AudioOutputRoute.OTHER_EXTERNAL -> "External • Off"
+                    AudioOutputRoute.UNKNOWN -> ""
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0x55040A16),
+                    border = BorderStroke(
+                        1.dp,
+                        if (activeOutputRoute == AudioOutputRoute.OTHER_EXTERNAL) SubtleDivider else PlayFiBlue.copy(alpha = 0.55f),
+                    ),
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .testTag("audiofx_output_route_badge"),
+                ) {
+                    Text(
+                        text = routeText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = if (activeOutputRoute == AudioOutputRoute.OTHER_EXTERNAL) TextSecondary else TextPrimary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
             }
 
             // Active AudioFX pill toggle (master DSP bypass)
@@ -1454,19 +1487,31 @@ fun AudioFxSaveDialog(
     val activePreset = remember(selectedPresetId, allPresets) {
         allPresets.firstOrNull { it.id == selectedPresetId }
     }
-    var saveAsDefault by remember(selectedPresetId, activePreset?.saveAsDefaultForAllDestinations) {
-        mutableStateOf(activePreset?.saveAsDefaultForAllDestinations == true)
+    var saveAsDefault by remember(selectedPresetId) {
+        mutableStateOf(false)
     }
     var selectedDestinations by remember(activeDestination, selectedPresetId, activePreset) {
         mutableStateOf(
             when {
-                activePreset?.saveForAllDestinations == true -> AudioFxDestination.entries.toSet()
-                activePreset?.saveForAudioAndVideo == true -> setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO)
+                activePreset?.isSpeakerPreset == true -> setOf(AudioFxDestination.SPEAKER)
                 activePreset?.videoOnly == true -> setOf(AudioFxDestination.VIDEO)
-                activePreset?.speakerOnly == true -> setOf(AudioFxDestination.SPEAKER)
+                activePreset?.saveForAudioAndVideo == true -> setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO)
                 else -> setOf(activeDestination)
             },
         )
+    }
+    fun toggleDestinationSelection(dest: AudioFxDestination, checked: Boolean) {
+        selectedDestinations = if (!checked) {
+            selectedDestinations - dest
+        } else if (saveAsDefault) {
+            // Save as default applies strictly to one destination at a time.
+            setOf(dest)
+        } else if (dest == AudioFxDestination.SPEAKER) {
+            // Never mix Inbuilt Speaker presets with regular Audio/Video presets.
+            setOf(AudioFxDestination.SPEAKER)
+        } else {
+            (selectedDestinations - AudioFxDestination.SPEAKER) + dest
+        }
     }
     var renameTarget by remember { mutableStateOf<AudioFxPreset?>(null) }
 
@@ -1500,25 +1545,13 @@ fun AudioFxSaveDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    selectedDestinations = if (isChecked) {
-                                        selectedDestinations - dest
-                                    } else {
-                                        selectedDestinations + dest
-                                    }
-                                }
+                                .clickable { toggleDestinationSelection(dest, !isChecked) }
                                 .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Checkbox(
                                 checked = isChecked,
-                                onCheckedChange = { checked ->
-                                    selectedDestinations = if (checked) {
-                                        selectedDestinations + dest
-                                    } else {
-                                        selectedDestinations - dest
-                                    }
-                                },
+                                onCheckedChange = { checked -> toggleDestinationSelection(dest, checked) },
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = PlayFiBlue,
                                     uncheckedColor = TextSecondary,
@@ -1554,7 +1587,7 @@ fun AudioFxSaveDialog(
                     }
                 }
 
-                // "Save as default" option applied to whichever target(s) the user saves to
+                // "Save as default" option applies strictly to a single destination at a time
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (saveAsDefault) Color(0x260A7AFF) else CharcoalBackground,
@@ -1566,13 +1599,30 @@ fun AudioFxSaveDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { saveAsDefault = !saveAsDefault }
+                            .clickable {
+                                val next = !saveAsDefault
+                                saveAsDefault = next
+                                if (next && selectedDestinations.size > 1) {
+                                    selectedDestinations = setOf(
+                                        if (activeDestination in selectedDestinations) activeDestination
+                                        else selectedDestinations.first(),
+                                    )
+                                }
+                            }
                             .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(
                             checked = saveAsDefault,
-                            onCheckedChange = { saveAsDefault = it },
+                            onCheckedChange = { next ->
+                                saveAsDefault = next
+                                if (next && selectedDestinations.size > 1) {
+                                    selectedDestinations = setOf(
+                                        if (activeDestination in selectedDestinations) activeDestination
+                                        else selectedDestinations.first(),
+                                    )
+                                }
+                            },
                             colors = CheckboxDefaults.colors(
                                 checkedColor = PlayFiBlue,
                                 uncheckedColor = TextSecondary,
@@ -1666,12 +1716,16 @@ fun AudioFxSaveDialog(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (isSelected) {
-                                        Text(
-                                            text = "Active",
-                                            style = MaterialTheme.typography.labelSmall.copy(color = PlayFiBlue),
-                                        )
-                                    }
+                                    Text(
+                                        text = if (isSelected) {
+                                            "Active • ${preset.playbackCategory.label}"
+                                        } else {
+                                            preset.playbackCategory.label
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (isSelected) PlayFiBlue else TextSecondary,
+                                        ),
+                                    )
                                 }
                                 TextButton(
                                     onClick = { onUpdateCustomPreset(preset.id) },

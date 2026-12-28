@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.example.audio.AudioFxConfig
 import com.example.audio.AudioFxDestination
 import com.example.audio.AudioFxRepository
+import com.example.audio.AudioOutputRoute
 import com.example.audio.BuiltInPresets
 import com.example.audio.PlayFiAudioEngine
 import com.example.audio.PlayFiPcmAudioPlayer
@@ -238,10 +239,14 @@ object PlayFiPlaybackController {
     private val _audioFxConfig = MutableStateFlow(BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO))
     val audioFxConfig: StateFlow<AudioFxConfig> = _audioFxConfig.asStateFlow()
 
+    private val _activeOutputRoute = MutableStateFlow(AudioOutputRoute.UNKNOWN)
+    val activeOutputRoute: StateFlow<AudioOutputRoute> = _activeOutputRoute.asStateFlow()
     private val _headphonesConnected = MutableStateFlow(false)
     val headphonesConnected: StateFlow<Boolean> = _headphonesConnected.asStateFlow()
     private val _inbuiltSpeakerActive = MutableStateFlow(false)
     val inbuiltSpeakerActive: StateFlow<Boolean> = _inbuiltSpeakerActive.asStateFlow()
+    @Volatile
+    private var lastAppliedLiveDspConfig: AudioFxConfig? = null
     private var audioDeviceCallbackRegistered = false
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -281,20 +286,29 @@ object PlayFiPlaybackController {
                     val repo = AudioFxRepository(ctx)
                     val loadedByDest = AudioFxDestination.entries.associateWith { repo.loadConfig(it) }
                     val persistedDest = repo.loadActiveDestination()
-                    val effectiveDest = if (persistedDest == AudioFxDestination.AUDIO && _inbuiltSpeakerActive.value) {
-                        AudioFxDestination.SPEAKER
-                    } else {
-                        persistedDest
+                    val effectiveDest = when {
+                        persistedDest == AudioFxDestination.AUDIO &&
+                            _activeOutputRoute.value == AudioOutputRoute.INBUILT_SPEAKER -> AudioFxDestination.SPEAKER
+                        persistedDest == AudioFxDestination.SPEAKER &&
+                            _activeOutputRoute.value == AudioOutputRoute.WIRED_OR_USB -> AudioFxDestination.AUDIO
+                        else -> persistedDest
                     }
                     val savedFx = loadedByDest[effectiveDest] ?: BuiltInPresets.defaultConfigFor(effectiveDest)
+                    val liveDspFx = resolveLiveDspConfig(
+                        destination = effectiveDest,
+                        config = savedFx,
+                        route = _activeOutputRoute.value,
+                        fallbackSpeakerConfig = loadedByDest[AudioFxDestination.SPEAKER],
+                    )
                     synchronized(destinationConfigsLock) {
                         destinationConfigs.clear()
                         destinationConfigs.putAll(loadedByDest)
                         activeAudioFxDestination = effectiveDest
+                        lastAppliedLiveDspConfig = liveDspFx
                     }
-                    _audioFxConfig.value = savedFx
-                    audioEngine.applyConfig(savedFx)
-                    fallbackSessionFx.applyConfig(savedFx)
+                    _audioFxConfig.value = liveDspFx
+                    audioEngine.applyConfig(liveDspFx)
+                    fallbackSessionFx.applyConfig(liveDspFx)
                 }
                 val persisted = loadPersistedSession(ctx)
                 synchronized(videoResumePositionsMs) {
@@ -461,18 +475,48 @@ object PlayFiPlaybackController {
         }
     }
 
+    private fun resolveLiveDspConfig(
+        destination: AudioFxDestination,
+        config: AudioFxConfig,
+        route: AudioOutputRoute,
+        fallbackSpeakerConfig: AudioFxConfig?,
+    ): AudioFxConfig = when (route) {
+        AudioOutputRoute.UNKNOWN -> config
+        AudioOutputRoute.OTHER_EXTERNAL -> BuiltInPresets.bypassConfig()
+        AudioOutputRoute.INBUILT_SPEAKER -> if (destination == AudioFxDestination.SPEAKER) {
+            config
+        } else if (_state.value.activeVideoOverlayId != null) {
+            // Video playing through the built-in speaker uses Speaker config live
+            // without overwriting the saved Video configuration.
+            fallbackSpeakerConfig ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
+        } else {
+            config
+        }
+        AudioOutputRoute.WIRED_OR_USB -> config
+    }
+
     fun applyAudioFxConfig(destination: AudioFxDestination, config: AudioFxConfig) {
+        val liveDspConfig: AudioFxConfig
         val changed: Boolean
         synchronized(destinationConfigsLock) {
             activeAudioFxDestination = destination
             destinationConfigs[destination] = config
-            changed = _audioFxConfig.value != config
+            liveDspConfig = resolveLiveDspConfig(
+                destination = destination,
+                config = config,
+                route = _activeOutputRoute.value,
+                fallbackSpeakerConfig = destinationConfigs[AudioFxDestination.SPEAKER],
+            )
+            changed = _audioFxConfig.value != liveDspConfig || lastAppliedLiveDspConfig != liveDspConfig
+            if (changed) {
+                lastAppliedLiveDspConfig = liveDspConfig
+            }
         }
         if (!changed) return
-        _audioFxConfig.value = config
-        audioEngine.applyConfig(config)
-        pcmAudioPlayer?.applyConfig(config)
-        fallbackSessionFx.applyConfig(config)
+        _audioFxConfig.value = liveDspConfig
+        audioEngine.applyConfig(liveDspConfig)
+        pcmAudioPlayer?.applyConfig(liveDspConfig)
+        fallbackSessionFx.applyConfig(liveDspConfig)
     }
 
     fun applyAudioFxConfig(config: AudioFxConfig) {
@@ -491,107 +535,140 @@ object PlayFiPlaybackController {
     }
 
     internal fun refreshHeadphonesConnected() {
-        val connected = detectHeadphonesConnected(audioManager)
-        val speakerActive = detectInbuiltSpeakerActive(audioManager)
-        setHeadphonesConnectedInternal(connected = connected, inbuiltSpeakerActive = speakerActive)
+        val route = detectActiveOutputRoute(audioManager)
+        setActiveOutputRouteInternal(route)
     }
 
     internal fun setHeadphonesConnectedInternal(
         connected: Boolean,
         inbuiltSpeakerActive: Boolean = !connected,
     ) {
-        val prevHeadphonesConnected = _headphonesConnected.value
-        val prevSpeakerActive = _inbuiltSpeakerActive.value
-        if (prevHeadphonesConnected == connected && prevSpeakerActive == inbuiltSpeakerActive) {
+        val route = when {
+            connected -> AudioOutputRoute.WIRED_OR_USB
+            inbuiltSpeakerActive -> AudioOutputRoute.INBUILT_SPEAKER
+            else -> AudioOutputRoute.UNKNOWN
+        }
+        setActiveOutputRouteInternal(route)
+    }
+
+    internal fun setActiveOutputRouteInternal(route: AudioOutputRoute) {
+        // Ignore transient empty-output callback frames so track transitions/handoffs never flip presets.
+        if (route == AudioOutputRoute.UNKNOWN) {
+            return
+        }
+        val prevRoute = _activeOutputRoute.value
+        val connected = route == AudioOutputRoute.WIRED_OR_USB
+        val speakerActive = route == AudioOutputRoute.INBUILT_SPEAKER
+        if (prevRoute == route) {
             audioEngine.setHeadphonesConnected(connected)
             pcmAudioPlayer?.setHeadphonesConnected(connected)
             return
         }
-        // Ignore transient empty-output callback frames so track transitions/handoffs never flip presets.
-        if (!connected && !inbuiltSpeakerActive) {
-            return
-        }
+        _activeOutputRoute.value = route
         _headphonesConnected.value = connected
-        _inbuiltSpeakerActive.value = inbuiltSpeakerActive
+        _inbuiltSpeakerActive.value = speakerActive
         audioEngine.setHeadphonesConnected(connected)
         pcmAudioPlayer?.setHeadphonesConnected(connected)
-        val ctx = appContext
-        if (ctx != null &&
-            _state.value.activeVideoOverlayId == null &&
-            activeAudioFxDestination != AudioFxDestination.VIDEO
-        ) {
-            when {
-                inbuiltSpeakerActive && !prevSpeakerActive -> {
+        val ctx = appContext ?: return
+        val hasVideoOverlay = _state.value.activeVideoOverlayId != null
+        when (route) {
+            AudioOutputRoute.INBUILT_SPEAKER -> {
+                if (hasVideoOverlay) {
+                    // Apply Speaker config live to the DSP without clobbering saved Video config.
+                    val speakerCfg = loadCachedOrRepoConfig(ctx, AudioFxDestination.SPEAKER)
+                    applyLiveDspOnly(speakerCfg)
+                } else if (activeAudioFxDestination != AudioFxDestination.VIDEO) {
                     applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.SPEAKER)
                 }
-                connected && prevSpeakerActive -> {
+            }
+            AudioOutputRoute.WIRED_OR_USB -> {
+                if (hasVideoOverlay) {
+                    val videoCfg = loadCachedOrRepoConfig(ctx, AudioFxDestination.VIDEO)
+                    applyLiveDspOnly(videoCfg)
+                } else if (activeAudioFxDestination != AudioFxDestination.VIDEO) {
                     applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.AUDIO)
                 }
             }
+            AudioOutputRoute.OTHER_EXTERNAL -> {
+                // Neither regular wired/USB presets nor Inbuilt Speaker presets apply to
+                // external wireless/HDMI routes; bypass live DSP without altering saved configs.
+                applyLiveDspOnly(BuiltInPresets.bypassConfig())
+            }
+            AudioOutputRoute.UNKNOWN -> Unit
         }
+    }
+
+    private fun applyLiveDspOnly(config: AudioFxConfig) {
+        synchronized(destinationConfigsLock) {
+            if (_audioFxConfig.value == config && lastAppliedLiveDspConfig == config) return
+            lastAppliedLiveDspConfig = config
+        }
+        _audioFxConfig.value = config
+        audioEngine.applyConfig(config)
+        pcmAudioPlayer?.applyConfig(config)
+        fallbackSessionFx.applyConfig(config)
+    }
+
+    private fun loadCachedOrRepoConfig(ctx: Context, destination: AudioFxDestination): AudioFxConfig {
+        val cached = synchronized(destinationConfigsLock) { destinationConfigs[destination] }
+        if (cached != null) return cached
+        return runCatching {
+            AudioFxRepository(ctx).loadConfig(destination)
+        }.getOrElse { BuiltInPresets.defaultConfigFor(destination) }
     }
 
     private fun applyDestinationConfigFromLiveOrRepo(ctx: Context, destination: AudioFxDestination) {
-        val cached = synchronized(destinationConfigsLock) { destinationConfigs[destination] }
-        if (cached != null) {
-            applyAudioFxConfig(destination, cached)
-            return
-        }
-        runCatching {
-            val repo = AudioFxRepository(ctx)
-            val cfg = repo.loadConfig(destination)
-            applyAudioFxConfig(destination, cfg)
-        }
+        val cfg = loadCachedOrRepoConfig(ctx, destination)
+        applyAudioFxConfig(destination, cfg)
     }
 
-    private fun detectHeadphonesConnected(am: AudioManager?): Boolean {
-        if (am == null) return false
-        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
-        for (device in outputs) {
-            val type = device.type
-            if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-            ) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun detectInbuiltSpeakerActive(am: AudioManager?): Boolean {
-        if (am == null) return false
+    internal fun detectActiveOutputRoute(am: AudioManager?): AudioOutputRoute {
+        if (am == null) return AudioOutputRoute.UNKNOWN
         val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
-            ?: return false
-        if (outputs.isEmpty()) return false
+            ?: return AudioOutputRoute.UNKNOWN
+        if (outputs.isEmpty()) return AudioOutputRoute.UNKNOWN
+        var hasWiredOrUsb = false
+        var hasOtherExternal = false
         var hasBuiltinSpeaker = false
         for (device in outputs) {
             val type = device.type
-            if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            when {
+                type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    type == AudioDeviceInfo.TYPE_USB_ACCESSORY ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) -> {
+                    hasWiredOrUsb = true
+                }
                 type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                type == AudioDeviceInfo.TYPE_HDMI ||
-                type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
-                type == AudioDeviceInfo.TYPE_LINE_DIGITAL ||
-                type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-            ) {
-                return false
-            }
-            if (type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
-                type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-            ) {
-                hasBuiltinSpeaker = true
+                    type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    type == AudioDeviceInfo.TYPE_HDMI ||
+                    type == AudioDeviceInfo.TYPE_HDMI_ARC ||
+                    type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
+                    type == AudioDeviceInfo.TYPE_LINE_DIGITAL ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                            type == AudioDeviceInfo.TYPE_HDMI_EARC)) ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        type == AudioDeviceInfo.TYPE_BLE_BROADCAST) -> {
+                    hasOtherExternal = true
+                }
+                type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                    type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE) -> {
+                    hasBuiltinSpeaker = true
+                }
             }
         }
-        return hasBuiltinSpeaker
+        return when {
+            hasWiredOrUsb -> AudioOutputRoute.WIRED_OR_USB
+            hasOtherExternal -> AudioOutputRoute.OTHER_EXTERNAL
+            hasBuiltinSpeaker -> AudioOutputRoute.INBUILT_SPEAKER
+            else -> AudioOutputRoute.UNKNOWN
+        }
     }
 
     fun setDucking(ducked: Boolean) {
@@ -2682,6 +2759,8 @@ object PlayFiPlaybackController {
                 destinationConfigs.clear()
             }
             _audioFxConfig.value = BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
+            lastAppliedLiveDspConfig = null
+            _activeOutputRoute.value = AudioOutputRoute.UNKNOWN
             _headphonesConnected.value = false
             _inbuiltSpeakerActive.value = false
             audioEngine.setHeadphonesConnected(false)

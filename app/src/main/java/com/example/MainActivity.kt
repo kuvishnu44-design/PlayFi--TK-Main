@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -42,6 +43,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.DeviceMediaScanner
 import com.example.audio.AudioFxDestination
@@ -89,6 +93,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
+        hideSystemStatusBar()
         handleIncomingIntent(intent)
 
         setContent {
@@ -119,6 +124,29 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.onAppForegrounded()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemStatusBar()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            hideSystemStatusBar()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hideSystemStatusBar() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        }
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.statusBars())
     }
 
     override fun onPause() {
@@ -506,6 +534,7 @@ private fun PlayFiRoot(
                 presets = state.visiblePresets,
                 activeElement = state.activeAudioFxElement,
                 activeDestination = state.activeAudioFxDestination,
+                activeOutputRoute = state.activeOutputRoute,
                 onBack = { viewModel.setAudioFxScreenVisible(false) },
                 onToggleMaster = { viewModel.toggleMasterAudioFx() },
                 onSelectPreset = { viewModel.selectPreset(it) },

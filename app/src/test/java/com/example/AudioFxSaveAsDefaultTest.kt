@@ -92,20 +92,46 @@ class AudioFxSaveAsDefaultTest {
     }
 
     @Test
-    fun saveUnnamedConfigAsDefaultForVideoAndSpeakerIndependently() {
+    fun saveUnnamedConfigAsDefaultRejectsMultipleSimultaneousDefaultsAndAllowsSeparateSaves() {
         val vm = PlayFiViewModel(app)
         vm.updateEqGain(2f)
         vm.updateEqBand(8, 6f)
         vm.toggleTrebleEnabled()
         vm.updateTrebleGain(4f)
 
+        // Attempt to save multiple Save as Default configurations simultaneously -> rejected
         vm.saveAudioFxPreset(
             rawName = "",
             destinations = setOf(AudioFxDestination.VIDEO, AudioFxDestination.SPEAKER),
             saveAsDefault = true,
         )
-
         val repo = AudioFxRepository(app)
+        assertFalse(repo.hasCustomDefault(AudioFxDestination.AUDIO))
+        assertFalse(repo.hasCustomDefault(AudioFxDestination.VIDEO))
+        assertFalse(repo.hasCustomDefault(AudioFxDestination.SPEAKER))
+        assertEquals("Cannot mix regular and Inbuilt Speaker presets", vm.uiState.value.statusMessage)
+
+        vm.saveAudioFxPreset(
+            rawName = "",
+            destinations = setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO),
+            saveAsDefault = true,
+        )
+        assertFalse(repo.hasCustomDefault(AudioFxDestination.AUDIO))
+        assertFalse(repo.hasCustomDefault(AudioFxDestination.VIDEO))
+        assertEquals("Save as default applies to one destination at a time", vm.uiState.value.statusMessage)
+
+        // Save Video and Speaker defaults separately, one at a time
+        vm.saveAudioFxPreset(
+            rawName = "",
+            destinations = setOf(AudioFxDestination.VIDEO),
+            saveAsDefault = true,
+        )
+        vm.saveAudioFxPreset(
+            rawName = "",
+            destinations = setOf(AudioFxDestination.SPEAKER),
+            saveAsDefault = true,
+        )
+
         assertFalse(repo.hasCustomDefault(AudioFxDestination.AUDIO))
         assertTrue(repo.hasCustomDefault(AudioFxDestination.VIDEO))
         assertTrue(repo.hasCustomDefault(AudioFxDestination.SPEAKER))
@@ -113,7 +139,6 @@ class AudioFxSaveAsDefaultTest {
             setOf(AudioFxDestination.VIDEO, AudioFxDestination.SPEAKER),
             vm.uiState.value.customDefaultDestinations,
         )
-        assertEquals("Saved AudioFX as default for Video, Speaker", vm.uiState.value.statusMessage)
 
         // Switch to VIDEO, tweak, and Reset -> restores saved Video default
         vm.switchDestination(AudioFxDestination.VIDEO)
@@ -157,7 +182,7 @@ class AudioFxSaveAsDefaultTest {
         assertEquals(-15f, videoDefault.equalizer.gainDb, 0.01f)
         assertEquals(15f, videoDefault.equalizer.bandsDb[0], 0.01f)
         assertTrue(videoDefault.sub.enabled)
-        assertEquals(8f, videoDefault.sub.volumeDb, 0.01f)
+        assertEquals(BuiltInPresets.deepSubPreset.sub!!.volumeDb, videoDefault.sub.volumeDb, 0.01f)
     }
 
     @Test
@@ -196,9 +221,11 @@ class AudioFxSaveAsDefaultTest {
         composeRule.onNodeWithTag("save_as_default_checkbox").performClick().assertIsOn()
         composeRule.onNodeWithText("Save Default (Audio)").assertIsDisplayed()
 
-        // Also select Video -> confirm button updates to count
+        // When Save as default is ON, checking Video replaces Audio (strictly single default target)
         composeRule.onNodeWithTag("save_target_checkbox_dest_video").performScrollTo().performClick()
-        composeRule.onNodeWithText("Save Default (2)").assertIsDisplayed()
+        composeRule.onNodeWithTag("save_target_checkbox_dest_audio").performScrollTo().assertIsOff()
+        composeRule.onNodeWithTag("save_target_checkbox_dest_video").performScrollTo().assertIsOn()
+        composeRule.onNodeWithText("Save Default (Video)").assertIsDisplayed()
 
         // Quick row Save button on Inbuilt Speaker forwards saveAsDefault = true
         composeRule.onNodeWithTag("save_dest_speaker").performScrollTo().performClick()
@@ -206,9 +233,9 @@ class AudioFxSaveAsDefaultTest {
         assertEquals(setOf(AudioFxDestination.SPEAKER), lastDests)
         assertTrue(lastDefault)
 
-        // Confirm button forwards both checked destinations with saveAsDefault = true
+        // Confirm button forwards the single checked destination (Video) with saveAsDefault = true
         composeRule.onNodeWithTag("audiofx_save_confirm_button").performClick()
-        assertEquals(setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO), lastDests)
+        assertEquals(setOf(AudioFxDestination.VIDEO), lastDests)
         assertTrue(lastDefault)
     }
 }

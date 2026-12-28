@@ -24,6 +24,7 @@ import com.example.audio.AudioFxRepository
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
+import com.example.audio.PlayFiReverbAlgorithm
 import com.example.audio.PlayFiSmoothReverbProcessor
 import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
@@ -62,7 +63,7 @@ class DreamNightPresetTest {
     @Test
     fun dreamNightMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("dream_night", list[10].id)
         assertEquals("Dream Night", list[10].name)
 
@@ -80,30 +81,31 @@ class DreamNightPresetTest {
         assertFalse(preset.saveForAllDestinations)
         assertTrue(preset.showCompatibilityIcons)
 
-        // 1. Equalizer: -15 dB overall, [15, 7, 1, 1, 1, 1, 1, 1, 2, 6]
+        // 1. Equalizer: -15 dB overall, [15, 7, 1, 1, 1, 1, 1, 1, 7, 4]
         assertEquals(-15f, preset.gainDb, 0.001f)
-        assertEquals(listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 2f, 6f), preset.bandsDb)
+        assertEquals(listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 7f, 4f), preset.bandsDb)
 
-        // 2. Reverb: ON, Volume 20%, Distance 69%, Spread 89%
+        // 2. Reverb: ON, Cinematic Horizon, Volume 80%, Distance 21%, Spread 100%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
-        assertEquals(20f, reverb.volumePercent, 0.001f)
-        assertEquals(69f, reverb.distancePercent, 0.001f)
-        assertEquals(89f, reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, reverb.algorithmId)
+        assertEquals(80f, reverb.volumePercent, 0.001f)
+        assertEquals(21f, reverb.distancePercent, 0.001f)
+        assertEquals(100f, reverb.spreadPercent, 0.001f)
 
-        // 3. Sub Bass: ON, Volume +14 dB, 32 Hz +14 dB, 42 Hz +18 dB, 52 Hz +14 dB, Mono Sub ON
+        // 3. Sub Bass: ON, Volume +14 dB, 32 Hz +14 dB, 42 Hz +18 dB, 52 Hz +12 dB, Mono Sub ON
         val sub = preset.sub!!
         assertTrue(sub.enabled)
         assertEquals(14f, sub.volumeDb, 0.001f)
         assertEquals(14f, sub.gain32HzDb, 0.001f)
         assertEquals(18f, sub.gain42HzDb, 0.001f)
-        assertEquals(14f, sub.gain52HzDb, 0.001f)
+        assertEquals(12f, sub.gain52HzDb, 0.001f)
         assertTrue(sub.monoSubEnabled)
 
-        // 4. Treble: ON, +2 dB
+        // 4. Treble: ON, +3 dB
         val treble = preset.treble!!
         assertTrue(treble.enabled)
-        assertEquals(2f, treble.gainDb, 0.001f)
+        assertEquals(3f, treble.gainDb, 0.001f)
 
         // 5. Channel & Adjust preserved
         assertNull(preset.channel)
@@ -123,22 +125,23 @@ class DreamNightPresetTest {
         assertTrue(audioCfg.masterEnabled)
         assertTrue(audioCfg.equalizer.enabled)
         assertEquals(-15f, audioCfg.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 2f, 6f), audioCfg.equalizer.bandsDb)
+        assertEquals(listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 7f, 4f), audioCfg.equalizer.bandsDb)
 
         assertTrue(audioCfg.reverb.enabled)
-        assertEquals(20f, audioCfg.reverb.volumePercent, 0.001f)
-        assertEquals(69f, audioCfg.reverb.distancePercent, 0.001f)
-        assertEquals(89f, audioCfg.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, audioCfg.reverb.algorithmId)
+        assertEquals(80f, audioCfg.reverb.volumePercent, 0.001f)
+        assertEquals(21f, audioCfg.reverb.distancePercent, 0.001f)
+        assertEquals(100f, audioCfg.reverb.spreadPercent, 0.001f)
 
         assertTrue(audioCfg.sub.enabled)
         assertEquals(14f, audioCfg.sub.volumeDb, 0.001f)
         assertEquals(14f, audioCfg.sub.gain32HzDb, 0.001f)
         assertEquals(18f, audioCfg.sub.gain42HzDb, 0.001f)
-        assertEquals(14f, audioCfg.sub.gain52HzDb, 0.001f)
+        assertEquals(12f, audioCfg.sub.gain52HzDb, 0.001f)
         assertTrue(audioCfg.sub.monoSubEnabled)
 
         assertTrue(audioCfg.treble.enabled)
-        assertEquals(2f, audioCfg.treble.gainDb, 0.001f)
+        assertEquals(3f, audioCfg.treble.gainDb, 0.001f)
         assertEquals(ChannelMode.MONO, audioCfg.channel.mode)
         assertEquals(BuiltInPresets.DREAM_NIGHT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
@@ -165,19 +168,20 @@ class DreamNightPresetTest {
         )
         assertEquals(BuiltInPresets.DREAM_NIGHT_ID, loadedAudio.selectedPresetId)
         assertEquals(-15f, loadedAudio.equalizer.gainDb, 0.001f)
-        assertEquals(listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 2f, 6f), loadedAudio.equalizer.bandsDb)
+        assertEquals(listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 7f, 4f), loadedAudio.equalizer.bandsDb)
         assertTrue(loadedAudio.reverb.enabled)
-        assertEquals(20f, loadedAudio.reverb.volumePercent, 0.001f)
-        assertEquals(69f, loadedAudio.reverb.distancePercent, 0.001f)
-        assertEquals(89f, loadedAudio.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, loadedAudio.reverb.algorithmId)
+        assertEquals(80f, loadedAudio.reverb.volumePercent, 0.001f)
+        assertEquals(21f, loadedAudio.reverb.distancePercent, 0.001f)
+        assertEquals(100f, loadedAudio.reverb.spreadPercent, 0.001f)
         assertTrue(loadedAudio.sub.enabled)
         assertEquals(14f, loadedAudio.sub.volumeDb, 0.001f)
         assertEquals(14f, loadedAudio.sub.gain32HzDb, 0.001f)
         assertEquals(18f, loadedAudio.sub.gain42HzDb, 0.001f)
-        assertEquals(14f, loadedAudio.sub.gain52HzDb, 0.001f)
+        assertEquals(12f, loadedAudio.sub.gain52HzDb, 0.001f)
         assertTrue(loadedAudio.sub.monoSubEnabled)
         assertTrue(loadedAudio.treble.enabled)
-        assertEquals(2f, loadedAudio.treble.gainDb, 0.001f)
+        assertEquals(3f, loadedAudio.treble.gainDb, 0.001f)
         assertEquals(ChannelMode.MONO, loadedAudio.channel.mode)
     }
 
@@ -318,32 +322,33 @@ class DreamNightPresetTest {
         composeRule.onNodeWithTag("preset_dream_night").performClick()
         composeRule.waitForIdle()
 
-        // 1. EQ values: -15, 15, 7, 1(x6), 2, 6
+        // 1. EQ values: -15, 15, 7(x2), 1(x6), 4
         composeRule.onNodeWithText("-15").assertIsDisplayed()
         composeRule.onNodeWithText("15").assertIsDisplayed()
-        composeRule.onNodeWithText("7").assertIsDisplayed()
+        composeRule.onAllNodesWithText("7").assertCountEquals(2)
         composeRule.onAllNodesWithText("1").assertCountEquals(6)
-        composeRule.onNodeWithText("2").assertIsDisplayed()
-        composeRule.onNodeWithText("6").assertIsDisplayed()
+        composeRule.onNodeWithText("4").assertIsDisplayed()
 
-        // 2. Reverb ON: Volume 20%, Distance 69%, Spread 89%
+        // 2. Reverb ON: Cinematic Horizon, Volume 80%, Distance 21%, Spread 100%
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("20%").assertIsDisplayed()
-        composeRule.onNodeWithText("69%").assertIsDisplayed()
-        composeRule.onNodeWithText("89%").assertIsDisplayed()
+        composeRule.onNodeWithText("Cinematic Horizon").assertIsDisplayed()
+        composeRule.onNodeWithText("80%").assertIsDisplayed()
+        composeRule.onNodeWithText("21%").assertIsDisplayed()
+        composeRule.onNodeWithText("100%").assertIsDisplayed()
 
-        // 3. Sub Bass: ON, +14 dB (Volume, 32 Hz, 52 Hz), +18 dB (42 Hz), Mono Sub ON
+        // 3. Sub Bass: ON, +14 dB (Volume, 32 Hz), +18 dB (42 Hz), +12 dB (52 Hz), Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("sub_toggle_switch").assertIsOn()
-        composeRule.onAllNodesWithText("+14 dB").assertCountEquals(3)
+        composeRule.onAllNodesWithText("+14 dB").assertCountEquals(2)
         composeRule.onNodeWithText("+18 dB").assertIsDisplayed()
+        composeRule.onNodeWithText("+12 dB").assertIsDisplayed()
         composeRule.onNodeWithTag("sub_mono_toggle_switch").assertIsOn()
 
-        // 4. Treble: ON, +2 dB
+        // 4. Treble: ON, +3 dB
         composeRule.onNodeWithTag("element_treble").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("treble_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("+2 dB").assertIsDisplayed()
+        composeRule.onNodeWithText("+3 dB").assertIsDisplayed()
     }
 }

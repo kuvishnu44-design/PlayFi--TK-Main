@@ -3331,13 +3331,8 @@ private fun applyImmersiveFullscreen(
                 window.attributes = lp
             }
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && !originalWasFullscreen) {
-            val flags = window.attributes?.flags ?: 0
-            if ((flags and WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-            }
-        }
-        controller.show(WindowInsetsCompat.Type.systemBars())
+        controller.show(WindowInsetsCompat.Type.navigationBars())
+        controller.hide(WindowInsetsCompat.Type.statusBars())
     }
 }
 

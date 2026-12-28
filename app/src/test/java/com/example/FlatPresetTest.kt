@@ -64,7 +64,7 @@ class FlatPresetTest {
     @Test
     fun flatIsPlacedImmediatelyAfterNormalReverbAndIsDefaultAcrossAllDestinations() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("normal", list[0].id)
         assertEquals("normal_reverb", list[1].id)
         assertEquals("flat", list[2].id)
@@ -87,9 +87,10 @@ class FlatPresetTest {
         assertFalse(flat.audioOnly)
         assertTrue(flat.supportsAudio)
         assertTrue(flat.supportsVideo)
-        assertTrue(flat.supportsSpeaker)
-        assertTrue(flat.saveForAllDestinations)
-        assertTrue(flat.saveAsDefaultForAllDestinations)
+        assertFalse(flat.supportsSpeaker)
+        assertTrue(flat.saveForAudioAndVideo)
+        assertFalse(flat.saveForAllDestinations)
+        assertFalse(flat.saveAsDefaultForAllDestinations)
         assertTrue(flat.showCompatibilityIcons)
 
         // 1. Equalizer: ON, 0 dB overall, all 10 bands 0 dB
@@ -176,14 +177,14 @@ class FlatPresetTest {
         vm.selectPreset(BuiltInPresets.standardSubPreset)
         vm.selectChannelMode(ChannelMode.MONO)
 
-        // Select Flat -> updates Audio, Video, and Speaker with Flat while preserving Channel Output
+        // Select Flat -> updates Audio and Video with Flat while leaving Speaker on Mono Speaker untouched
         vm.selectPreset(BuiltInPresets.flatPreset)
 
         val audioCfg = vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]!!
         val videoCfg = vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]!!
         val speakerCfg = vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]!!
 
-        listOf(audioCfg, videoCfg, speakerCfg).forEach { cfg ->
+        listOf(audioCfg, videoCfg).forEach { cfg ->
             assertEquals(BuiltInPresets.FLAT_ID, cfg.selectedPresetId)
             assertTrue(cfg.masterEnabled)
             assertTrue(cfg.equalizer.enabled)
@@ -196,26 +197,29 @@ class FlatPresetTest {
             assertFalse(cfg.treble.enabled)
             assertEquals(0f, cfg.treble.gainDb, 0.001f)
         }
-        // Channel Output preserved
-        assertEquals(ChannelMode.MONO, audioCfg.channel.mode)
-        assertEquals(ChannelMode.STEREO, videoCfg.channel.mode)
+        // Speaker stays strictly on Mono Speaker (regular presets never mix with Inbuilt Speaker)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, speakerCfg.selectedPresetId)
         assertEquals(ChannelMode.MONO, speakerCfg.channel.mode)
 
-        // Restart persistence & saved-default check across Audio, Video, and Inbuilt Speaker
+        // Channel Output preserved on Audio and Video
+        assertEquals(ChannelMode.MONO, audioCfg.channel.mode)
+        assertEquals(ChannelMode.STEREO, videoCfg.channel.mode)
+
+        // Restart persistence check — Flat does NOT apply multiple Save as Default configs simultaneously
         val restarted = PlayFiViewModel(app)
         val repo = AudioFxRepository(app)
-        AudioFxDestination.entries.forEach { dest ->
+        listOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO).forEach { dest ->
             assertEquals(BuiltInPresets.FLAT_ID, restarted.uiState.value.destinationConfigs[dest]?.selectedPresetId)
             assertEquals(BuiltInPresets.FLAT_ID, repo.loadConfig(dest).selectedPresetId)
-            assertTrue(repo.hasCustomDefault(dest))
-            assertEquals(BuiltInPresets.FLAT_ID, repo.loadDefaultConfig(dest).selectedPresetId)
+            assertFalse(repo.hasCustomDefault(dest))
         }
-        assertEquals(AudioFxDestination.entries.toSet(), restarted.uiState.value.customDefaultDestinations)
+        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, restarted.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]?.selectedPresetId)
+        assertFalse(repo.hasCustomDefault(AudioFxDestination.SPEAKER))
+        assertTrue(restarted.uiState.value.customDefaultDestinations.isEmpty())
         assertEquals(ChannelMode.MONO, repo.loadConfig(AudioFxDestination.AUDIO).channel.mode)
-        assertEquals(ChannelMode.MONO, repo.loadDefaultConfig(AudioFxDestination.AUDIO).channel.mode)
 
-        // Resetting each destination restores Flat as the saved default
-        AudioFxDestination.entries.forEach { dest ->
+        // Resetting each destination restores its factory default
+        listOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO).forEach { dest ->
             restarted.switchDestination(dest)
             restarted.selectPreset(BuiltInPresets.normalReverbPreset)
             restarted.resetActiveAudioFx()
@@ -310,13 +314,13 @@ class FlatPresetTest {
         }
         composeRule.waitForIdle()
 
-        // Scroll to Flat and verify Audio, Video, and Speaker icons are all displayed
+        // Scroll to Flat and verify Audio and Video icons are displayed (NOT Speaker)
         composeRule.onNodeWithTag("audiofx_preset_bar")
             .performScrollToNode(hasTestTag("preset_flat"))
         composeRule.onNodeWithTag("preset_flat").assertIsDisplayed()
         composeRule.onNodeWithTag("preset_flat_audio_icon", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithTag("preset_flat_video_icon", useUnmergedTree = true).assertIsDisplayed()
-        composeRule.onNodeWithTag("preset_flat_speaker_icon", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("preset_flat_speaker_icon", useUnmergedTree = true).assertDoesNotExist()
 
         // Select Flat and verify all 11 EQ columns are 0 dB and Reverb, Sub, and Treble are OFF
         composeRule.onNodeWithTag("preset_flat").performClick()
@@ -362,12 +366,12 @@ class FlatPresetTest {
 
         composeRule.onNodeWithTag("save_target_checkbox_dest_audio").performScrollTo().assertIsOn()
         composeRule.onNodeWithTag("save_target_checkbox_dest_video").performScrollTo().assertIsOn()
-        composeRule.onNodeWithTag("save_target_checkbox_dest_speaker").performScrollTo().assertIsOn()
-        composeRule.onNodeWithTag("save_as_default_checkbox").performScrollTo().assertIsOn()
-        composeRule.onNodeWithText("Save Default (3)").assertIsDisplayed()
+        composeRule.onNodeWithTag("save_target_checkbox_dest_speaker").performScrollTo().assertIsOff()
+        composeRule.onNodeWithTag("save_as_default_checkbox").performScrollTo().assertIsOff()
+        composeRule.onNodeWithText("Save (2)").assertIsDisplayed()
 
         composeRule.onNodeWithTag("audiofx_save_confirm_button").performClick()
-        assertEquals(AudioFxDestination.entries.toSet(), savedDests)
-        assertTrue(savedAsDefault)
+        assertEquals(setOf(AudioFxDestination.AUDIO, AudioFxDestination.VIDEO), savedDests)
+        assertFalse(savedAsDefault)
     }
 }

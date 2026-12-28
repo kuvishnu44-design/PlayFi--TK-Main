@@ -66,7 +66,7 @@ class MovieMinimalReverbPresetTest {
     @Test
     fun movieMinimalReverbPresetMatchesExactParametersAndVideoOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("movie_minimal_reverb", list[12].id)
         assertEquals("Movie Reverb", list[12].name)
 
@@ -93,13 +93,13 @@ class MovieMinimalReverbPresetTest {
         assertEquals(-5f, preset.gainDb, 0.001f)
         assertEquals(listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f), preset.bandsDb)
 
-        // Reverb: ON, Algorithm Cinematic Horizon, Volume 35%, Distance 25%, Spread 90%
+        // Reverb: ON, Algorithm Cinematic Horizon, Volume 60%, Distance 10%, Spread 100%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
         assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, reverb.algorithmId)
-        assertEquals(35f, reverb.volumePercent, 0.001f)
-        assertEquals(25f, reverb.distancePercent, 0.001f)
-        assertEquals(90f, reverb.spreadPercent, 0.001f)
+        assertEquals(60f, reverb.volumePercent, 0.001f)
+        assertEquals(10f, reverb.distancePercent, 0.001f)
+        assertEquals(100f, reverb.spreadPercent, 0.001f)
 
         // Sub Bass: ON, Volume +10 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +8 dB, Mono Sub OFF
         val sub = preset.sub!!
@@ -149,9 +149,9 @@ class MovieMinimalReverbPresetTest {
         assertEquals(listOf(11f, 6f, 2f, 2f, 2f, 2f, 2f, 2f, 10f, 8f), live.equalizer.bandsDb)
         assertTrue(live.reverb.enabled)
         assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, live.reverb.algorithmId)
-        assertEquals(35f, live.reverb.volumePercent, 0.001f)
-        assertEquals(25f, live.reverb.distancePercent, 0.001f)
-        assertEquals(90f, live.reverb.spreadPercent, 0.001f)
+        assertEquals(60f, live.reverb.volumePercent, 0.001f)
+        assertEquals(10f, live.reverb.distancePercent, 0.001f)
+        assertEquals(100f, live.reverb.spreadPercent, 0.001f)
         assertTrue(live.sub.enabled)
         assertEquals(10f, live.sub.volumeDb, 0.001f)
         assertEquals(10f, live.sub.gain32HzDb, 0.001f)
@@ -316,12 +316,12 @@ class MovieMinimalReverbPresetTest {
         composeRule.onNodeWithText("10").assertIsDisplayed()
         composeRule.onNodeWithText("8").assertIsDisplayed()
 
-        // Reverb ON: Algorithm Cinematic Horizon, Volume 35%, Distance 25%, Spread 90%
+        // Reverb ON: Algorithm Cinematic Horizon, Volume 60%, Distance 10%, Spread 100%
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOn()
         composeRule.onNodeWithText("92% · 3.85s · 32%").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("35%").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("25%").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("90%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("60%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("10%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("100%").performScrollTo().assertIsDisplayed()
 
         // Sub Bass ON: Volume +10 dB, 32Hz +10 dB, 42Hz +13 dB, 52Hz +8 dB, Mono Sub OFF
         composeRule.onNodeWithTag("element_sub").performClick()
@@ -353,9 +353,9 @@ class MovieMinimalReverbPresetTest {
         assertEquals(BuiltInPresets.MOVIE_MINIMAL_REVERB_ID, videoCfg.selectedPresetId)
         assertTrue(videoCfg.reverb.enabled)
         assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, videoCfg.reverb.algorithmId)
-        assertEquals(35f, videoCfg.reverb.volumePercent, 0.001f)
-        assertEquals(25f, videoCfg.reverb.distancePercent, 0.001f)
-        assertEquals(90f, videoCfg.reverb.spreadPercent, 0.001f)
+        assertEquals(60f, videoCfg.reverb.volumePercent, 0.001f)
+        assertEquals(10f, videoCfg.reverb.distancePercent, 0.001f)
+        assertEquals(100f, videoCfg.reverb.spreadPercent, 0.001f)
 
         vm.setAudioFxScreenVisible(false)
         assertEquals(AudioFxDestination.AUDIO, vm.uiState.value.activeAudioFxDestination)

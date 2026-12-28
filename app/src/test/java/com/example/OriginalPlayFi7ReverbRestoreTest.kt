@@ -390,7 +390,7 @@ class OriginalPlayFi7ReverbRestoreTest {
     @Test
     fun existingBuiltInPresetsRemainPreservedUnchanged() {
         val all = BuiltInPresets.list
-        assertEquals(16, all.size)
+        assertEquals(18, all.size)
 
         val deepSubRev = all.first { it.id == BuiltInPresets.DEEP_SUB_REVERB_ID }
         assertEquals(-15f, deepSubRev.gainDb, 0.001f)

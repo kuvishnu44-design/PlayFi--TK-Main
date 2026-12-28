@@ -25,6 +25,7 @@ import com.example.audio.AudioFxRepository
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
+import com.example.audio.PlayFiReverbAlgorithm
 import com.example.audio.PlayFiSmoothReverbProcessor
 import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
@@ -63,7 +64,7 @@ class DevotionalReverbPresetTest {
     @Test
     fun devotionalReverbMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("devotional", list[13].id)
         assertEquals("devotional_reverb", list[14].id)
         assertEquals("Devotional Reverb", list[14].name)
@@ -87,12 +88,13 @@ class DevotionalReverbPresetTest {
         assertEquals(-8f, preset.gainDb, 0.001f)
         assertEquals(listOf(15f, 7f, 2f, 3f, 3f, 1f, 1f, 1f, 9f, 5f), preset.bandsDb)
 
-        // 2. Reverb: ON, Volume 26%, Distance 44%, Spread 87%
+        // 2. Reverb: ON, Velvet Bloom, Volume 53%, Distance 12%, Spread 95%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
-        assertEquals(26f, reverb.volumePercent, 0.001f)
-        assertEquals(44f, reverb.distancePercent, 0.001f)
-        assertEquals(87f, reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.VELVET_BLOOM.id, reverb.algorithmId)
+        assertEquals(53f, reverb.volumePercent, 0.001f)
+        assertEquals(12f, reverb.distancePercent, 0.001f)
+        assertEquals(95f, reverb.spreadPercent, 0.001f)
 
         // 3. Sub Bass: ON, Volume +10 dB, 32 Hz +9 dB, 42 Hz +12 dB, 52 Hz +9 dB, Mono Sub ON
         val sub = preset.sub!!
@@ -127,9 +129,10 @@ class DevotionalReverbPresetTest {
         assertEquals(listOf(15f, 7f, 2f, 3f, 3f, 1f, 1f, 1f, 9f, 5f), audioCfg.equalizer.bandsDb)
 
         assertTrue(audioCfg.reverb.enabled)
-        assertEquals(26f, audioCfg.reverb.volumePercent, 0.001f)
-        assertEquals(44f, audioCfg.reverb.distancePercent, 0.001f)
-        assertEquals(87f, audioCfg.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.VELVET_BLOOM.id, audioCfg.reverb.algorithmId)
+        assertEquals(53f, audioCfg.reverb.volumePercent, 0.001f)
+        assertEquals(12f, audioCfg.reverb.distancePercent, 0.001f)
+        assertEquals(95f, audioCfg.reverb.spreadPercent, 0.001f)
 
         assertTrue(audioCfg.sub.enabled)
         assertEquals(10f, audioCfg.sub.volumeDb, 0.001f)
@@ -169,9 +172,10 @@ class DevotionalReverbPresetTest {
         assertEquals(-8f, loadedAudio.equalizer.gainDb, 0.001f)
         assertEquals(listOf(15f, 7f, 2f, 3f, 3f, 1f, 1f, 1f, 9f, 5f), loadedAudio.equalizer.bandsDb)
         assertTrue(loadedAudio.reverb.enabled)
-        assertEquals(26f, loadedAudio.reverb.volumePercent, 0.001f)
-        assertEquals(44f, loadedAudio.reverb.distancePercent, 0.001f)
-        assertEquals(87f, loadedAudio.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.VELVET_BLOOM.id, loadedAudio.reverb.algorithmId)
+        assertEquals(53f, loadedAudio.reverb.volumePercent, 0.001f)
+        assertEquals(12f, loadedAudio.reverb.distancePercent, 0.001f)
+        assertEquals(95f, loadedAudio.reverb.spreadPercent, 0.001f)
         assertTrue(loadedAudio.sub.enabled)
         assertEquals(10f, loadedAudio.sub.volumeDb, 0.001f)
         assertEquals(9f, loadedAudio.sub.gain32HzDb, 0.001f)
@@ -327,11 +331,12 @@ class DevotionalReverbPresetTest {
         composeRule.onNodeWithText("9").assertIsDisplayed()
         composeRule.onNodeWithText("5").assertIsDisplayed()
 
-        // 2. Reverb ON: Volume 26%, Distance 44%, Spread 87%
+        // 2. Reverb ON: Velvet Bloom, Volume 53%, Distance 12%, Spread 95%
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("26%").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("44%").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("87%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Velvet Bloom").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("53%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("12%").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("95%").performScrollTo().assertIsDisplayed()
 
         // 3. Sub Bass: ON, Volume +10 dB, 32 Hz +9 dB, 42 Hz +12 dB, 52 Hz +9 dB, Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()

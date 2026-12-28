@@ -24,6 +24,7 @@ import com.example.audio.AudioFxRepository
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
+import com.example.audio.PlayFiReverbAlgorithm
 import com.example.audio.PlayFiSmoothReverbProcessor
 import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
@@ -62,7 +63,7 @@ class ExtremeDeepSubReverbPresetTest {
     @Test
     fun extremeDeepSubReverbMatchesExactParametersAndAudioOnlyCompatibility() {
         val list = BuiltInPresets.list
-        assertEquals(16, list.size)
+        assertEquals(18, list.size)
         assertEquals("extreme_deep_sub", list[8].id)
         assertEquals("extreme_deep_sub_reverb", list[9].id)
         assertEquals("Extreme Deep Sub + Reverb", list[9].name)
@@ -85,12 +86,13 @@ class ExtremeDeepSubReverbPresetTest {
         assertEquals(-20f, preset.gainDb, 0.001f)
         assertEquals(listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f), preset.bandsDb)
 
-        // 2. Reverb: ON, Volume 42%, Distance 31%, Spread 90%
+        // 2. Reverb: ON, Cinematic Horizon, Volume 48%, Distance 48%, Spread 100%
         val reverb = preset.reverb!!
         assertTrue(reverb.enabled)
-        assertEquals(42f, reverb.volumePercent, 0.001f)
-        assertEquals(31f, reverb.distancePercent, 0.001f)
-        assertEquals(90f, reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, reverb.algorithmId)
+        assertEquals(48f, reverb.volumePercent, 0.001f)
+        assertEquals(48f, reverb.distancePercent, 0.001f)
+        assertEquals(100f, reverb.spreadPercent, 0.001f)
 
         // 3. Sub Bass: ON, Volume +12 dB, 32 Hz +13 dB, 42 Hz +18 dB, 52 Hz +13 dB, Mono Sub ON
         val sub = preset.sub!!
@@ -126,11 +128,12 @@ class ExtremeDeepSubReverbPresetTest {
         assertEquals(-20f, audioCfg.equalizer.gainDb, 0.001f)
         assertEquals(listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f), audioCfg.equalizer.bandsDb)
 
-        // Reverb: ON, Volume 42%, Distance 31%, Spread 90%
+        // Reverb: ON, Cinematic Horizon, Volume 48%, Distance 48%, Spread 100%
         assertTrue(audioCfg.reverb.enabled)
-        assertEquals(42f, audioCfg.reverb.volumePercent, 0.001f)
-        assertEquals(31f, audioCfg.reverb.distancePercent, 0.001f)
-        assertEquals(90f, audioCfg.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, audioCfg.reverb.algorithmId)
+        assertEquals(48f, audioCfg.reverb.volumePercent, 0.001f)
+        assertEquals(48f, audioCfg.reverb.distancePercent, 0.001f)
+        assertEquals(100f, audioCfg.reverb.spreadPercent, 0.001f)
 
         // Sub Bass & Treble
         assertTrue(audioCfg.sub.enabled)
@@ -172,9 +175,10 @@ class ExtremeDeepSubReverbPresetTest {
         assertEquals(-20f, loadedAudio.equalizer.gainDb, 0.001f)
         assertEquals(listOf(15f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 5f, 10f), loadedAudio.equalizer.bandsDb)
         assertTrue(loadedAudio.reverb.enabled)
-        assertEquals(42f, loadedAudio.reverb.volumePercent, 0.001f)
-        assertEquals(31f, loadedAudio.reverb.distancePercent, 0.001f)
-        assertEquals(90f, loadedAudio.reverb.spreadPercent, 0.001f)
+        assertEquals(PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id, loadedAudio.reverb.algorithmId)
+        assertEquals(48f, loadedAudio.reverb.volumePercent, 0.001f)
+        assertEquals(48f, loadedAudio.reverb.distancePercent, 0.001f)
+        assertEquals(100f, loadedAudio.reverb.spreadPercent, 0.001f)
         assertTrue(loadedAudio.sub.enabled)
         assertEquals(12f, loadedAudio.sub.volumeDb, 0.001f)
         assertEquals(13f, loadedAudio.sub.gain32HzDb, 0.001f)
@@ -200,7 +204,7 @@ class ExtremeDeepSubReverbPresetTest {
             treble = preset.treble!!,
         )
 
-        // 1. Reverb ON (42% / 31% / 90%) => audible smooth ambient decay tail
+        // 1. Reverb ON (Cinematic Horizon, 48% / 48% / 100%) => audible smooth ambient decay tail
         val reverbDsp = PlayFiSmoothReverbProcessor(sr)
         reverbDsp.applyState(preset.reverb!!, masterEnabled = true)
         val inLeft = FloatArray(frames * 8)
@@ -337,11 +341,11 @@ class ExtremeDeepSubReverbPresetTest {
         composeRule.onNodeWithText("5").assertIsDisplayed()
         composeRule.onNodeWithText("10").assertIsDisplayed()
 
-        // 2. Reverb ON: Volume 42%, Distance 31%, Spread 90%
+        // 2. Reverb ON: Cinematic Horizon, Volume 48%, Distance 48%, Spread 100%
         composeRule.onNodeWithTag("reverb_toggle_switch").assertIsOn()
-        composeRule.onNodeWithText("42%").assertIsDisplayed()
-        composeRule.onNodeWithText("31%").assertIsDisplayed()
-        composeRule.onNodeWithText("90%").assertIsDisplayed()
+        composeRule.onNodeWithText("Cinematic Horizon").assertIsDisplayed()
+        composeRule.onAllNodesWithText("48%").assertCountEquals(2)
+        composeRule.onNodeWithText("100%").assertIsDisplayed()
 
         // 3. Sub Bass: ON, +12 dB (Volume), +13 dB (32 Hz & 52 Hz), +18 dB (42 Hz), Mono Sub ON
         composeRule.onNodeWithTag("element_sub").performClick()

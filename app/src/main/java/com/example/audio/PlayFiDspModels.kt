@@ -14,6 +14,26 @@ enum class AudioFxDestination(val key: String, val label: String, val shortLabel
     SPEAKER("dest_speaker", "For Inbuilt Speaker", "Speaker"),
 }
 
+/**
+ * Playback category defining where an AudioFX preset is allowed to apply.
+ */
+enum class AudioFxPlaybackCategory(val label: String) {
+    AUDIO_ONLY("Audio only"),
+    VIDEO_ONLY("Video only"),
+    AUDIO_AND_VIDEO("Audio & Video"),
+    INBUILT_SPEAKER("Inbuilt Speaker"),
+}
+
+/**
+ * Detected physical audio output route used to gate regular vs. Inbuilt Speaker presets.
+ */
+enum class AudioOutputRoute(val label: String) {
+    WIRED_OR_USB("Wired / USB Audio"),
+    INBUILT_SPEAKER("Inbuilt Speaker"),
+    OTHER_EXTERNAL("External Audio"),
+    UNKNOWN("Unknown"),
+}
+
 enum class ChannelMode(val label: String) {
     STEREO("Stereo"),
     MONO("Mono"),
@@ -122,7 +142,70 @@ data class AudioFxPreset(
     val treble: TrebleState? = null,
     val channel: ChannelState? = null,
     val adjust: AdjustState? = null,
-)
+) {
+    val isSpeakerPreset: Boolean
+        get() = speakerOnly || (supportsSpeaker && !supportsAudio && !supportsVideo)
+
+    val playbackCategory: AudioFxPlaybackCategory
+        get() = when {
+            isSpeakerPreset -> AudioFxPlaybackCategory.INBUILT_SPEAKER
+            audioOnly || (supportsAudio && !supportsVideo) -> AudioFxPlaybackCategory.AUDIO_ONLY
+            videoOnly || (supportsVideo && !supportsAudio) -> AudioFxPlaybackCategory.VIDEO_ONLY
+            else -> AudioFxPlaybackCategory.AUDIO_AND_VIDEO
+        }
+
+    fun isCompatibleWithDestination(destination: AudioFxDestination): Boolean = when (destination) {
+        AudioFxDestination.AUDIO -> !isSpeakerPreset && !videoOnly && supportsAudio
+        AudioFxDestination.VIDEO -> !isSpeakerPreset && !audioOnly && supportsVideo
+        AudioFxDestination.SPEAKER -> isSpeakerPreset
+    }
+
+    fun isCompatibleWith(
+        destination: AudioFxDestination,
+        outputRoute: AudioOutputRoute,
+    ): Boolean {
+        if (!isCompatibleWithDestination(destination)) return false
+        return when (outputRoute) {
+            AudioOutputRoute.UNKNOWN -> true
+            AudioOutputRoute.WIRED_OR_USB -> !isSpeakerPreset
+            AudioOutputRoute.INBUILT_SPEAKER -> isSpeakerPreset
+            AudioOutputRoute.OTHER_EXTERNAL -> false
+        }
+    }
+
+    fun incompatibilityReason(
+        destination: AudioFxDestination,
+        outputRoute: AudioOutputRoute,
+    ): String? {
+        if (!isCompatibleWithDestination(destination)) {
+            return when (playbackCategory) {
+                AudioFxPlaybackCategory.AUDIO_ONLY -> "\"$name\" is for audio playback only"
+                AudioFxPlaybackCategory.VIDEO_ONLY -> "\"$name\" is for video playback only"
+                AudioFxPlaybackCategory.INBUILT_SPEAKER -> "\"$name\" is for inbuilt speaker only"
+                AudioFxPlaybackCategory.AUDIO_AND_VIDEO ->
+                    "\"$name\" cannot be applied to the inbuilt speaker"
+            }
+        }
+        return when (outputRoute) {
+            AudioOutputRoute.UNKNOWN -> null
+            AudioOutputRoute.WIRED_OR_USB -> if (isSpeakerPreset) {
+                "\"$name\" is for inbuilt speaker only"
+            } else {
+                null
+            }
+            AudioOutputRoute.INBUILT_SPEAKER -> if (!isSpeakerPreset) {
+                "\"$name\" requires wired headphones or USB audio"
+            } else {
+                null
+            }
+            AudioOutputRoute.OTHER_EXTERNAL -> if (isSpeakerPreset) {
+                "\"$name\" is for inbuilt speaker only"
+            } else {
+                "\"$name\" requires wired headphones or USB audio"
+            }
+        }
+    }
+}
 
 /**
  * PlayFi-7 8-channel FDN reverb algorithm profiles with Part 2 starting parameters.
@@ -266,7 +349,7 @@ object BuiltInPresets {
     const val STANDARD_SUB_NAME = "Standard + Sub"
 
     const val STANDARD_REVERB_SUB_ID = "standard_reverb_sub"
-    const val STANDARD_REVERB_SUB_NAME = "Standard + Reverb + Sub"
+    const val STANDARD_REVERB_SUB_NAME = "Standard Sub + Reverb"
 
     const val DEEP_SUB_ID = "deep_sub"
     const val DEEP_SUB_NAME = "Deep Sub"
@@ -297,6 +380,12 @@ object BuiltInPresets {
 
     const val MONO_SPEAKER_ID = "mono_speaker"
     const val MONO_SPEAKER_NAME = "Mono Speaker"
+
+    const val STANDARD_MOVIE_ID = "standard_movie"
+    const val STANDARD_MOVIE_NAME = "Standard Movie"
+
+    const val STANDARD_MOVIE_REVERB_ID = "standard_movie_reverb"
+    const val STANDARD_MOVIE_REVERB_NAME = "Standard Movie + Reverb"
 
     fun defaultNormalReverbEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
@@ -334,21 +423,22 @@ object BuiltInPresets {
     fun defaultStandardReverbSubEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -5f,
-        bandsDb = listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f),
+        bandsDb = listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f),
     )
 
     fun defaultStandardReverbSubReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 22f,
-        distancePercent = 49f,
-        spreadPercent = 78f,
+        volumePercent = 34f,
+        distancePercent = 59f,
+        spreadPercent = 83f,
+        algorithmId = PlayFiReverbAlgorithm.CONCERT_STAGE.id,
     )
 
     fun defaultStandardReverbSubSub(): SubState = SubState(
         enabled = true,
-        volumeDb = 12f,
-        gain32HzDb = 15f,
-        gain42HzDb = 18f,
+        volumeDb = 15f,
+        gain32HzDb = 8f,
+        gain42HzDb = 8f,
         gain52HzDb = 15f,
         monoSubEnabled = true,
     )
@@ -534,9 +624,10 @@ object BuiltInPresets {
 
     fun defaultExtremeDeepSubReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 42f,
-        distancePercent = 31f,
-        spreadPercent = 90f,
+        volumePercent = 48f,
+        distancePercent = 48f,
+        spreadPercent = 100f,
+        algorithmId = PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id,
     )
 
     fun defaultExtremeDeepSubReverbSub(): SubState = SubState(
@@ -556,14 +647,15 @@ object BuiltInPresets {
     fun defaultDreamNightEqualizer(): EqualizerState = EqualizerState(
         enabled = true,
         gainDb = -15f,
-        bandsDb = listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 2f, 6f),
+        bandsDb = listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 7f, 4f),
     )
 
     fun defaultDreamNightReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 20f,
-        distancePercent = 69f,
-        spreadPercent = 89f,
+        volumePercent = 80f,
+        distancePercent = 21f,
+        spreadPercent = 100f,
+        algorithmId = PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id,
     )
 
     fun defaultDreamNightSub(): SubState = SubState(
@@ -571,13 +663,13 @@ object BuiltInPresets {
         volumeDb = 14f,
         gain32HzDb = 14f,
         gain42HzDb = 18f,
-        gain52HzDb = 14f,
+        gain52HzDb = 12f,
         monoSubEnabled = true,
     )
 
     fun defaultDreamNightTreble(): TrebleState = TrebleState(
         enabled = true,
-        gainDb = 2f,
+        gainDb = 3f,
     )
 
     fun defaultMovieEqualizer(): EqualizerState = EqualizerState(
@@ -615,9 +707,9 @@ object BuiltInPresets {
 
     fun defaultMovieMinimalReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 35f,
-        distancePercent = 25f,
-        spreadPercent = 90f,
+        volumePercent = 60f,
+        distancePercent = 10f,
+        spreadPercent = 100f,
         algorithmId = PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id,
     )
 
@@ -631,6 +723,61 @@ object BuiltInPresets {
     )
 
     fun defaultMovieMinimalReverbTreble(): TrebleState = TrebleState(
+        enabled = true,
+        gainDb = 4f,
+    )
+
+    fun defaultStandardMovieEqualizer(): EqualizerState = EqualizerState(
+        enabled = true,
+        gainDb = -7f,
+        bandsDb = listOf(7f, 3f, 0f, 0f, 0f, 0f, 0f, 0f, 7f, 4f),
+    )
+
+    fun defaultStandardMovieReverb(): ReverbState = ReverbState(
+        enabled = false,
+        volumePercent = 0f,
+        distancePercent = ReverbState.DEFAULT_DISTANCE_PERCENT,
+        spreadPercent = ReverbState.DEFAULT_SPREAD_PERCENT,
+    )
+
+    fun defaultStandardMovieSub(): SubState = SubState(
+        enabled = true,
+        volumeDb = 8f,
+        gain32HzDb = 10f,
+        gain42HzDb = 15f,
+        gain52HzDb = 10f,
+        monoSubEnabled = false,
+    )
+
+    fun defaultStandardMovieTreble(): TrebleState = TrebleState(
+        enabled = true,
+        gainDb = 4f,
+    )
+
+    fun defaultStandardMovieReverbEqualizer(): EqualizerState = EqualizerState(
+        enabled = true,
+        gainDb = -7f,
+        bandsDb = listOf(7f, 3f, 0f, 0f, 0f, 0f, 0f, 0f, 7f, 4f),
+    )
+
+    fun defaultStandardMovieReverbReverb(): ReverbState = ReverbState(
+        enabled = true,
+        volumePercent = 60f,
+        distancePercent = 15f,
+        spreadPercent = 100f,
+        algorithmId = PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id,
+    )
+
+    fun defaultStandardMovieReverbSub(): SubState = SubState(
+        enabled = true,
+        volumeDb = 8f,
+        gain32HzDb = 10f,
+        gain42HzDb = 15f,
+        gain52HzDb = 10f,
+        monoSubEnabled = false,
+    )
+
+    fun defaultStandardMovieReverbTreble(): TrebleState = TrebleState(
         enabled = true,
         gainDb = 4f,
     )
@@ -665,9 +812,10 @@ object BuiltInPresets {
 
     fun defaultDevotionalReverbReverb(): ReverbState = ReverbState(
         enabled = true,
-        volumePercent = 26f,
-        distancePercent = 44f,
-        spreadPercent = 87f,
+        volumePercent = 53f,
+        distancePercent = 12f,
+        spreadPercent = 95f,
+        algorithmId = PlayFiReverbAlgorithm.VELVET_BLOOM.id,
     )
 
     fun defaultDevotionalReverbSub(): SubState = SubState(
@@ -759,12 +907,14 @@ object BuiltInPresets {
         bandsDb = List(EqualizerState.BAND_COUNT) { 0f },
         isCustom = false,
         audioOnly = false,
+        videoOnly = false,
+        speakerOnly = false,
         supportsAudio = true,
         supportsVideo = true,
-        supportsSpeaker = true,
-        saveForAudioAndVideo = false,
-        saveForAllDestinations = true,
-        saveAsDefaultForAllDestinations = true,
+        supportsSpeaker = false,
+        saveForAudioAndVideo = true,
+        saveForAllDestinations = false,
+        saveAsDefaultForAllDestinations = false,
         showCompatibilityIcons = true,
         reverb = defaultFlatReverb(),
         sub = defaultFlatSub(),
@@ -817,7 +967,7 @@ object BuiltInPresets {
         id = STANDARD_REVERB_SUB_ID,
         name = STANDARD_REVERB_SUB_NAME,
         gainDb = -5f,
-        bandsDb = listOf(14f, 6f, 0f, 0f, 0f, 0f, 0f, 1f, 4f, 9f),
+        bandsDb = listOf(14f, 6f, 0f, 0f, 2f, 2f, 2f, 2f, 10f, 5f),
         isCustom = false,
         audioOnly = true,
         supportsAudio = true,
@@ -917,7 +1067,7 @@ object BuiltInPresets {
         id = DREAM_NIGHT_ID,
         name = DREAM_NIGHT_NAME,
         gainDb = -15f,
-        bandsDb = listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 2f, 6f),
+        bandsDb = listOf(15f, 7f, 1f, 1f, 1f, 1f, 1f, 1f, 7f, 4f),
         isCustom = false,
         audioOnly = true,
         supportsAudio = true,
@@ -1038,6 +1188,52 @@ object BuiltInPresets {
         adjust = null,
     )
 
+    val standardMoviePreset: AudioFxPreset = AudioFxPreset(
+        id = STANDARD_MOVIE_ID,
+        name = STANDARD_MOVIE_NAME,
+        gainDb = -7f,
+        bandsDb = listOf(7f, 3f, 0f, 0f, 0f, 0f, 0f, 0f, 7f, 4f),
+        isCustom = false,
+        audioOnly = false,
+        videoOnly = true,
+        speakerOnly = false,
+        supportsAudio = false,
+        supportsVideo = true,
+        supportsSpeaker = false,
+        saveForAudioAndVideo = false,
+        saveForAllDestinations = false,
+        saveAsDefaultForAllDestinations = false,
+        showCompatibilityIcons = true,
+        reverb = defaultStandardMovieReverb(),
+        sub = defaultStandardMovieSub(),
+        treble = defaultStandardMovieTreble(),
+        channel = null,
+        adjust = null,
+    )
+
+    val standardMovieReverbPreset: AudioFxPreset = AudioFxPreset(
+        id = STANDARD_MOVIE_REVERB_ID,
+        name = STANDARD_MOVIE_REVERB_NAME,
+        gainDb = -7f,
+        bandsDb = listOf(7f, 3f, 0f, 0f, 0f, 0f, 0f, 0f, 7f, 4f),
+        isCustom = false,
+        audioOnly = false,
+        videoOnly = true,
+        speakerOnly = false,
+        supportsAudio = false,
+        supportsVideo = true,
+        supportsSpeaker = false,
+        saveForAudioAndVideo = false,
+        saveForAllDestinations = false,
+        saveAsDefaultForAllDestinations = false,
+        showCompatibilityIcons = true,
+        reverb = defaultStandardMovieReverbReverb(),
+        sub = defaultStandardMovieReverbSub(),
+        treble = defaultStandardMovieReverbTreble(),
+        channel = null,
+        adjust = null,
+    )
+
     val list: List<AudioFxPreset> = listOf(
         normalPreset,
         normalReverbPreset,
@@ -1055,14 +1251,23 @@ object BuiltInPresets {
         devotionalPreset,
         devotionalReverbPreset,
         monoSpeakerPreset,
+        standardMoviePreset,
+        standardMovieReverbPreset,
     )
 
     fun presetsFor(destination: AudioFxDestination): List<AudioFxPreset> =
-        when (destination) {
-            AudioFxDestination.VIDEO -> list.filterNot { it.audioOnly || it.speakerOnly }
-            AudioFxDestination.AUDIO -> list.filterNot { it.videoOnly || it.speakerOnly }
-            AudioFxDestination.SPEAKER -> list.filterNot { it.videoOnly }
-        }
+        list.filter { it.isCompatibleWithDestination(destination) }
+
+    fun bypassConfig(): AudioFxConfig = AudioFxConfig(
+        masterEnabled = false,
+        selectedPresetId = "custom",
+        equalizer = defaultFlatEqualizer(),
+        reverb = defaultFlatReverb(),
+        sub = defaultFlatSub(),
+        treble = defaultFlatTreble(),
+        channel = defaultFlatChannel(),
+        adjust = AdjustState(enabled = true, position = AdjustPosition.CENTER),
+    )
 
     fun defaultConfigFor(destination: AudioFxDestination): AudioFxConfig = when (destination) {
         AudioFxDestination.SPEAKER -> AudioFxConfig(

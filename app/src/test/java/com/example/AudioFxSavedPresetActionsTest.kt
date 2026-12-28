@@ -2,9 +2,13 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.example.audio.AudioFxRepository
+import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -20,16 +24,37 @@ import org.robolectric.annotation.Config
 class AudioFxSavedPresetActionsTest {
 
     private lateinit var app: Application
+    private val viewModelStores = mutableListOf<ViewModelStore>()
 
     @Before
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
         app.getSharedPreferences("playfi_audiofx_store", Context.MODE_PRIVATE).edit().clear().commit()
+        PlayFiPlaybackController.resetForTesting(app, clearPersistedPrefs = true)
+    }
+
+    @After
+    fun tearDown() {
+        viewModelStores.forEach { it.clear() }
+        viewModelStores.clear()
+        PlayFiPlaybackController.resetForTesting(app, clearPersistedPrefs = true)
+    }
+
+    private fun createVm(): PlayFiViewModel {
+        val store = ViewModelStore()
+        viewModelStores.add(store)
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
+                return PlayFiViewModel(app) as T
+            }
+        }
+        return ViewModelProvider(store, factory)[PlayFiViewModel::class.java]
     }
 
     @Test
     fun updateCustomPresetOverwritesEqValuesPreservesIdNameAndPersists() {
-        val vm = PlayFiViewModel(app)
+        val vm = createVm()
         vm.updateEqGain(3f)
         vm.updateEqBand(0, 8f)
         vm.updateEqBand(5, -2f)
@@ -65,7 +90,7 @@ class AudioFxSavedPresetActionsTest {
 
     @Test
     fun renameCustomPresetPreservesIdValuesSelectionAndOrder() {
-        val vm = PlayFiViewModel(app)
+        val vm = createVm()
         vm.updateEqGain(2f)
         vm.updateEqBand(1, 5f)
         vm.saveCustomPreset("First Mix")
@@ -104,7 +129,7 @@ class AudioFxSavedPresetActionsTest {
 
     @Test
     fun renameRejectsBlankAndCaseInsensitiveDuplicateNames() {
-        val vm = PlayFiViewModel(app)
+        val vm = createVm()
         vm.saveCustomPreset("Vocal Glow")
         vm.saveCustomPreset("Deep Punch")
         val target = vm.uiState.value.customPresets[0]
@@ -121,7 +146,7 @@ class AudioFxSavedPresetActionsTest {
 
     @Test
     fun monoSubToggleUpdatesStateAndPersistsAcrossDestinations() {
-        val vm = PlayFiViewModel(app)
+        val vm = createVm()
         assertFalse(vm.uiState.value.audioFxConfig.sub.monoSubEnabled)
 
         vm.toggleMonoSubEnabled()
@@ -139,7 +164,7 @@ class AudioFxSavedPresetActionsTest {
 
     @Test
     fun saveAudioFxPresetPersistsToSelectedAudioVideoAndSpeakerDestinations() {
-        val vm = PlayFiViewModel(app)
+        val vm = createVm()
         vm.toggleSubEnabled()
         vm.updateSubVolume(14f)
         vm.updateEqBand(1, 5f)
