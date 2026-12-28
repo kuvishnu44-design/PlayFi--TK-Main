@@ -120,7 +120,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import com.example.audio.PlayFiPcmAudioPlayer
 import com.example.audio.PlayFiVideoAudioSync
-import com.example.ui.components.PlayFiVideoGlSurfaceView
+import com.example.ui.components.SharedVideoPlaybackEngine
+import com.example.ui.components.VideoStageDisplayMode
+import com.example.ui.components.VideoStageUiState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -219,165 +221,11 @@ private val SystemVolumeExecutor = Executors.newSingleThreadExecutor { runnable 
     Thread(runnable, "PlayFi-VolumeIpc").apply { isDaemon = true }
 }
 
-private val PlayerReleaseExecutor = Executors.newSingleThreadExecutor { runnable ->
-    Thread(runnable, "PlayFi-PlayerRelease").apply { isDaemon = true }
-}
-
-@Stable
-private class VideoPlayerUiState(
-    initialPositionSeconds: Int,
-    initialVolume: Float,
-) {
-    var isLocked by mutableStateOf(false)
-    var controlsVisible by mutableStateOf(true)
-    var isLandscapeRequested by mutableStateOf(true)
-    var showColorAdjustPanel by mutableStateOf(false)
-    var showPlaylistPanel by mutableStateOf(false)
-    var sizeMenuExpanded by mutableStateOf(false)
-    var speedMenuExpanded by mutableStateOf(false)
-    var ccMenuExpanded by mutableStateOf(false)
-    var overflowMenuExpanded by mutableStateOf(false)
-
-    var brightness by mutableFloatStateOf(0.72f)
-    var volume by mutableFloatStateOf(initialVolume)
-
-    var gestureHud by mutableStateOf(ActiveGestureHud.NONE)
-    var seekPreviewSeconds by mutableIntStateOf(initialPositionSeconds.coerceAtLeast(0))
-    var seekPreviewMs by mutableLongStateOf(initialPositionSeconds.coerceAtLeast(0) * 1000L)
-    var seekDeltaSeconds by mutableIntStateOf(0)
-
-    var subtitleTrack by mutableStateOf<SubtitleTrack?>(null)
-    var embeddedCaptionText by mutableStateOf<String?>(null)
-    var subtitlePositionMs by mutableLongStateOf(initialPositionSeconds.coerceAtLeast(0) * 1000L)
-
-    var realDurationMs by mutableLongStateOf(0L)
-    var displayedSeconds by mutableIntStateOf(initialPositionSeconds.coerceAtLeast(0))
-    var isUserSeeking by mutableStateOf(false)
-    var sliderSeekSeconds by mutableIntStateOf(initialPositionSeconds.coerceAtLeast(0))
-
-    var playbackError by mutableStateOf<VideoPlaybackError?>(null)
-    var retryAttempt by mutableIntStateOf(0)
-    var playbackErrorToken by mutableLongStateOf(0L)
-
-    val livePositionMsRef = AtomicLong(initialPositionSeconds.coerceAtLeast(0) * 1000L)
-    var isVerticalGestureActive: Boolean = false
-    var isHorizontalGestureActive: Boolean = false
-
-    fun clearPlaybackError() {
-        playbackError = null
-        playbackErrorToken += 1L
+private var VideoStageUiState.gestureHud: ActiveGestureHud
+    get() = ActiveGestureHud.entries.getOrElse(gestureHudOrdinal) { ActiveGestureHud.NONE }
+    set(value) {
+        gestureHudOrdinal = value.ordinal
     }
-
-    fun showPlaybackError(error: VideoPlaybackError): Long {
-        val nextToken = playbackErrorToken + 1L
-        playbackErrorToken = nextToken
-        playbackError = error
-        isLocked = false
-        controlsVisible = true
-        return nextToken
-    }
-
-    fun resetForVideo(initialPositionSeconds: Int) {
-        val safeSec = initialPositionSeconds.coerceAtLeast(0)
-        val safeMs = safeSec.toLong() * 1000L
-        subtitleTrack = null
-        embeddedCaptionText = null
-        subtitlePositionMs = safeMs
-        realDurationMs = 0L
-        displayedSeconds = safeSec
-        isUserSeeking = false
-        sliderSeekSeconds = safeSec
-        seekPreviewSeconds = safeSec
-        seekPreviewMs = safeMs
-        seekDeltaSeconds = 0
-        playbackError = null
-        retryAttempt = 0
-        playbackErrorToken += 1L
-        livePositionMsRef.set(safeMs)
-    }
-
-    fun dismissMenus(): Boolean {
-        val anyOpen = sizeMenuExpanded || speedMenuExpanded || ccMenuExpanded || overflowMenuExpanded
-        if (anyOpen) {
-            sizeMenuExpanded = false
-            speedMenuExpanded = false
-            ccMenuExpanded = false
-            overflowMenuExpanded = false
-        }
-        return anyOpen
-    }
-}
-
-@Stable
-private class VideoPlaybackRuntime(
-    initialSeekSeq: Long,
-) {
-    @Volatile
-    var mediaPlayer: MediaPlayer? = null
-
-    @Volatile
-    var mediaPlayerVideoId: String? = null
-
-    @Volatile
-    var videoAudioPlayer: PlayFiPcmAudioPlayer? = null
-
-    @Volatile
-    var usingFallbackSessionFx: Boolean = false
-
-    @Volatile
-    var isPlayerPrepared: Boolean = false
-
-    @Volatile
-    var isSeekingForSync: Boolean = false
-
-    @Volatile
-    var seekStartedAtElapsedMs: Long = 0L
-
-    @Volatile
-    var playbackStableSinceWallMs: Long = 0L
-
-    @Volatile
-    var lastAudioResyncWallMs: Long = 0L
-
-    @Volatile
-    var lastAudioSeekTargetMs: Long = 0L
-
-    @Volatile
-    var consecutiveDriftCount: Int = 0
-
-    @Volatile
-    var autoResyncAttempts: Int = 0
-
-    @Volatile
-    var currentDriftRatio: Float = 1.0f
-
-    @Volatile
-    var inFlightVideoSeekGen: Long = 0L
-
-    @Volatile
-    var handledSeekSeq: Long = initialSeekSeq
-
-    @Volatile
-    var seekBaselineControllerSeq: Long = initialSeekSeq
-
-    @Volatile
-    var lastPolledSec: Int = -1
-
-    var lastScrubPreviewSeekWallMs: Long = 0L
-    val seekCoordinator = com.example.audio.PlayFiSeekCoordinator()
-    val videoSessionFx = com.example.audio.PlayFiSessionAudioFx()
-
-    // Compose-observed states strictly for effects/GL bounds inside the stage container
-    var observedMediaPlayer by mutableStateOf<MediaPlayer?>(null)
-    var observedAudioPlayer by mutableStateOf<PlayFiPcmAudioPlayer?>(null)
-    var observedUsingFallbackFx by mutableStateOf(false)
-    var observedPrepared by mutableStateOf(false)
-    var activeVideoSurface by mutableStateOf<Surface?>(null)
-    var glSurfaceViewRef by mutableStateOf<PlayFiVideoGlSurfaceView?>(null)
-    var surfaceGeneration by mutableIntStateOf(0)
-    var videoWidthPx by mutableIntStateOf(0)
-    var videoHeightPx by mutableIntStateOf(0)
-}
 
 /**
  * Full-screen 16:9 landscape PlayFi Video Player matching the supplied reference layout:
@@ -424,6 +272,7 @@ fun VideoPlayerScreen(
     onMinimizeToFloating: () -> Unit = {},
     onEnterPip: () -> Unit = {},
     onVideoCompleted: () -> Unit = onNextVideo,
+    externalStageState: VideoStageUiState? = null,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -437,18 +286,22 @@ fun VideoPlayerScreen(
         audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
     }
 
-    val uiState = remember {
+    val isExternallyHosted = externalStageState != null
+    val fallbackUiState = remember {
         val initialVol = audioManager?.let { am ->
             am.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxStreamVolume.toFloat()
         } ?: 0.65f
-        VideoPlayerUiState(
+        VideoStageUiState(
             initialPositionSeconds = positionSeconds,
             initialVolume = initialVol,
         )
     }
-    remember(video.id) {
-        uiState.resetForVideo(positionSeconds)
-        video.id
+    val uiState = externalStageState ?: fallbackUiState
+    if (!isExternallyHosted) {
+        remember(video.id) {
+            uiState.resetForVideo(positionSeconds)
+            video.id
+        }
     }
 
     val latestClosedCaptionsEnabled by rememberUpdatedState(closedCaptionsEnabled)
@@ -519,6 +372,7 @@ fun VideoPlayerScreen(
         lifecycleOwner = lifecycleOwner,
         isPlaying = isPlaying,
         isAudioFxOpen = isAudioFxOpen,
+        isExternallyHosted = isExternallyHosted,
         uiState = uiState,
         onClose = onClose,
     )
@@ -528,30 +382,28 @@ fun VideoPlayerScreen(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(DeepCobaltBlack)
+            .background(if (isExternallyHosted) Color.Transparent else DeepCobaltBlack)
             .clipToBounds()
             .testTag("video_player_screen"),
     ) {
-        val stageMaxWidth = maxWidth
-        val stageMaxHeight = maxHeight
-
-        // 1. Isolated Video Stage + Hardware Playback Engine (never recomposes on UI controls/overlays)
-        VideoStageContainer(
-            video = video,
-            realVideoUri = realVideoUri,
-            isPlaying = isPlaying,
-            positionSeconds = positionSeconds,
-            videoSizeMode = videoSizeMode,
-            playbackSpeed = playbackSpeed,
-            closedCaptionsEnabled = closedCaptionsEnabled,
-            colorAdjust = colorAdjust,
-            isAudioFxOpen = isAudioFxOpen,
-            stageMaxWidth = stageMaxWidth,
-            stageMaxHeight = stageMaxHeight,
-            uiState = uiState,
-            onNextVideo = onNextVideo,
-            onVideoCompleted = onVideoCompleted,
-        )
+        // 1. Standalone Video Stage (skipped when hosted by MainActivity's persistent SharedVideoPlaybackEngine)
+        if (!isExternallyHosted) {
+            SharedVideoPlaybackEngine(
+                video = video,
+                isPlaying = isPlaying,
+                positionSeconds = positionSeconds,
+                videoSizeMode = videoSizeMode,
+                playbackSpeed = playbackSpeed,
+                closedCaptionsEnabled = closedCaptionsEnabled,
+                colorAdjust = colorAdjust,
+                isAudioFxOpen = isAudioFxOpen,
+                isInPictureInPicture = false,
+                displayMode = VideoStageDisplayMode.FULLSCREEN,
+                stageState = uiState,
+                onVideoCompleted = onVideoCompleted,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         // 2. GPU Draw-Phase Brightness Overlay (zero recomposition during brightness drags)
         BrightnessDimOverlay(brightnessProvider = { uiState.brightness })
@@ -616,7 +468,8 @@ private fun VideoSystemSideEffects(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     isPlaying: Boolean,
     isAudioFxOpen: Boolean,
-    uiState: VideoPlayerUiState,
+    isExternallyHosted: Boolean,
+    uiState: VideoStageUiState,
     onClose: () -> Unit,
 ) {
     val originalCutoutMode = remember(activity) {
@@ -673,11 +526,13 @@ private fun VideoSystemSideEffects(
             }
     }
 
-    DisposableEffect(view, isPlaying, isAudioFxOpen) {
-        val prev = view.keepScreenOn
-        view.keepScreenOn = isPlaying && !isAudioFxOpen
-        onDispose {
-            view.keepScreenOn = prev
+    if (!isExternallyHosted) {
+        DisposableEffect(view, isPlaying, isAudioFxOpen) {
+            val prev = view.keepScreenOn
+            view.keepScreenOn = isPlaying && !isAudioFxOpen
+            onDispose {
+                view.keepScreenOn = prev
+            }
         }
     }
 
@@ -787,1150 +642,6 @@ private fun VideoSystemSideEffects(
     }
 }
 
-@Composable
-private fun VideoStageContainer(
-    video: MediaItem,
-    realVideoUri: String?,
-    isPlaying: Boolean,
-    positionSeconds: Int,
-    videoSizeMode: VideoSizeMode,
-    playbackSpeed: Float,
-    closedCaptionsEnabled: Boolean,
-    colorAdjust: VideoColorAdjustState,
-    isAudioFxOpen: Boolean,
-    stageMaxWidth: Dp,
-    stageMaxHeight: Dp,
-    uiState: VideoPlayerUiState,
-    onNextVideo: () -> Unit,
-    onVideoCompleted: () -> Unit,
-) {
-    // Keep position synchronized for sample videos without a real MediaPlayer
-    LaunchedEffect(realVideoUri, positionSeconds) {
-        if (realVideoUri == null && !uiState.isUserSeeking) {
-            val sec = positionSeconds.coerceAtLeast(0)
-            val ms = sec.toLong() * 1000L
-            uiState.displayedSeconds = sec
-            uiState.subtitlePositionMs = ms
-            uiState.livePositionMsRef.set(ms)
-        }
-    }
-
-    val containerAspect = if (stageMaxHeight > 0.dp) stageMaxWidth / stageMaxHeight else (16f / 9f)
-    val videoStageModifier = remember(videoSizeMode, containerAspect) {
-        when (videoSizeMode) {
-            VideoSizeMode.SIXTEEN_NINE -> {
-                if (containerAspect > (16f / 9f)) {
-                    Modifier
-                        .fillMaxHeight()
-                        .aspectRatio(16f / 9f)
-                } else {
-                    Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                }
-            }
-            else -> Modifier.fillMaxSize()
-        }.clipToBounds()
-    }
-
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (realVideoUri != null) {
-            RealVideoPlaybackEngine(
-                video = video,
-                realVideoUri = realVideoUri,
-                isPlaying = isPlaying,
-                positionSeconds = positionSeconds,
-                videoSizeMode = videoSizeMode,
-                playbackSpeed = playbackSpeed,
-                closedCaptionsEnabled = closedCaptionsEnabled,
-                colorAdjust = colorAdjust,
-                isAudioFxOpen = isAudioFxOpen,
-                videoStageModifier = videoStageModifier,
-                uiState = uiState,
-                onNextVideo = onNextVideo,
-                onVideoCompleted = onVideoCompleted,
-            )
-        } else {
-            ThumbnailVideoStage(
-                video = video,
-                videoSizeMode = videoSizeMode,
-                colorAdjust = colorAdjust,
-                modifier = videoStageModifier,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ThumbnailVideoStage(
-    video: MediaItem,
-    videoSizeMode: VideoSizeMode,
-    colorAdjust: VideoColorAdjustState,
-    modifier: Modifier = Modifier,
-) {
-    val videoContentScale = when (videoSizeMode) {
-        VideoSizeMode.ORIGINAL -> ContentScale.None
-        VideoSizeMode.FIT -> ContentScale.Fit
-        VideoSizeMode.FILL -> ContentScale.Crop
-        VideoSizeMode.STRETCH -> ContentScale.FillBounds
-        VideoSizeMode.SIXTEEN_NINE -> ContentScale.Crop
-    }
-    val colorFilter = remember(colorAdjust) { buildVideoColorFilter(colorAdjust) }
-    val smoothRadius = if (colorAdjust.smoothEnabled && colorAdjust.smooth > 0f) {
-        (colorAdjust.smooth / 100f * 3.0f).dp
-    } else {
-        0.dp
-    }
-    MediaThumbnailImage(
-        item = video,
-        contentDescription = video.title,
-        contentScale = videoContentScale,
-        colorFilter = colorFilter,
-        modifier = modifier.then(if (smoothRadius > 0.dp) Modifier.blur(smoothRadius) else Modifier),
-    )
-}
-
-@Composable
-private fun VideoGlViewLeaf(
-    colorAdjust: VideoColorAdjustState,
-    videoSizeMode: VideoSizeMode,
-    videoWidthPx: Int,
-    videoHeightPx: Int,
-    onSurfaceReady: (Surface) -> Unit,
-    onSurfaceDestroyed: (Surface) -> Unit,
-    onGlViewCreated: (PlayFiVideoGlSurfaceView) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    AndroidView(
-        modifier = modifier.fillMaxSize(),
-        factory = { ctx ->
-            PlayFiVideoGlSurfaceView(
-                context = ctx,
-                onSurfaceReady = onSurfaceReady,
-                onSurfaceDestroyed = onSurfaceDestroyed,
-            ).also { glView ->
-                onGlViewCreated(glView)
-                glView.updateRenderParams(
-                    colorAdjust = colorAdjust,
-                    videoSizeMode = videoSizeMode,
-                    videoWidthPx = videoWidthPx,
-                    videoHeightPx = videoHeightPx,
-                )
-            }
-        },
-        update = { glView ->
-            glView.updateRenderParams(
-                colorAdjust = colorAdjust,
-                videoSizeMode = videoSizeMode,
-                videoWidthPx = videoWidthPx,
-                videoHeightPx = videoHeightPx,
-            )
-        },
-    )
-}
-
-@Composable
-private fun RealVideoPlaybackEngine(
-    video: MediaItem,
-    realVideoUri: String,
-    isPlaying: Boolean,
-    positionSeconds: Int,
-    videoSizeMode: VideoSizeMode,
-    playbackSpeed: Float,
-    closedCaptionsEnabled: Boolean,
-    colorAdjust: VideoColorAdjustState,
-    isAudioFxOpen: Boolean,
-    videoStageModifier: Modifier,
-    uiState: VideoPlayerUiState,
-    onNextVideo: () -> Unit,
-    onVideoCompleted: () -> Unit,
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val errorProbeScope = rememberCoroutineScope()
-
-    val runtime = remember(realVideoUri) {
-        VideoPlaybackRuntime(
-            initialSeekSeq = com.example.service.PlayFiPlaybackController.state.value.seekRequestSeq,
-        )
-    }
-
-    val liveAudioFxConfig by com.example.service.PlayFiPlaybackController.audioFxConfig.collectAsStateWithLifecycle()
-    val liveHeadphonesConnected by com.example.service.PlayFiPlaybackController.headphonesConnected.collectAsStateWithLifecycle()
-    val isScreenRecordingActive by com.example.service.PlayFiPlaybackController.isScreenRecordingActive.collectAsStateWithLifecycle()
-    val initialIsDucked = remember(realVideoUri) {
-        com.example.service.PlayFiPlaybackController.state.value.isDucked
-    }
-    val isAudioDucked by remember {
-        com.example.service.PlayFiPlaybackController.state
-            .map { it.isDucked }
-            .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = initialIsDucked)
-    val seekRequestSeq by remember {
-        com.example.service.PlayFiPlaybackController.state
-            .map { it.seekRequestSeq }
-            .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = runtime.handledSeekSeq)
-
-    val latestVideoId by rememberUpdatedState(video.id)
-    val latestIsPlaying by rememberUpdatedState(isPlaying)
-    val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
-    val latestOnVideoCompleted by rememberUpdatedState(onVideoCompleted)
-    val latestIsAudioFxOpen by rememberUpdatedState(isAudioFxOpen)
-    val latestPositionSeconds by rememberUpdatedState(positionSeconds)
-    val latestClosedCaptionsEnabled by rememberUpdatedState(closedCaptionsEnabled)
-    val latestDurationMs by rememberUpdatedState(
-        if (uiState.realDurationMs >= 1000L) {
-            uiState.realDurationMs
-        } else {
-            video.durationSeconds.coerceAtLeast(1).toLong() * 1000L
-        },
-    )
-
-    fun handleSeekBarrierDecision(
-        player: MediaPlayer,
-        gen: Long,
-        decision: com.example.audio.SeekBarrierDecision,
-    ) {
-        if (runtime.mediaPlayer !== player) return
-        when (decision) {
-            com.example.audio.SeekBarrierDecision.IGNORE_OBSOLETE,
-            com.example.audio.SeekBarrierDecision.WAIT_FOR_PEER -> Unit
-
-            com.example.audio.SeekBarrierDecision.REALIGN_AUDIO_TO_VIDEO -> {
-                val audioPlayer = runtime.videoAudioPlayer
-                val alignedMs = runtime.seekCoordinator.videoLandedMs.coerceAtLeast(0L)
-                if (!runtime.usingFallbackSessionFx && audioPlayer != null) {
-                    runtime.seekCoordinator.markAudioRealigned(gen)
-                    runtime.lastAudioSeekTargetMs = alignedMs
-                    runtime.lastAudioResyncWallMs = SystemClock.elapsedRealtime()
-                    audioPlayer.seekToSynced(
-                        positionMs = alignedMs.toInt(),
-                        seekGen = gen,
-                        awaitSyncedStart = true,
-                    ) { cbGen, actualAudioPtsMs ->
-                        mainHandler.post {
-                            if (runtime.mediaPlayer === player) {
-                                val nextDecision = runtime.seekCoordinator.onAudioSeekPrepared(
-                                    gen = cbGen,
-                                    actualAudioPtsMs = actualAudioPtsMs,
-                                    audioRequired = !runtime.usingFallbackSessionFx && runtime.videoAudioPlayer != null,
-                                )
-                                handleSeekBarrierDecision(player, cbGen, nextDecision)
-                            }
-                        }
-                    }
-                } else {
-                    val nextDecision = runtime.seekCoordinator.onAudioSeekPrepared(
-                        gen = gen,
-                        actualAudioPtsMs = alignedMs,
-                        audioRequired = false,
-                    )
-                    handleSeekBarrierDecision(player, gen, nextDecision)
-                }
-            }
-
-            com.example.audio.SeekBarrierDecision.RELEASE_SYNCED -> {
-                runtime.isSeekingForSync = false
-                runtime.seekStartedAtElapsedMs = 0L
-                runtime.consecutiveDriftCount = 0
-                runtime.autoResyncAttempts = 0
-                runtime.currentDriftRatio = 1.0f
-                val nowMs = SystemClock.elapsedRealtime()
-                runtime.playbackStableSinceWallMs = nowMs
-                runtime.lastAudioResyncWallMs = nowMs
-                val landedMs = runtime.seekCoordinator.videoLandedMs.coerceAtLeast(0L)
-                if (!uiState.isUserSeeking) {
-                    uiState.livePositionMsRef.set(landedMs)
-                    val landedSec = (landedMs / 1000L).toInt()
-                    uiState.displayedSeconds = landedSec
-                    if (latestClosedCaptionsEnabled && uiState.subtitleTrack != null) {
-                        uiState.subtitlePositionMs = landedMs
-                    }
-                    runtime.lastPolledSec = landedSec
-                    com.example.service.PlayFiPlaybackController.updateVideoPositionMsFromPlayer(
-                        positionMs = landedMs,
-                        persist = false,
-                        expectedSeekSeq = runtime.seekBaselineControllerSeq,
-                    )
-                }
-                val audioPlayer = runtime.videoAudioPlayer
-                val shouldStart = latestIsPlaying && runtime.isPlayerPrepared && !uiState.isUserSeeking
-                if (shouldStart) {
-                    applyMediaPlayerPlaybackSpeed(player, latestPlaybackSpeed, shouldBePlaying = true)
-                    if (!runtime.usingFallbackSessionFx && audioPlayer != null) {
-                        audioPlayer.setDriftCompensationRatio(1.0f)
-                        audioPlayer.setPlaybackSpeed(latestPlaybackSpeed)
-                        audioPlayer.resumeSynced(gen)
-                    }
-                    runCatching {
-                        if (!player.isPlaying) player.start()
-                    }
-                } else {
-                    if (!runtime.usingFallbackSessionFx) {
-                        audioPlayer?.pause()
-                    }
-                    runCatching {
-                        if (player.isPlaying) player.pause()
-                    }
-                }
-            }
-        }
-    }
-
-    fun launchCoordinatedSeek(
-        player: MediaPlayer,
-        targetMs: Long,
-        gen: Long,
-    ) {
-        if (runtime.mediaPlayer !== player || !runtime.isPlayerPrepared) return
-        val nowMs = SystemClock.elapsedRealtime()
-        runtime.isSeekingForSync = true
-        runtime.seekStartedAtElapsedMs = nowMs
-        runtime.playbackStableSinceWallMs = nowMs
-        runtime.consecutiveDriftCount = 0
-        runtime.autoResyncAttempts = 0
-        runtime.currentDriftRatio = 1.0f
-        runtime.inFlightVideoSeekGen = gen
-        runtime.lastAudioSeekTargetMs = targetMs
-        runtime.lastAudioResyncWallMs = nowMs
-
-        val audioPlayer = runtime.videoAudioPlayer
-        if (!runtime.usingFallbackSessionFx && audioPlayer != null) {
-            audioPlayer.setDriftCompensationRatio(1.0f)
-            audioPlayer.pauseForSeek()
-        }
-        runCatching {
-            if (player.isPlaying) player.pause()
-        }
-
-        if (!runtime.usingFallbackSessionFx && audioPlayer != null) {
-            audioPlayer.seekToSynced(
-                positionMs = targetMs.toInt(),
-                seekGen = gen,
-                awaitSyncedStart = true,
-            ) { cbGen, actualAudioPtsMs ->
-                mainHandler.post {
-                    if (runtime.mediaPlayer === player) {
-                        val decision = runtime.seekCoordinator.onAudioSeekPrepared(
-                            gen = cbGen,
-                            actualAudioPtsMs = actualAudioPtsMs,
-                            audioRequired = !runtime.usingFallbackSessionFx && runtime.videoAudioPlayer != null,
-                        )
-                        handleSeekBarrierDecision(player, cbGen, decision)
-                    }
-                }
-            }
-        }
-
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
-            } else {
-                player.seekTo(targetMs.toInt())
-            }
-        }.onFailure {
-            val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                gen = gen,
-                actualVideoMs = targetMs,
-                audioRequired = !runtime.usingFallbackSessionFx && runtime.videoAudioPlayer != null,
-            )
-            handleSeekBarrierDecision(player, gen, decision)
-        }
-    }
-
-    fun captureLiveVideoPosition(mp: MediaPlayer?, targetVideoId: String?, persist: Boolean) {
-        if (mp == null || !runtime.isPlayerPrepared || targetVideoId.isNullOrBlank()) return
-        val activeId = com.example.service.PlayFiPlaybackController.state.value.activeVideoOverlayId
-        if (activeId != null && activeId != targetVideoId) return
-        val rawLiveMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(-1L)
-        val liveMs = if (runtime.seekCoordinator.isSeeking) {
-            runtime.seekCoordinator.targetPositionMs
-        } else {
-            rawLiveMs
-        }
-        if (liveMs >= 0L) {
-            uiState.livePositionMsRef.set(liveMs)
-            val liveSec = (liveMs / 1000L).toInt()
-            uiState.displayedSeconds = liveSec
-            if (latestClosedCaptionsEnabled && uiState.subtitleTrack != null) {
-                uiState.subtitlePositionMs = liveMs
-            }
-            runtime.lastPolledSec = liveSec
-            if (activeId == targetVideoId) {
-                com.example.service.PlayFiPlaybackController.updateVideoPositionMsFromPlayer(
-                    positionMs = liveMs,
-                    persist = persist,
-                    expectedSeekSeq = runtime.seekBaselineControllerSeq,
-                )
-            } else if (persist) {
-                val knownDurMs = maxOf(
-                    uiState.realDurationMs,
-                    video.durationSeconds.coerceAtLeast(0).toLong() * 1000L,
-                )
-                com.example.service.PlayFiPlaybackController.saveVideoResumePositionMs(
-                    videoId = targetVideoId,
-                    positionMs = liveMs,
-                    durationMs = knownDurMs,
-                    synchronous = true,
-                )
-            }
-        }
-    }
-
-    fun releaseCurrentPlayer() {
-        val old = runtime.mediaPlayer
-        val oldAudio = runtime.videoAudioPlayer
-        val oldVideoId = runtime.mediaPlayerVideoId
-        captureLiveVideoPosition(old, oldVideoId, persist = true)
-        runtime.seekCoordinator.reset()
-        runtime.inFlightVideoSeekGen = 0L
-        runtime.isPlayerPrepared = false
-        runtime.observedPrepared = false
-        runtime.isSeekingForSync = false
-        runtime.consecutiveDriftCount = 0
-        runtime.autoResyncAttempts = 0
-        runtime.currentDriftRatio = 1.0f
-        runtime.usingFallbackSessionFx = false
-        runtime.observedUsingFallbackFx = false
-        runtime.videoAudioPlayer = null
-        runtime.observedAudioPlayer = null
-        runtime.videoSessionFx.release()
-        runtime.mediaPlayer = null
-        runtime.observedMediaPlayer = null
-        runtime.mediaPlayerVideoId = null
-        oldAudio?.pause()
-        if (old != null) {
-            runCatching { old.setOnTimedTextListener(null) }
-            runCatching { old.setOnPreparedListener(null) }
-            runCatching { old.setOnSeekCompleteListener(null) }
-            runCatching { old.setOnVideoSizeChangedListener(null) }
-            runCatching { old.setOnCompletionListener(null) }
-            runCatching { old.setOnErrorListener(null) }
-            runCatching { old.setVolume(0f, 0f) }
-            runCatching { old.setSurface(null) }
-        }
-        if (oldAudio != null || old != null) {
-            PlayerReleaseExecutor.execute {
-                runCatching { oldAudio?.release() }
-                if (old != null) {
-                    runCatching { old.stop() }
-                    runCatching { old.release() }
-                }
-            }
-        }
-    }
-
-    // Sync GLSurfaceView lifecycle on pause/resume/stop
-    DisposableEffect(lifecycleOwner, realVideoUri, runtime.glSurfaceViewRef) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    runtime.glSurfaceViewRef?.onResume()
-                    runtime.glSurfaceViewRef?.requestRender()
-                }
-                Lifecycle.Event.ON_PAUSE -> {
-                    if (!latestIsAudioFxOpen) {
-                        captureLiveVideoPosition(runtime.mediaPlayer, runtime.mediaPlayerVideoId, persist = true)
-                    }
-                    runtime.glSurfaceViewRef?.onPause()
-                }
-                Lifecycle.Event.ON_STOP -> {
-                    if (!latestIsAudioFxOpen) {
-                        captureLiveVideoPosition(runtime.mediaPlayer, runtime.mediaPlayerVideoId, persist = true)
-                        runtime.videoAudioPlayer?.pause()
-                        val mp = runtime.mediaPlayer
-                        if (mp != null && runtime.isPlayerPrepared) {
-                            runCatching {
-                                if (mp.isPlaying) mp.pause()
-                            }
-                        }
-                    }
-                }
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
-
-    // Prepare or re-prepare MediaPlayer ONLY when the active GL Surface, surface generation, video URI, or retry changes
-    DisposableEffect(realVideoUri, runtime.activeVideoSurface, runtime.surfaceGeneration, uiState.retryAttempt) {
-        val surface = runtime.activeVideoSurface
-        if (surface == null || !surface.isValid) {
-            onDispose { }
-        } else {
-            releaseCurrentPlayer()
-            uiState.clearPlaybackError()
-            val mp = MediaPlayer()
-            val boundVideoId = latestVideoId
-            val initialSnap = com.example.service.PlayFiPlaybackController.state.value
-            val initialRawMs = if (initialSnap.activeVideoOverlayId == boundVideoId && initialSnap.positionMs > 0L) {
-                initialSnap.positionMs
-            } else {
-                latestPositionSeconds.coerceAtLeast(0).toLong() * 1000L
-            }
-            val knownDurMs = video.durationSeconds.coerceAtLeast(0).toLong() * 1000L
-            val initialStartMs = if (knownDurMs > 0L && initialRawMs >= (knownDurMs - 2_000L).coerceAtLeast(1_000L)) {
-                0L
-            } else {
-                initialRawMs.coerceAtLeast(0L)
-            }
-            runtime.lastAudioSeekTargetMs = initialStartMs
-            runtime.lastAudioResyncWallMs = SystemClock.elapsedRealtime()
-
-            lateinit var pcmVideoAudio: PlayFiPcmAudioPlayer
-            pcmVideoAudio = PlayFiPcmAudioPlayer(
-                context = context.applicationContext,
-                uriString = realVideoUri,
-                initialConfig = com.example.service.PlayFiPlaybackController.audioFxConfig.value,
-                startPositionMs = initialStartMs.toInt(),
-                initialSpeed = latestPlaybackSpeed,
-                initialDucked = initialSnap.isDucked,
-                initialScreenRecordingMuted = com.example.service.PlayFiPlaybackController.isScreenRecordingActive.value,
-                startPaused = true,
-                videoSyncMode = true,
-                onNoAudioTrack = {
-                    if (runtime.mediaPlayer === mp && runtime.videoAudioPlayer === pcmVideoAudio) {
-                        runtime.videoAudioPlayer = null
-                        runtime.observedAudioPlayer = null
-                        runtime.usingFallbackSessionFx = false
-                        runtime.observedUsingFallbackFx = false
-                        PlayerReleaseExecutor.execute { runCatching { pcmVideoAudio.release() } }
-                        if (runtime.seekCoordinator.isSeeking && runtime.seekCoordinator.videoCompletedGen == runtime.inFlightVideoSeekGen) {
-                            val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                                gen = runtime.inFlightVideoSeekGen,
-                                actualVideoMs = runtime.seekCoordinator.videoLandedMs,
-                                audioRequired = false,
-                            )
-                            handleSeekBarrierDecision(mp, runtime.inFlightVideoSeekGen, decision)
-                        }
-                    }
-                },
-                onError = {
-                    if (runtime.mediaPlayer === mp && runtime.videoAudioPlayer === pcmVideoAudio) {
-                        runtime.videoAudioPlayer = null
-                        runtime.observedAudioPlayer = null
-                        runtime.usingFallbackSessionFx = true
-                        runtime.observedUsingFallbackFx = true
-                        PlayerReleaseExecutor.execute { runCatching { pcmVideoAudio.release() } }
-                        if (runtime.isPlayerPrepared) {
-                            runtime.videoSessionFx.setScreenRecordingMuted(
-                                com.example.service.PlayFiPlaybackController.isScreenRecordingActive.value,
-                            )
-                            runtime.videoSessionFx.attach(
-                                mediaPlayer = mp,
-                                initialConfig = com.example.service.PlayFiPlaybackController.audioFxConfig.value,
-                                ducked = com.example.service.PlayFiPlaybackController.state.value.isDucked,
-                            )
-                        }
-                        if (runtime.seekCoordinator.isSeeking && runtime.seekCoordinator.videoCompletedGen == runtime.inFlightVideoSeekGen) {
-                            val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                                gen = runtime.inFlightVideoSeekGen,
-                                actualVideoMs = runtime.seekCoordinator.videoLandedMs,
-                                audioRequired = false,
-                            )
-                            handleSeekBarrierDecision(mp, runtime.inFlightVideoSeekGen, decision)
-                        }
-                    }
-                },
-            )
-            runtime.videoAudioPlayer = pcmVideoAudio
-            runtime.observedAudioPlayer = pcmVideoAudio
-            pcmVideoAudio.setHeadphonesConnected(com.example.service.PlayFiPlaybackController.headphonesConnected.value)
-            pcmVideoAudio.setScreenRecordingMuted(com.example.service.PlayFiPlaybackController.isScreenRecordingActive.value)
-            pcmVideoAudio.start()
-
-            runtime.mediaPlayer = mp
-            runtime.observedMediaPlayer = mp
-            runtime.mediaPlayerVideoId = boundVideoId
-            runCatching {
-                val parsedUri = Uri.parse(realVideoUri)
-                if (parsedUri.scheme.equals("file", ignoreCase = true) && !parsedUri.path.isNullOrBlank()) {
-                    runCatching { mp.setDataSource(parsedUri.path) }
-                        .onFailure { mp.setDataSource(context, parsedUri) }
-                } else {
-                    mp.setDataSource(context, parsedUri)
-                }
-                mp.setAudioAttributes(
-                    com.example.audio.PlayFiScreenRecordingGuard.applyNoCapturePolicy(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
-                    ).build(),
-                )
-                mp.setVolume(0f, 0f)
-                mp.setSurface(surface)
-                runCatching {
-                    mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                }
-                mp.setOnVideoSizeChangedListener { _, width, height ->
-                    if (width > 0 && height > 0) {
-                        runtime.videoWidthPx = width
-                        runtime.videoHeightPx = height
-                    }
-                }
-                mp.setOnTimedTextListener { _, timedText ->
-                    if (uiState.subtitleTrack == null) {
-                        uiState.embeddedCaptionText = timedText?.text?.trim()?.takeIf { it.isNotEmpty() }
-                    }
-                }
-                mp.setOnSeekCompleteListener { player ->
-                    if (runtime.mediaPlayer !== player) return@setOnSeekCompleteListener
-                    if (uiState.isUserSeeking) return@setOnSeekCompleteListener
-                    val actualMs = runCatching { player.currentPosition.toLong() }
-                        .getOrDefault(runtime.seekCoordinator.targetPositionMs)
-                        .coerceAtLeast(0L)
-                    val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                        gen = runtime.inFlightVideoSeekGen,
-                        actualVideoMs = actualMs,
-                        audioRequired = !runtime.usingFallbackSessionFx && runtime.videoAudioPlayer != null,
-                    )
-                    handleSeekBarrierDecision(player, runtime.inFlightVideoSeekGen, decision)
-                }
-                mp.setOnPreparedListener { player ->
-                    if (runtime.mediaPlayer !== player) return@setOnPreparedListener
-                    uiState.clearPlaybackError()
-                    runtime.isPlayerPrepared = true
-                    runtime.observedPrepared = true
-                    val w = runCatching { player.videoWidth }.getOrDefault(0)
-                    val h = runCatching { player.videoHeight }.getOrDefault(0)
-                    if (w > 0 && h > 0) {
-                        runtime.videoWidthPx = w
-                        runtime.videoHeightPx = h
-                    }
-                    runCatching {
-                        player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                    }
-                    val durMs = runCatching { player.duration.toLong() }.getOrDefault(0L)
-                    if (durMs > 0L) {
-                        uiState.realDurationMs = durMs
-                        com.example.service.PlayFiPlaybackController.updateVideoDurationFromPlayer((durMs / 1000L).toInt())
-                    }
-                    if (runtime.usingFallbackSessionFx) {
-                        runtime.videoSessionFx.attach(
-                            mediaPlayer = player,
-                            initialConfig = com.example.service.PlayFiPlaybackController.audioFxConfig.value,
-                            ducked = com.example.service.PlayFiPlaybackController.state.value.isDucked,
-                        )
-                    } else {
-                        runtime.videoSessionFx.release()
-                        runCatching { player.setVolume(0f, 0f) }
-                    }
-                    runCatching {
-                        val tracks = player.trackInfo
-                        val timedIdx = tracks.indexOfFirst {
-                            it.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT
-                        }
-                        if (timedIdx >= 0) {
-                            player.selectTrack(timedIdx)
-                        }
-                    }
-                    val controllerSnap = com.example.service.PlayFiPlaybackController.state.value
-                    runtime.seekBaselineControllerSeq = controllerSnap.seekRequestSeq
-                    runtime.handledSeekSeq = controllerSnap.seekRequestSeq
-                    val rawStartMs = if (controllerSnap.activeVideoOverlayId == boundVideoId && controllerSnap.positionMs > 0L) {
-                        controllerSnap.positionMs
-                    } else {
-                        latestPositionSeconds.coerceAtLeast(0).toLong() * 1000L
-                    }
-                    val clampedStartMs = if (durMs > 0L && rawStartMs >= (durMs - 2_000L).coerceAtLeast(1_000L)) {
-                        0L
-                    } else {
-                        rawStartMs.coerceAtLeast(0L)
-                    }
-                    val nowMs = SystemClock.elapsedRealtime()
-                    runtime.playbackStableSinceWallMs = nowMs
-                    runtime.consecutiveDriftCount = 0
-                    runtime.autoResyncAttempts = 0
-                    runtime.currentDriftRatio = 1.0f
-                    uiState.livePositionMsRef.set(clampedStartMs)
-                    val startSec = (clampedStartMs / 1000L).toInt()
-                    uiState.displayedSeconds = startSec
-                    uiState.subtitlePositionMs = clampedStartMs
-                    runtime.lastPolledSec = startSec
-                    val audioPlayer = runtime.videoAudioPlayer
-                    val audioReq = !runtime.usingFallbackSessionFx && audioPlayer != null
-                    if (audioReq && audioPlayer != null) {
-                        audioPlayer.applyConfig(com.example.service.PlayFiPlaybackController.audioFxConfig.value)
-                        audioPlayer.setDucking(controllerSnap.isDucked)
-                        audioPlayer.setPlaybackSpeed(latestPlaybackSpeed)
-                    }
-                    val startupGen = runtime.seekCoordinator.beginSeek(clampedStartMs)
-                    runtime.inFlightVideoSeekGen = startupGen
-                    runtime.isSeekingForSync = true
-                    runtime.seekStartedAtElapsedMs = nowMs
-                    runtime.lastAudioSeekTargetMs = clampedStartMs
-                    runtime.lastAudioResyncWallMs = nowMs
-
-                    applyMediaPlayerPlaybackSpeed(
-                        mp = player,
-                        speed = latestPlaybackSpeed,
-                        shouldBePlaying = false,
-                    )
-
-                    if (audioReq && audioPlayer != null) {
-                        audioPlayer.seekToSynced(
-                            positionMs = clampedStartMs.toInt(),
-                            seekGen = startupGen,
-                            awaitSyncedStart = true,
-                        ) { cbGen, actualAudioPtsMs ->
-                            mainHandler.post {
-                                if (runtime.mediaPlayer === player) {
-                                    val decision = runtime.seekCoordinator.onAudioSeekPrepared(
-                                        gen = cbGen,
-                                        actualAudioPtsMs = actualAudioPtsMs,
-                                        audioRequired = !runtime.usingFallbackSessionFx && runtime.videoAudioPlayer != null,
-                                    )
-                                    handleSeekBarrierDecision(player, cbGen, decision)
-                                }
-                            }
-                        }
-                    }
-
-                    if (clampedStartMs > 0L) {
-                        runCatching {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                player.seekTo(clampedStartMs, MediaPlayer.SEEK_CLOSEST)
-                            } else {
-                                player.seekTo(clampedStartMs.toInt())
-                            }
-                        }.onFailure {
-                            val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                                gen = startupGen,
-                                actualVideoMs = clampedStartMs,
-                                audioRequired = audioReq,
-                            )
-                            handleSeekBarrierDecision(player, startupGen, decision)
-                        }
-                    } else {
-                        val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                            gen = startupGen,
-                            actualVideoMs = 0L,
-                            audioRequired = audioReq,
-                        )
-                        handleSeekBarrierDecision(player, startupGen, decision)
-                    }
-                }
-                mp.setOnCompletionListener { player ->
-                    if (runtime.mediaPlayer === player) {
-                        val oldAudio = runtime.videoAudioPlayer
-                        runtime.videoAudioPlayer = null
-                        runtime.observedAudioPlayer = null
-                        if (oldAudio != null) {
-                            oldAudio.pause()
-                            PlayerReleaseExecutor.execute { runCatching { oldAudio.release() } }
-                        }
-                        com.example.service.PlayFiPlaybackController.clearVideoResumePosition(boundVideoId)
-                        latestOnVideoCompleted()
-                    }
-                }
-                mp.setOnErrorListener { player, what, extra ->
-                    if (runtime.mediaPlayer === player) {
-                        captureLiveVideoPosition(player, boundVideoId, persist = true)
-                        val oldAudio = runtime.videoAudioPlayer
-                        runtime.videoAudioPlayer = null
-                        runtime.observedAudioPlayer = null
-                        if (oldAudio != null) {
-                            oldAudio.pause()
-                            PlayerReleaseExecutor.execute { runCatching { oldAudio.release() } }
-                        }
-                        runtime.videoSessionFx.release()
-                        runtime.isPlayerPrepared = false
-                        runtime.observedPrepared = false
-                        runtime.isSeekingForSync = false
-                        runtime.consecutiveDriftCount = 0
-                        runtime.seekStartedAtElapsedMs = 0L
-                        val curSnap = com.example.service.PlayFiPlaybackController.state.value
-                        val preserveExternalPause = !curSnap.isPlaying && (
-                            curSnap.pauseReason == com.example.service.PauseReason.AUDIO_FOCUS_TRANSIENT ||
-                                curSnap.pauseReason == com.example.service.PauseReason.AUDIO_FOCUS_PERMANENT ||
-                                curSnap.pauseReason == com.example.service.PauseReason.LIFECYCLE_BACKGROUND ||
-                                curSnap.pauseReason == com.example.service.PauseReason.BECOMING_NOISY
-                            )
-                        if (!preserveExternalPause) {
-                            com.example.service.PlayFiPlaybackController.pausePlayback(
-                                fromUserStop = false,
-                                reason = com.example.service.PauseReason.USER_PAUSE,
-                            )
-                            val initialError = VideoPlaybackErrorClassifier.fromMediaPlayerError(
-                                what = what,
-                                extra = extra,
-                                uriString = realVideoUri,
-                            )
-                            val token = uiState.showPlaybackError(initialError)
-                            if (VideoPlaybackErrorClassifier.shouldProbeSource(what, extra)) {
-                                val appContext = context.applicationContext
-                                val failedUri = realVideoUri
-                                errorProbeScope.launch {
-                                    val probe = withContext(Dispatchers.IO) {
-                                        VideoPlaybackErrorProbe.inspect(appContext, failedUri)
-                                    }
-                                    if (uiState.playbackErrorToken == token && uiState.playbackError != null) {
-                                        uiState.playbackError = VideoPlaybackErrorClassifier.fromMediaPlayerError(
-                                            what = what,
-                                            extra = extra,
-                                            uriString = failedUri,
-                                            probe = probe,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    true
-                }
-                mp.prepareAsync()
-            }.onFailure { err ->
-                releaseCurrentPlayer()
-                com.example.service.PlayFiPlaybackController.pausePlayback(
-                    fromUserStop = false,
-                    reason = com.example.service.PauseReason.USER_PAUSE,
-                )
-                val initialError = VideoPlaybackErrorClassifier.fromThrowable(
-                    throwable = err,
-                    uriString = realVideoUri,
-                )
-                val token = uiState.showPlaybackError(initialError)
-                if (VideoPlaybackErrorClassifier.shouldProbeThrowable(err)) {
-                    val appContext = context.applicationContext
-                    val failedUri = realVideoUri
-                    errorProbeScope.launch {
-                        val probe = withContext(Dispatchers.IO) {
-                            VideoPlaybackErrorProbe.inspect(appContext, failedUri)
-                        }
-                        if (uiState.playbackErrorToken == token && uiState.playbackError != null) {
-                            uiState.playbackError = VideoPlaybackErrorClassifier.fromThrowable(
-                                throwable = err,
-                                uriString = failedUri,
-                                probe = probe,
-                            )
-                        }
-                    }
-                }
-            }
-
-            onDispose {
-                releaseCurrentPlayer()
-            }
-        }
-    }
-
-    // Live AudioFX config updates
-    LaunchedEffect(liveAudioFxConfig, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {
-        val audioPlayer = runtime.observedAudioPlayer
-        if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
-            audioPlayer.applyConfig(liveAudioFxConfig)
-        } else if (runtime.observedUsingFallbackFx) {
-            runtime.videoSessionFx.applyConfig(liveAudioFxConfig)
-        }
-    }
-    LaunchedEffect(liveHeadphonesConnected, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {
-        val audioPlayer = runtime.observedAudioPlayer
-        if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
-            audioPlayer.setHeadphonesConnected(liveHeadphonesConnected)
-        }
-    }
-    LaunchedEffect(isAudioDucked, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {
-        val audioPlayer = runtime.observedAudioPlayer
-        if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
-            audioPlayer.setDucking(isAudioDucked)
-        } else if (runtime.observedUsingFallbackFx) {
-            runtime.videoSessionFx.setDucking(isAudioDucked)
-        }
-    }
-    LaunchedEffect(isScreenRecordingActive, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {
-        val audioPlayer = runtime.observedAudioPlayer
-        if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
-            audioPlayer.setScreenRecordingMuted(isScreenRecordingActive)
-        } else if (runtime.observedUsingFallbackFx) {
-            runtime.videoSessionFx.setScreenRecordingMuted(isScreenRecordingActive)
-        }
-    }
-
-    // Live play/pause toggle (reacts only to playback state or user slider drag, never controlsVisible/UI overlays)
-    LaunchedEffect(runtime.observedMediaPlayer, runtime.observedPrepared, isPlaying, uiState.isUserSeeking) {
-        val mp = runtime.observedMediaPlayer ?: return@LaunchedEffect
-        if (!runtime.observedPrepared) return@LaunchedEffect
-        val audioPlayer = runtime.videoAudioPlayer
-        runCatching {
-            if (isPlaying && !uiState.isUserSeeking) {
-                if (runtime.seekCoordinator.isSeeking && (SystemClock.elapsedRealtime() - runtime.seekStartedAtElapsedMs) < 1_200L) {
-                    return@LaunchedEffect
-                }
-                val nowMs = SystemClock.elapsedRealtime()
-                runtime.consecutiveDriftCount = 0
-                runtime.autoResyncAttempts = 0
-                runtime.currentDriftRatio = 1.0f
-                runtime.playbackStableSinceWallMs = nowMs
-                if (!runtime.usingFallbackSessionFx && audioPlayer != null) {
-                    audioPlayer.setDriftCompensationRatio(1.0f)
-                    audioPlayer.setPlaybackSpeed(latestPlaybackSpeed)
-                    val videoMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(-1L)
-                    if (videoMs >= 0L &&
-                        audioPlayer.hasStartedAudioOutput &&
-                        abs(videoMs - audioPlayer.currentAudiblePositionMs) >
-                        PlayFiVideoAudioSync.TIGHT_DRIFT_HARD_RESYNC_MS
-                    ) {
-                        val alignGen = runtime.seekCoordinator.beginSeek(videoMs)
-                        launchCoordinatedSeek(mp, videoMs, alignGen)
-                        return@LaunchedEffect
-                    }
-                    runtime.lastAudioResyncWallMs = nowMs
-                    audioPlayer.resume()
-                }
-                if (!mp.isPlaying) {
-                    applyMediaPlayerPlaybackSpeed(mp, latestPlaybackSpeed, shouldBePlaying = true)
-                    if (!mp.isPlaying) mp.start()
-                }
-            } else {
-                runtime.consecutiveDriftCount = 0
-                if (!runtime.usingFallbackSessionFx) {
-                    if (uiState.isUserSeeking) {
-                        audioPlayer?.pauseForSeek()
-                    } else {
-                        audioPlayer?.pause()
-                    }
-                }
-                if (mp.isPlaying) {
-                    mp.pause()
-                }
-            }
-        }
-    }
-
-    // Live video-only preview frame seeking while dragging the timeline slider
-    LaunchedEffect(runtime.observedMediaPlayer, runtime.observedPrepared, uiState.isUserSeeking) {
-        val mp = runtime.observedMediaPlayer ?: return@LaunchedEffect
-        if (!runtime.observedPrepared || !uiState.isUserSeeking) return@LaunchedEffect
-        snapshotFlow { uiState.sliderSeekSeconds }
-            .distinctUntilChanged()
-            .collect { sec ->
-                if (!uiState.isUserSeeking || runtime.mediaPlayer !== mp) return@collect
-                val nowMs = SystemClock.elapsedRealtime()
-                val elapsed = nowMs - runtime.lastScrubPreviewSeekWallMs
-                if (elapsed < 130L) {
-                    delay(130L - elapsed)
-                }
-                if (!uiState.isUserSeeking || runtime.mediaPlayer !== mp) return@collect
-                val previewMs = (sec.coerceAtLeast(0).toLong() * 1000L).coerceIn(0L, latestDurationMs)
-                runtime.lastScrubPreviewSeekWallMs = SystemClock.elapsedRealtime()
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        mp.seekTo(previewMs, MediaPlayer.SEEK_CLOSEST)
-                    } else {
-                        mp.seekTo(previewMs.toInt())
-                    }
-                }
-            }
-    }
-
-    // Live playback speed adjustment
-    LaunchedEffect(runtime.observedMediaPlayer, runtime.observedPrepared, playbackSpeed) {
-        val mp = runtime.observedMediaPlayer ?: return@LaunchedEffect
-        if (!runtime.observedPrepared) return@LaunchedEffect
-        if (!runtime.usingFallbackSessionFx) {
-            runtime.videoAudioPlayer?.setPlaybackSpeed(playbackSpeed)
-        }
-        applyMediaPlayerPlaybackSpeed(
-            mp = mp,
-            speed = playbackSpeed,
-            shouldBePlaying = latestIsPlaying && !runtime.seekCoordinator.isSeeking && !uiState.isUserSeeking,
-        )
-    }
-
-    // Sync cached UI clock immediately when controls become visible without blocking Main on MediaPlayer IPC
-    LaunchedEffect(uiState, runtime.observedPrepared) {
-        if (!runtime.observedPrepared) return@LaunchedEffect
-        snapshotFlow { uiState.controlsVisible || (latestClosedCaptionsEnabled && uiState.subtitleTrack != null) }
-            .distinctUntilChanged()
-            .collect { needsRefresh ->
-                if (needsRefresh && !uiState.isUserSeeking && !runtime.seekCoordinator.isSeeking) {
-                    val cachedMs = uiState.livePositionMsRef.get()
-                    uiState.displayedSeconds = (cachedMs / 1000L).toInt().coerceAtLeast(0)
-                    if (latestClosedCaptionsEnabled && uiState.subtitleTrack != null) {
-                        uiState.subtitlePositionMs = cachedMs
-                    }
-                }
-            }
-    }
-
-    // Coordinated seek handler for +10s/-10s, swipe-to-skip, and timeline slider commit
-    LaunchedEffect(runtime.observedMediaPlayer, runtime.observedPrepared, seekRequestSeq) {
-        val mp = runtime.observedMediaPlayer ?: return@LaunchedEffect
-        if (!runtime.observedPrepared || seekRequestSeq == runtime.handledSeekSeq) return@LaunchedEffect
-        runtime.handledSeekSeq = seekRequestSeq
-        runtime.seekBaselineControllerSeq = seekRequestSeq
-        val snap = com.example.service.PlayFiPlaybackController.state.value
-        val targetMs = snap.positionMs.coerceIn(0L, latestDurationMs.coerceAtLeast(0L))
-        val myGen = runtime.seekCoordinator.beginSeek(targetMs)
-        runtime.inFlightVideoSeekGen = myGen
-        runtime.isSeekingForSync = true
-        runtime.seekStartedAtElapsedMs = SystemClock.elapsedRealtime()
-        runtime.playbackStableSinceWallMs = runtime.seekStartedAtElapsedMs
-        runtime.consecutiveDriftCount = 0
-        runtime.autoResyncAttempts = 0
-        runtime.currentDriftRatio = 1.0f
-
-        if (!runtime.usingFallbackSessionFx) {
-            runtime.videoAudioPlayer?.setDriftCompensationRatio(1.0f)
-            runtime.videoAudioPlayer?.pauseForSeek()
-        }
-        runCatching {
-            if (mp.isPlaying) mp.pause()
-        }
-        uiState.livePositionMsRef.set(targetMs)
-        val targetSec = (targetMs / 1000L).toInt()
-        uiState.displayedSeconds = targetSec
-        if (latestClosedCaptionsEnabled && uiState.subtitleTrack != null) {
-            uiState.subtitlePositionMs = targetMs
-        }
-        runtime.lastPolledSec = targetSec
-
-        delay(40L)
-        if (runtime.seekCoordinator.activeSeekGen != myGen || runtime.mediaPlayer !== mp || !runtime.isPlayerPrepared) {
-            return@LaunchedEffect
-        }
-        launchCoordinatedSeek(mp, targetMs, myGen)
-    }
-
-    // Off-main-thread 100 ms A/V clock polling & drift compensation loop:
-    // keeps MediaPlayer Binder IPC, AudioTrack PlaybackParams updates, and Controller locking off the UI thread.
-    LaunchedEffect(runtime.observedMediaPlayer, runtime.observedPrepared, isPlaying, realVideoUri) {
-        if (!isPlaying || !runtime.observedPrepared) return@LaunchedEffect
-        withContext(Dispatchers.Default) {
-            while (runtime.isPlayerPrepared && latestIsPlaying) {
-                val mp = runtime.mediaPlayer ?: break
-                val nowMs = SystemClock.elapsedRealtime()
-                if (runtime.isSeekingForSync && (nowMs - runtime.seekStartedAtElapsedMs) >= 1_200L) {
-                    if (runtime.seekCoordinator.forceCompleteOnTimeout(runtime.inFlightVideoSeekGen)) {
-                        runtime.isSeekingForSync = false
-                        runtime.seekStartedAtElapsedMs = 0L
-                        runtime.consecutiveDriftCount = 0
-                        runtime.playbackStableSinceWallMs = nowMs
-                        if (latestIsPlaying && !uiState.isUserSeeking) {
-                            mainHandler.post {
-                                if (runtime.mediaPlayer === mp && latestIsPlaying && !uiState.isUserSeeking) {
-                                    runCatching { if (!mp.isPlaying) mp.start() }
-                                }
-                            }
-                            if (!runtime.usingFallbackSessionFx) {
-                                runtime.videoAudioPlayer?.resume()
-                            }
-                        }
-                    }
-                }
-                if (!runtime.isSeekingForSync && !runtime.seekCoordinator.isSeeking && !uiState.isUserSeeking) {
-                    val mpPlaying = runCatching { mp.isPlaying }.getOrDefault(false)
-                    val curMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(-1L)
-                    if (curMs >= 0L) {
-                        uiState.livePositionMsRef.set(curMs)
-                        if (latestClosedCaptionsEnabled && uiState.subtitleTrack != null) {
-                            mainHandler.post {
-                                uiState.subtitlePositionMs = curMs
-                            }
-                        }
-                        val audioPlayer = runtime.videoAudioPlayer
-                        if (mpPlaying &&
-                            !runtime.usingFallbackSessionFx &&
-                            audioPlayer != null &&
-                            audioPlayer.hasStartedAudioOutput &&
-                            (nowMs - runtime.playbackStableSinceWallMs) >= PlayFiVideoAudioSync.POST_SEEK_SETTLE_MS
-                        ) {
-                            val audioMs = audioPlayer.currentAudiblePositionMs
-                            val absDrift = abs(curMs - audioMs)
-                            val effectiveCooldown = if (runtime.autoResyncAttempts >= 2) {
-                                4_000L
-                            } else {
-                                PlayFiVideoAudioSync.TIGHT_DRIFT_COOLDOWN_MS
-                            }
-                            if (absDrift > PlayFiVideoAudioSync.TIGHT_DRIFT_HARD_RESYNC_MS &&
-                                (nowMs - runtime.lastAudioResyncWallMs) >= effectiveCooldown
-                            ) {
-                                runtime.consecutiveDriftCount++
-                                if (runtime.consecutiveDriftCount >= 3) {
-                                    runtime.consecutiveDriftCount = 0
-                                    runtime.autoResyncAttempts = (runtime.autoResyncAttempts + 1).coerceAtMost(10)
-                                    runtime.lastAudioSeekTargetMs = curMs
-                                    runtime.lastAudioResyncWallMs = nowMs
-                                    runtime.playbackStableSinceWallMs = nowMs
-                                    runtime.currentDriftRatio = 1.0f
-                                    audioPlayer.setDriftCompensationRatio(1.0f)
-                                    audioPlayer.seekTo(curMs.toInt())
-                                }
-                            } else {
-                                runtime.consecutiveDriftCount = 0
-                                val nextRatio = PlayFiVideoAudioSync.computeTightVideoDriftRateCompensation(
-                                    videoPosMs = curMs,
-                                    audioPosMs = audioMs,
-                                    currentRatio = runtime.currentDriftRatio,
-                                )
-                                val resetToUnity = nextRatio == 1.0f && runtime.currentDriftRatio != 1.0f
-                                if (resetToUnity || abs(nextRatio - runtime.currentDriftRatio) >= 0.005f) {
-                                    runtime.currentDriftRatio = nextRatio
-                                    audioPlayer.setDriftCompensationRatio(nextRatio)
-                                }
-                                if (runtime.autoResyncAttempts > 0 && (nowMs - runtime.lastAudioResyncWallMs) >= 6_000L) {
-                                    runtime.autoResyncAttempts = 0
-                                }
-                            }
-                        } else if (!mpPlaying) {
-                            runtime.consecutiveDriftCount = 0
-                        }
-                        val curSec = (curMs / 1000L).toInt()
-                        if (curSec != runtime.lastPolledSec) {
-                            runtime.lastPolledSec = curSec
-                            mainHandler.post {
-                                if (!uiState.isUserSeeking) {
-                                    uiState.displayedSeconds = curSec
-                                }
-                            }
-                            com.example.service.PlayFiPlaybackController.updateVideoPositionMsFromPlayer(
-                                positionMs = curMs,
-                                persist = false,
-                                expectedSeekSeq = runtime.seekBaselineControllerSeq,
-                            )
-                        }
-                    }
-                }
-                delay(100L)
-            }
-        }
-    }
-
-    Box(
-        modifier = videoStageModifier,
-        contentAlignment = Alignment.Center,
-    ) {
-        VideoGlViewLeaf(
-            colorAdjust = colorAdjust,
-            videoSizeMode = videoSizeMode,
-            videoWidthPx = runtime.videoWidthPx,
-            videoHeightPx = runtime.videoHeightPx,
-            onSurfaceReady = { surface ->
-                if (runtime.activeVideoSurface !== surface) {
-                    runtime.activeVideoSurface = surface
-                    runtime.surfaceGeneration++
-                }
-            },
-            onSurfaceDestroyed = { surface ->
-                if (runtime.activeVideoSurface === surface) {
-                    releaseCurrentPlayer()
-                    runtime.activeVideoSurface = null
-                }
-            },
-            onGlViewCreated = { glView ->
-                runtime.glSurfaceViewRef = glView
-            },
-        )
-    }
-}
 
 @Composable
 private fun BrightnessDimOverlay(
@@ -1954,7 +665,7 @@ private fun BrightnessDimOverlay(
 @Composable
 private fun VideoGestureOverlay(
     video: MediaItem,
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     audioManager: AudioManager?,
     maxStreamVolume: Int,
     onSkipBy: (Int) -> Unit,
@@ -2107,7 +818,7 @@ private fun VideoGestureOverlay(
 }
 
 @Composable
-private fun VideoScrimsOverlay(uiState: VideoPlayerUiState) {
+private fun VideoScrimsOverlay(uiState: VideoStageUiState) {
     AnimatedVisibility(
         visible = uiState.controlsVisible && !uiState.isLocked,
         enter = fadeIn(animationSpec = tween(durationMillis = 150)),
@@ -2144,7 +855,7 @@ private fun VideoControlsHost(
     closedCaptionsEnabled: Boolean,
     colorAdjust: VideoColorAdjustState,
     audioFxEnabled: Boolean,
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     onClose: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onPreviousVideo: () -> Unit,
@@ -2389,7 +1100,7 @@ private fun VideoTopBar(
     video: MediaItem,
     closedCaptionsEnabled: Boolean,
     audioFxEnabled: Boolean,
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     onClose: () -> Unit,
     onToggleClosedCaptions: () -> Unit,
     onUploadSubtitle: () -> Unit,
@@ -2668,7 +1379,7 @@ private fun VideoTopBar(
 
 @Composable
 private fun VideoBrightnessEdgeBar(
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     modifier: Modifier = Modifier,
 ) {
     val brightness = uiState.brightness
@@ -2682,7 +1393,7 @@ private fun VideoBrightnessEdgeBar(
 
 @Composable
 private fun VideoVolumeEdgeBar(
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     modifier: Modifier = Modifier,
 ) {
     val volume = uiState.volume
@@ -2779,7 +1490,7 @@ private fun VideoProgressBarRow(
     video: MediaItem,
     realVideoUri: String?,
     positionSeconds: Int,
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     onSeekToMs: (Long) -> Unit,
 ) {
     val realDurMs = uiState.realDurationMs
@@ -2885,7 +1596,7 @@ private fun VideoBottomControlsRow(
     videoSizeMode: VideoSizeMode,
     playbackSpeed: Float,
     hasActiveColorAdjustment: Boolean,
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     onSelectVideoSize: (VideoSizeMode) -> Unit,
     onSelectPlaybackSpeed: (Float) -> Unit,
 ) {
@@ -3109,7 +1820,7 @@ private fun VideoBottomControlsRow(
 @Composable
 private fun VideoSubtitleOverlay(
     closedCaptionsEnabled: Boolean,
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     modifier: Modifier = Modifier,
 ) {
     if (!closedCaptionsEnabled || uiState.showColorAdjustPanel) return
@@ -3147,7 +1858,7 @@ private fun VideoSubtitleOverlay(
 
 @Composable
 private fun VideoGestureHudOverlay(
-    uiState: VideoPlayerUiState,
+    uiState: VideoStageUiState,
     modifier: Modifier = Modifier,
 ) {
     val hud = uiState.gestureHud
@@ -3281,27 +1992,6 @@ private fun formatSpeedLabel(speed: Float): String = when (speed) {
     2.0f -> "2.0x"
     else -> "${"%.2f".format(speed)}x"
 }
-
-private fun applyMediaPlayerPlaybackSpeed(
-    mp: MediaPlayer,
-    speed: Float,
-    shouldBePlaying: Boolean,
-) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        val clamped = speed.coerceIn(0.25f, 3.0f)
-        runCatching {
-            val params = runCatching { mp.playbackParams }.getOrDefault(PlaybackParams())
-            params.speed = clamped
-            params.pitch = 1.0f
-            mp.playbackParams = params
-            // On some Android builds, setting PlaybackParams while paused can resume playback automatically
-            if (!shouldBePlaying && mp.isPlaying) {
-                mp.pause()
-            }
-        }
-    }
-}
-
 
 
 @Suppress("DEPRECATION")

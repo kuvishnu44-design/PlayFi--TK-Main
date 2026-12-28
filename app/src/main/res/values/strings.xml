@@ -27,6 +27,7 @@
     <string name="action_expand_video">Expand video</string>
     <string name="action_favorite">Favorite</string>
     <string name="action_floating_player">Floating player</string>
+    <string name="action_resize_floating_video">Resize floating video</string>
     <string name="action_menu">Menu</string>
     <string name="action_more_options">More options</string>
     <string name="action_next">Next</string>

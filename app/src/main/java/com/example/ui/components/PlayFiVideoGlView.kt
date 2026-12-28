@@ -234,6 +234,7 @@ internal class PlayFiVideoGlRenderer(
     private val requestRenderCallback: () -> Unit,
     private val onSurfaceReady: (Surface) -> Unit,
     private val onSurfaceDestroyed: (Surface) -> Unit,
+    private val onFirstFrameRendered: () -> Unit = {},
 ) : GLSurfaceView.Renderer {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -256,6 +257,11 @@ internal class PlayFiVideoGlRenderer(
     private var pendingReleaseSurface: Surface? = null
     private var pendingReleaseSt: SurfaceTexture? = null
     private var hasReceivedFrame = false
+    private var notifiedFirstFrame = false
+
+    fun isProgramReady(): Boolean = programId != 0 && oesTextureId != 0
+
+    fun hasRenderedFirstFrame(): Boolean = hasReceivedFrame
 
     private var aPositionLoc = -1
     private var aTexCoordLoc = -1
@@ -337,6 +343,7 @@ internal class PlayFiVideoGlRenderer(
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         releaseGlObjects(notifyDestroyed = true)
         hasReceivedFrame = false
+        notifiedFirstFrame = false
         frameAvailable.set(false)
         Matrix.setIdentityM(texMatrix, 0)
 
@@ -418,6 +425,10 @@ internal class PlayFiVideoGlRenderer(
                 st.updateTexImage()
                 st.getTransformMatrix(texMatrix)
                 hasReceivedFrame = true
+                if (!notifiedFirstFrame) {
+                    notifiedFirstFrame = true
+                    mainHandler.post { onFirstFrameRendered() }
+                }
             }
         }
 
@@ -519,6 +530,7 @@ internal class PlayFiVideoGlRenderer(
             s to st
         }
         hasReceivedFrame = false
+        notifiedFirstFrame = false
 
         if (oldSurface != null && notifyDestroyed) {
             mainHandler.post { onSurfaceDestroyed(oldSurface) }
