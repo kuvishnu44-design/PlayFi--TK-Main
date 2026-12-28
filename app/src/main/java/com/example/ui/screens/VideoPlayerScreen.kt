@@ -1293,6 +1293,7 @@ private fun RealVideoPlaybackEngine(
                 startPositionMs = initialStartMs.toInt(),
                 initialSpeed = latestPlaybackSpeed,
                 initialDucked = initialSnap.isDucked,
+                initialScreenRecordingMuted = com.example.service.PlayFiPlaybackController.isScreenRecordingActive.value,
                 startPaused = true,
                 videoSyncMode = true,
                 onNoAudioTrack = {

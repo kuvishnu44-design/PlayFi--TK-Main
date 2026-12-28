@@ -328,7 +328,7 @@ private fun PlayFiRoot(
                 if (!showFullVideoOverlay && !state.isAudioFxScreenVisible && !state.isSearchVisible && !state.isVideoLibraryVisible) {
                     PlayFiTopBar(
                         isCastConnected = state.connectedCastDevice != null,
-                        audioFxEnabled = state.audioFxConfig.masterEnabled,
+                        audioFxEnabled = state.displayedAudioFxConfig.masterEnabled,
                         onSearchClick = onSearchClick,
                         onCastClick = onCastClick,
                         onAudioFxClick = onAudioFxClick,
@@ -501,7 +501,7 @@ private fun PlayFiRoot(
                 playbackSpeed = state.playbackSpeed,
                 closedCaptionsEnabled = state.closedCaptionsEnabled,
                 colorAdjust = state.videoColorAdjust,
-                audioFxEnabled = state.audioFxConfig.masterEnabled,
+                audioFxEnabled = state.displayedAudioFxConfig.masterEnabled,
                 isAudioFxOpen = state.isAudioFxScreenVisible,
                 onClose = { viewModel.closeVideoOverlay() },
                 onTogglePlayPause = { viewModel.togglePlayPause() },
@@ -623,7 +623,7 @@ private fun PlayFiRoot(
             selectedPresetId = state.displayedAudioFxConfig.selectedPresetId,
             customDefaultDestinations = state.customDefaultDestinations,
             onSaveAudioFx = { name, destinations, saveAsDefault ->
-                val targets = destinations.ifEmpty { setOf(AudioFxDestination.AUDIO) }
+                val targets = destinations.ifEmpty { setOf(state.effectiveAudioFxDestination) }
                 viewModel.saveAudioFxPreset(name, targets, saveAsDefault)
             },
             onSelectPreset = { viewModel.selectPreset(it) },

@@ -1345,7 +1345,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun saveCurrentToDestination(destination: AudioFxDestination) {
         flushPendingAudioFxSave()
-        val currentConfig = _uiState.value.audioFxConfig
+        val currentConfig = _uiState.value.displayedAudioFxConfig
         commitConfigForDestination(destination, currentConfig, saveAsDefault = false)
         audioFxRepository.saveActiveDestination(destination)
         PlayFiPlaybackController.applyAudioFxConfig(destination, currentConfig)
