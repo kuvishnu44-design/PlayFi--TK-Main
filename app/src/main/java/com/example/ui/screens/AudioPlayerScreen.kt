@@ -368,6 +368,7 @@ fun AudioPlayerScreen(
 
             Surface(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .padding(top = 8.dp)
                     .testTag("audio_quality_row"),
                 shape = RoundedCornerShape(18.dp),
@@ -375,7 +376,9 @@ fun AudioPlayerScreen(
                 border = BorderStroke(1.dp, QualityBorder),
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 7.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
