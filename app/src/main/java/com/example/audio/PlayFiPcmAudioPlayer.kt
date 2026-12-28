@@ -446,6 +446,9 @@ class PlayFiPcmAudioPlayer(
     private var prefillNotifiedCallbackGen: Long = -1L
 
     @Volatile
+    private var initialSeekLatched: Boolean = false
+
+    @Volatile
     private var awaitingSyncedStart: Boolean = false
 
     @Volatile
@@ -783,6 +786,26 @@ class PlayFiPcmAudioPlayer(
         val nextSeq: Long
         synchronized(lock) {
             if (released) return
+            val attachWithoutFlush = !initialSeekLatched &&
+                outputExecSeq == 0L &&
+                requestedSeekSeq == 0L &&
+                !trackStartedFlag &&
+                pendingCallbackSeekGen == 0L &&
+                clamped == requestedSeekMs
+            if (attachWithoutFlush) {
+                nextSeq = requestedSeekSeq
+                pendingCallbackSeekGen = seekGen
+                this.awaitingSyncedStart = awaitSyncedStart
+                this.onSeekPreparedCallback = onPreparedForGen
+                prefillReadyForCallbackGen = -1L
+                prefillNotifiedCallbackGen = -1L
+                if (awaitSyncedStart) {
+                    paused = true
+                    pendingTrackResume = false
+                }
+                lock.notifyAll()
+                return
+            }
             nextSeq = requestedSeekSeq + 1L
             requestedSeekMs = clamped
             requestedSeekSeq = nextSeq
@@ -921,7 +944,7 @@ class PlayFiPcmAudioPlayer(
             paused = false
             // Delegate AudioFlinger Binder IPC (playState / play()) to the waking URGENT_AUDIO
             // output worker so Main/MediaSession callers never block under multitasking load.
-            if (trackStartedFlag && outputExecSeq == requestedSeekSeq) {
+            if ((trackStartedFlag || prefillReadyForCallbackGen >= 0L) && outputExecSeq == requestedSeekSeq) {
                 pendingTrackResume = true
             }
             ++volumeRampGeneration
@@ -1244,6 +1267,7 @@ class PlayFiPcmAudioPlayer(
                 decoderExecSeq = initSeq
                 outputExecSeq = initSeq
                 activeCallbackSeekGen = pendingCallbackSeekGen
+                initialSeekLatched = true
                 val initMs = requestedSeekMs
                 initialTrimBeforeUs = if (initMs > 0) initMs.toLong() * 1_000L else 0L
             }
@@ -1338,7 +1362,10 @@ class PlayFiPcmAudioPlayer(
                     true
                 }.getOrDefault(false)
                 if (ok) {
-                    val fadeGen = synchronized(lock) { ++volumeRampGeneration }
+                    val fadeGen = synchronized(lock) {
+                        trackStartedFlag = true
+                        ++volumeRampGeneration
+                    }
                     startTrackFadeIn(activeTrack, startVol, fadeGen)
                     notifyPlaybackStarted(currentPosMsInternal)
                 } else {

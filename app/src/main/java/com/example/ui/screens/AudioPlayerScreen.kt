@@ -101,7 +101,7 @@ import com.example.ui.theme.TextSecondary
  * one solid blit per frame with zero multi-pass alpha-blended shader overdraw.
  */
 private fun bakeCobaltBackdropBitmap(widthPx: Int, heightPx: Int): ImageBitmap {
-    val maxDim = 720f
+    val maxDim = 360f
     val scale = min(1f, maxDim / max(widthPx, heightPx).coerceAtLeast(1).toFloat())
     val bmpW = (widthPx * scale).roundToInt().coerceAtLeast(1)
     val bmpH = (heightPx * scale).roundToInt().coerceAtLeast(1)

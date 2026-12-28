@@ -251,6 +251,7 @@ internal class PlayFiVideoGlRenderer(
     private var viewHeight = 0
 
     private var programId = 0
+    private var identityProgramId = 0
     private var oesTextureId = 0
     private var surfaceTexture: SurfaceTexture? = null
     private var videoSurface: Surface? = null
@@ -274,6 +275,12 @@ internal class PlayFiVideoGlRenderer(
     private var uVibranceLoc = -1
     private var uSmoothLoc = -1
     private var uTexelStepLoc = -1
+
+    private var idAPositionLoc = -1
+    private var idATexCoordLoc = -1
+    private var idUTexMatrixLoc = -1
+    private var idUScaleLoc = -1
+    private var idUTextureLoc = -1
 
     private val texMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
@@ -365,6 +372,15 @@ internal class PlayFiVideoGlRenderer(
         uSmoothLoc = GLES20.glGetUniformLocation(programId, "uSmooth")
         uTexelStepLoc = GLES20.glGetUniformLocation(programId, "uTexelStep")
 
+        identityProgramId = createProgram(VERTEX_SHADER, IDENTITY_FRAGMENT_SHADER)
+        if (identityProgramId != 0) {
+            idAPositionLoc = GLES20.glGetAttribLocation(identityProgramId, "aPosition")
+            idATexCoordLoc = GLES20.glGetAttribLocation(identityProgramId, "aTexCoord")
+            idUTexMatrixLoc = GLES20.glGetUniformLocation(identityProgramId, "uTexMatrix")
+            idUScaleLoc = GLES20.glGetUniformLocation(identityProgramId, "uScale")
+            idUTextureLoc = GLES20.glGetUniformLocation(identityProgramId, "uTexture")
+        }
+
         val textures = IntArray(1)
         GLES20.glGenTextures(1, textures, 0)
         oesTextureId = textures[0]
@@ -455,37 +471,61 @@ internal class PlayFiVideoGlRenderer(
             mode = currentMode,
         )
 
-        GLES20.glUseProgram(programId)
+        val useIdentityFastPath = currentUniforms.isIdentity && identityProgramId != 0
+        if (useIdentityFastPath) {
+            GLES20.glUseProgram(identityProgramId)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES20.glUniform1i(idUTextureLoc, 0)
+            GLES20.glUniformMatrix4fv(idUTexMatrixLoc, 1, false, texMatrix, 0)
+            GLES20.glUniform2f(idUScaleLoc, scaleLayout.scaleX, scaleLayout.scaleY)
 
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES20.glUniform1i(uTextureLoc, 0)
+            vertexBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(idAPositionLoc)
+            GLES20.glVertexAttribPointer(idAPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
 
-        GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
-        GLES20.glUniform2f(uScaleLoc, scaleLayout.scaleX, scaleLayout.scaleY)
-        GLES20.glUniform1f(uBrightnessLoc, currentUniforms.brightness)
-        GLES20.glUniform1f(uContrastLoc, currentUniforms.contrast)
-        GLES20.glUniform1f(uSaturationLoc, currentUniforms.saturation)
-        GLES20.glUniform1f(uVibranceLoc, currentUniforms.vibrance)
-        GLES20.glUniform1f(uSmoothLoc, currentUniforms.smooth)
+            texCoordBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(idATexCoordLoc)
+            GLES20.glVertexAttribPointer(idATexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
 
-        val stepW = if (curVideoW > 0) 1f / curVideoW.toFloat() else 1f / viewWidth.coerceAtLeast(1).toFloat()
-        val stepH = if (curVideoH > 0) 1f / curVideoH.toFloat() else 1f / viewHeight.coerceAtLeast(1).toFloat()
-        GLES20.glUniform2f(uTexelStepLoc, stepW, stepH)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-        vertexBuffer.position(0)
-        GLES20.glEnableVertexAttribArray(aPositionLoc)
-        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+            GLES20.glDisableVertexAttribArray(idAPositionLoc)
+            GLES20.glDisableVertexAttribArray(idATexCoordLoc)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        } else {
+            GLES20.glUseProgram(programId)
 
-        texCoordBuffer.position(0)
-        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES20.glUniform1i(uTextureLoc, 0)
 
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
+            GLES20.glUniform2f(uScaleLoc, scaleLayout.scaleX, scaleLayout.scaleY)
+            GLES20.glUniform1f(uBrightnessLoc, currentUniforms.brightness)
+            GLES20.glUniform1f(uContrastLoc, currentUniforms.contrast)
+            GLES20.glUniform1f(uSaturationLoc, currentUniforms.saturation)
+            GLES20.glUniform1f(uVibranceLoc, currentUniforms.vibrance)
+            GLES20.glUniform1f(uSmoothLoc, currentUniforms.smooth)
 
-        GLES20.glDisableVertexAttribArray(aPositionLoc)
-        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+            val stepW = if (curVideoW > 0) 1f / curVideoW.toFloat() else 1f / viewWidth.coerceAtLeast(1).toFloat()
+            val stepH = if (curVideoH > 0) 1f / curVideoH.toFloat() else 1f / viewHeight.coerceAtLeast(1).toFloat()
+            GLES20.glUniform2f(uTexelStepLoc, stepW, stepH)
+
+            vertexBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(aPositionLoc)
+            GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+            texCoordBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(aTexCoordLoc)
+            GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES20.glDisableVertexAttribArray(aPositionLoc)
+            GLES20.glDisableVertexAttribArray(aTexCoordLoc)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        }
     }
 
     fun detachFromWindowBegin(): Surface? {
@@ -552,6 +592,10 @@ internal class PlayFiVideoGlRenderer(
             runCatching { GLES20.glDeleteProgram(programId) }
             programId = 0
         }
+        if (identityProgramId != 0) {
+            runCatching { GLES20.glDeleteProgram(identityProgramId) }
+            identityProgramId = 0
+        }
     }
 
     private fun createProgram(vertexSource: String, fragmentSource: String): Int {
@@ -616,6 +660,16 @@ internal class PlayFiVideoGlRenderer(
             void main() {
                 gl_Position = vec4(aPosition.xy * uScale, aPosition.zw);
                 vTexCoord = (uTexMatrix * aTexCoord).xy;
+            }
+        """
+
+        internal const val IDENTITY_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
             }
         """
 

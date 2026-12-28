@@ -278,7 +278,18 @@ internal fun applyMediaPlayerPlaybackSpeed(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
         val clamped = speed.coerceIn(0.25f, 3.0f)
         runCatching {
-            val params = runCatching { mp.playbackParams }.getOrDefault(PlaybackParams())
+            val currentParams = runCatching { mp.playbackParams }.getOrNull()
+            val curSpeed = currentParams?.speed ?: 1.0f
+            val curPitch = currentParams?.pitch ?: 1.0f
+            // Avoid forcing MediaPlayer's software time-stretcher/resampler when speed is already 1.0x (or unchanged)
+            if (abs(curSpeed - clamped) < 0.005f && abs(curPitch - 1.0f) < 0.005f) {
+                return
+            }
+            // When starting at normal 1.0x speed without an existing non-1.0 override, don't touch playbackParams
+            if (!shouldBePlaying && abs(clamped - 1.0f) < 0.005f && abs(curSpeed - 1.0f) < 0.005f) {
+                return
+            }
+            val params = currentParams ?: PlaybackParams()
             params.speed = clamped
             params.pitch = 1.0f
             mp.playbackParams = params
@@ -623,7 +634,7 @@ private fun SharedRealVideoEngine(
 
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST_SYNC)
+                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
             } else {
                 player.seekTo(targetMs.toInt())
             }
@@ -634,6 +645,47 @@ private fun SharedRealVideoEngine(
                 audioRequired = !runtime.usingFallbackSessionFx && runtime.videoAudioPlayer != null,
             )
             handleSeekBarrierDecision(player, gen, decision)
+        }
+    }
+
+    fun switchToFallbackSessionFx(player: MediaPlayer, failingAudioPlayer: PlayFiPcmAudioPlayer?) {
+        if (runtime.mediaPlayer !== player || runtime.usingFallbackSessionFx) return
+        if (failingAudioPlayer != null && runtime.videoAudioPlayer !== failingAudioPlayer) return
+        runtime.videoAudioPlayer = null
+        runtime.observedAudioPlayer = null
+        runtime.usingFallbackSessionFx = true
+        runtime.observedUsingFallbackFx = true
+        if (failingAudioPlayer != null) {
+            SharedPlayerReleaseExecutor.execute { runCatching { failingAudioPlayer.release() } }
+        }
+        if (runtime.isPlayerPrepared) {
+            runtime.videoSessionFx.setScreenRecordingMuted(
+                PlayFiPlaybackController.isScreenRecordingActive.value,
+            )
+            val activeRoute = PlayFiPlaybackController.activeOutputRoute.value
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && activeRoute != AudioOutputRoute.UNKNOWN) {
+                val preferred = PlayFiPlaybackController.preferredOutputDeviceFor(activeRoute)
+                runCatching {
+                    if (!player.setPreferredDevice(preferred) && preferred != null) {
+                        player.setPreferredDevice(null)
+                    }
+                }.onFailure {
+                    if (preferred != null) runCatching { player.setPreferredDevice(null) }
+                }
+            }
+            runtime.videoSessionFx.attach(
+                mediaPlayer = player,
+                initialConfig = PlayFiPlaybackController.audioFxConfig.value,
+                ducked = PlayFiPlaybackController.state.value.isDucked,
+            )
+        }
+        if (runtime.seekCoordinator.isSeeking && runtime.seekCoordinator.videoCompletedGen == runtime.inFlightVideoSeekGen) {
+            val decision = runtime.seekCoordinator.onVideoSeekComplete(
+                gen = runtime.inFlightVideoSeekGen,
+                actualVideoMs = runtime.seekCoordinator.videoLandedMs,
+                audioRequired = false,
+            )
+            handleSeekBarrierDecision(player, runtime.inFlightVideoSeekGen, decision)
         }
     }
 
@@ -826,42 +878,7 @@ private fun SharedRealVideoEngine(
                     }
                 },
                 onError = {
-                    if (runtime.mediaPlayer === mp && runtime.videoAudioPlayer === pcmVideoAudio) {
-                        runtime.videoAudioPlayer = null
-                        runtime.observedAudioPlayer = null
-                        runtime.usingFallbackSessionFx = true
-                        runtime.observedUsingFallbackFx = true
-                        SharedPlayerReleaseExecutor.execute { runCatching { pcmVideoAudio.release() } }
-                        if (runtime.isPlayerPrepared) {
-                            runtime.videoSessionFx.setScreenRecordingMuted(
-                                PlayFiPlaybackController.isScreenRecordingActive.value,
-                            )
-                            val activeRoute = PlayFiPlaybackController.activeOutputRoute.value
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && activeRoute != AudioOutputRoute.UNKNOWN) {
-                                val preferred = PlayFiPlaybackController.preferredOutputDeviceFor(activeRoute)
-                                runCatching {
-                                    if (!mp.setPreferredDevice(preferred) && preferred != null) {
-                                        mp.setPreferredDevice(null)
-                                    }
-                                }.onFailure {
-                                    if (preferred != null) runCatching { mp.setPreferredDevice(null) }
-                                }
-                            }
-                            runtime.videoSessionFx.attach(
-                                mediaPlayer = mp,
-                                initialConfig = PlayFiPlaybackController.audioFxConfig.value,
-                                ducked = PlayFiPlaybackController.state.value.isDucked,
-                            )
-                        }
-                        if (runtime.seekCoordinator.isSeeking && runtime.seekCoordinator.videoCompletedGen == runtime.inFlightVideoSeekGen) {
-                            val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                                gen = runtime.inFlightVideoSeekGen,
-                                actualVideoMs = runtime.seekCoordinator.videoLandedMs,
-                                audioRequired = false,
-                            )
-                            handleSeekBarrierDecision(mp, runtime.inFlightVideoSeekGen, decision)
-                        }
-                    }
+                    switchToFallbackSessionFx(mp, pcmVideoAudio)
                 },
             )
             runtime.videoAudioPlayer = pcmVideoAudio
@@ -960,13 +977,18 @@ private fun SharedRealVideoEngine(
                         runtime.videoSessionFx.release()
                         runCatching { player.setVolume(0f, 0f) }
                     }
-                    runCatching {
-                        val tracks = player.trackInfo
-                        val timedIdx = tracks.indexOfFirst {
-                            it.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT
-                        }
+                    errorProbeScope.launch(Dispatchers.IO) {
+                        val timedIdx = runCatching {
+                            player.trackInfo.indexOfFirst {
+                                it.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT
+                            }
+                        }.getOrDefault(-1)
                         if (timedIdx >= 0) {
-                            player.selectTrack(timedIdx)
+                            mainHandler.post {
+                                if (runtime.mediaPlayer === player && runtime.isPlayerPrepared) {
+                                    runCatching { player.selectTrack(timedIdx) }
+                                }
+                            }
                         }
                     }
                     val controllerSnap = PlayFiPlaybackController.state.value
@@ -1034,7 +1056,7 @@ private fun SharedRealVideoEngine(
                     if (clampedStartMs > 0L) {
                         runCatching {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                player.seekTo(clampedStartMs, MediaPlayer.SEEK_CLOSEST_SYNC)
+                                player.seekTo(clampedStartMs, MediaPlayer.SEEK_CLOSEST)
                             } else {
                                 player.seekTo(clampedStartMs.toInt())
                             }
@@ -1421,7 +1443,22 @@ private fun SharedRealVideoEngine(
                             }
                         }
                         val audioPlayer = runtime.videoAudioPlayer
+                        // If the decoupled PCM audio decoder never started audio output after 2.5s of active
+                        // playback (e.g., stuck AudioTrack/codec), automatically fall back to unmuted MediaPlayer
+                        // with PlayFiSessionAudioFx so video never plays silently forever.
                         if (mpPlaying &&
+                            !runtime.usingFallbackSessionFx &&
+                            audioPlayer != null &&
+                            !audioPlayer.hasStartedAudioOutput &&
+                            !PlayFiPlaybackController.isScreenRecordingActive.value &&
+                            (nowMs - runtime.playbackStableSinceWallMs) >= 2_500L
+                        ) {
+                            mainHandler.post {
+                                if (runtime.mediaPlayer === mp && !runtime.usingFallbackSessionFx) {
+                                    switchToFallbackSessionFx(mp, audioPlayer)
+                                }
+                            }
+                        } else if (mpPlaying &&
                             !runtime.usingFallbackSessionFx &&
                             audioPlayer != null &&
                             audioPlayer.hasStartedAudioOutput &&

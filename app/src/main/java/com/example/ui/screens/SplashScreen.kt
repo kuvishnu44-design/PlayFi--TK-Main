@@ -61,24 +61,24 @@ fun PlayFiSplashScreen(
             launch {
                 logoAlpha.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                 )
             }
             launch {
                 logoScale.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
                 )
             }
             launch {
-                delay(60L)
+                delay(40L)
                 textAlpha.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
                 )
             }
         }
-        delay(250L)
+        delay(80L)
         onFinished()
     }
 

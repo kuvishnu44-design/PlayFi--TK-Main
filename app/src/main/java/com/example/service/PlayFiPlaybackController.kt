@@ -184,7 +184,21 @@ object PlayFiPlaybackController {
     private var lastPersistedVideoMap: Map<String, Long>? = null
     @Volatile
     private var lastPersistedVideoMapJson: String = "{}"
-    private val audioEngine = PlayFiAudioEngine()
+    @Volatile
+    private var audioEngineInstance: PlayFiAudioEngine? = null
+
+    private fun getOrCreateAudioEngine(): PlayFiAudioEngine {
+        audioEngineInstance?.let { return it }
+        return synchronized(playbackLock) {
+            audioEngineInstance ?: PlayFiAudioEngine().also { created ->
+                created.applyConfig(_audioFxConfig.value)
+                created.setHeadphonesConnected(_headphonesConnected.value)
+                created.setDucking(_state.value.isDucked)
+                created.setScreenRecordingMuted(_isScreenRecordingActive.value)
+                audioEngineInstance = created
+            }
+        }
+    }
     private val fallbackSessionFx = PlayFiSessionAudioFx()
     private var pcmAudioPlayer: PlayFiPcmAudioPlayer? = null
     private var pcmAudioUri: String? = null
@@ -348,7 +362,7 @@ object PlayFiPlaybackController {
                         lastAppliedLiveDspConfig = liveDspFx
                     }
                     _audioFxConfig.value = liveDspFx
-                    audioEngine.applyConfig(liveDspFx)
+                    audioEngineInstance?.applyConfig(liveDspFx)
                     fallbackSessionFx.applyConfig(liveDspFx)
                 }
                 val persisted = loadPersistedSession(ctx)
@@ -553,7 +567,7 @@ object PlayFiPlaybackController {
         }
         if (!changed) return
         _audioFxConfig.value = liveDspConfig
-        audioEngine.applyConfig(liveDspConfig)
+        audioEngineInstance?.applyConfig(liveDspConfig)
         pcmAudioPlayer?.applyConfig(liveDspConfig)
         fallbackSessionFx.applyConfig(liveDspConfig)
     }
@@ -724,7 +738,7 @@ object PlayFiPlaybackController {
     private fun dispatchRouteToLivePlayers(route: AudioOutputRoute, forceRecovery: Boolean) {
         val preferred = preferredOutputDeviceFor(route)
         val connected = route == AudioOutputRoute.WIRED_OR_USB
-        audioEngine.setHeadphonesConnected(connected)
+        audioEngineInstance?.setHeadphonesConnected(connected)
         pcmAudioPlayer?.onOutputRouteChanged(
             route = route,
             preferredDevice = preferred,
@@ -830,7 +844,7 @@ object PlayFiPlaybackController {
             lastAppliedLiveDspConfig = config
         }
         _audioFxConfig.value = config
-        audioEngine.applyConfig(config)
+        audioEngineInstance?.applyConfig(config)
         pcmAudioPlayer?.applyConfig(config)
         fallbackSessionFx.applyConfig(config)
     }
@@ -918,7 +932,7 @@ object PlayFiPlaybackController {
 
     fun setDucking(ducked: Boolean) {
         if (_state.value.isDucked == ducked) return
-        audioEngine.setDucking(ducked)
+        audioEngineInstance?.setDucking(ducked)
         pcmAudioPlayer?.setDucking(ducked)
         fallbackSessionFx.setDucking(ducked)
         _state.update { it.copy(isDucked = ducked) }
@@ -931,7 +945,7 @@ object PlayFiPlaybackController {
     fun setScreenRecordingActive(active: Boolean) {
         if (_isScreenRecordingActive.value == active) return
         _isScreenRecordingActive.value = active
-        audioEngine.setScreenRecordingMuted(active)
+        audioEngineInstance?.setScreenRecordingMuted(active)
         pcmAudioPlayer?.setScreenRecordingMuted(active)
         fallbackSessionFx.setScreenRecordingMuted(active)
     }
@@ -1274,16 +1288,17 @@ object PlayFiPlaybackController {
             }
             persistSession(synchronous = false)
             if (item.type == MediaType.AUDIO && !item.storageUri.isNullOrBlank()) {
-                audioEngine.stopAndReset()
+                audioEngineInstance?.stopAndReset()
                 prepareAndPlayRealAudio(item, clampedMs, startPaused = !canStartNow)
             } else if (item.type == MediaType.VIDEO && !item.storageUri.isNullOrBlank()) {
                 // VideoPlayerScreen renders and plays real video files with PlayFiSessionAudioFx attached
                 releaseRealAudioPlayers()
-                audioEngine.stopAndReset()
+                audioEngineInstance?.stopAndReset()
             } else {
                 releaseRealAudioPlayers()
-                audioEngine.applyConfig(_audioFxConfig.value)
-                audioEngine.setPlaying(canStartNow)
+                val engine = getOrCreateAudioEngine()
+                engine.applyConfig(_audioFxConfig.value)
+                engine.setPlaying(canStartNow)
             }
             if (canStartNow) {
                 startTicker()
@@ -1336,9 +1351,9 @@ object PlayFiPlaybackController {
         if (fromUserStop) {
             fallbackRampGeneration++
             runCatching { releaseRealAudioPlayers() }
-            runCatching { audioEngine.stopAndReset() }
+            runCatching { audioEngineInstance?.stopAndReset() }
             runCatching { abandonAudioFocus() }
-            if (wasDucked) runCatching { audioEngine.setDucking(false) }
+            if (wasDucked) runCatching { audioEngineInstance?.setDucking(false) }
         } else {
             runCatching { pcmAudioPlayer?.pause() }
             val mp = mediaPlayer
@@ -1443,7 +1458,7 @@ object PlayFiPlaybackController {
                 savedAudioPositionMs = resumePosMs
             }
             if (s.isDucked) {
-                audioEngine.setDucking(false)
+                audioEngineInstance?.setDucking(false)
                 pcmAudioPlayer?.setDucking(false)
                 fallbackSessionFx.setDucking(false)
             }
@@ -1501,10 +1516,11 @@ object PlayFiPlaybackController {
                 }
             } else if (activeItem.type == MediaType.VIDEO && !activeItem.storageUri.isNullOrBlank()) {
                 releaseRealAudioPlayers()
-                audioEngine.stopAndReset()
+                audioEngineInstance?.stopAndReset()
             } else {
-                audioEngine.applyConfig(_audioFxConfig.value)
-                audioEngine.setPlaying(true)
+                val engine = getOrCreateAudioEngine()
+                engine.applyConfig(_audioFxConfig.value)
+                engine.setPlaying(true)
             }
             startTicker()
             val shouldNotify = notifyService && _state.value.isAudioBackgroundPlayback
@@ -2457,10 +2473,10 @@ object PlayFiPlaybackController {
         // Tear down playback resources cleanly BEFORE emitting isSessionStopped so
         // PlayFiPlaybackService's Immediate observer never runs stopSelf() mid-teardown.
         runCatching { releaseRealAudioPlayers() }
-        runCatching { audioEngine.stopAndReset() }
+        runCatching { audioEngineInstance?.stopAndReset() }
         runCatching { abandonAudioFocus() }
         if (wasDucked) {
-            runCatching { audioEngine.setDucking(false) }
+            runCatching { audioEngineInstance?.setDucking(false) }
         }
         runCatching { stopEngineAndTicker(keepWarm = false) }
         _state.update {
@@ -2706,9 +2722,9 @@ object PlayFiPlaybackController {
         tickerJob?.cancel()
         tickerJob = null
         if (keepWarm) {
-            audioEngine.setPlaying(false)
+            audioEngineInstance?.setPlaying(false)
         } else {
-            audioEngine.stopAndReset()
+            audioEngineInstance?.stopAndReset()
         }
     }
 
@@ -3056,9 +3072,9 @@ object PlayFiPlaybackController {
             _inbuiltSpeakerActive.value = false
             _isScreenRecordingActive.value = false
             _outputRouteChangeSeq.value = 0L
-            audioEngine.setHeadphonesConnected(false)
-            audioEngine.setDucking(false)
-            audioEngine.setScreenRecordingMuted(false)
+            audioEngineInstance?.setHeadphonesConnected(false)
+            audioEngineInstance?.setDucking(false)
+            audioEngineInstance?.setScreenRecordingMuted(false)
         }
     }
 }
