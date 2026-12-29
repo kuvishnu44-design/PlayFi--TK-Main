@@ -1484,6 +1484,14 @@ class PlayFiPcmAudioPlayer(
                     }
                 } else if (currentTrackVolume < 0.99f) {
                     // Never leave an active playing track stuck muted after a route disconnect transition.
+                    val nowNs = System.nanoTime()
+                    val forceImmediate = shouldForceRestoreVolume(
+                        trackStarted = true,
+                        paused = paused,
+                        awaitingSyncedStart = awaitingSyncedStart,
+                        currentVolume = currentTrackVolume,
+                        elapsedSinceFadeStartNs = nowNs - lastFadeStartNs,
+                    )
                     val restoreGen = synchronized(lock) {
                         if (paused || released || awaitingSyncedStart || track !== activeTrack) {
                             null
@@ -1492,7 +1500,12 @@ class PlayFiPcmAudioPlayer(
                         }
                     }
                     if (restoreGen != null) {
-                        startTrackFadeIn(activeTrack, currentTrackVolume.coerceIn(0f, 1f), restoreGen)
+                        if (forceImmediate) {
+                            currentTrackVolume = 1f
+                            runCatching { activeTrack.setVolume(1f) }
+                        } else {
+                            startTrackFadeIn(activeTrack, currentTrackVolume.coerceIn(0f, 1f), restoreGen)
+                        }
                     }
                 }
             }
@@ -2171,7 +2184,7 @@ class PlayFiPcmAudioPlayer(
                     val nowNs = System.nanoTime()
                     // Periodic guard: never leave an active playing track silently paused or stuck at 0f gain
                     if (!paused && !awaitingSyncedStart && !released &&
-                        nowNs - lastTrackHealthCheckNs >= 500_000_000L
+                        nowNs - lastTrackHealthCheckNs >= 150_000_000L
                     ) {
                         lastTrackHealthCheckNs = nowNs
                         val state = runCatching { activeTrackForPos.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
@@ -2181,16 +2194,27 @@ class PlayFiPcmAudioPlayer(
                                     pendingRouteRecovery = true
                                 }
                             }
-                        } else if (currentTrackVolume < 0.99f && nowNs - lastFadeStartNs >= 180_000_000L) {
-                            val restoreGen = synchronized(lock) {
+                        } else if (shouldForceRestoreVolume(
+                                trackStarted = trackStartedFlag,
+                                paused = paused,
+                                awaitingSyncedStart = awaitingSyncedStart,
+                                currentVolume = currentTrackVolume,
+                                elapsedSinceFadeStartNs = nowNs - lastFadeStartNs,
+                            )
+                        ) {
+                            // Force-restore straight to unity gain so cancelled fade-in ramps can never
+                            // leave an active video/audio track permanently muted at 0f.
+                            val restored = synchronized(lock) {
                                 if (paused || awaitingSyncedStart || released || track !== activeTrackForPos) {
-                                    null
+                                    false
                                 } else {
                                     ++volumeRampGeneration
+                                    currentTrackVolume = 1f
+                                    true
                                 }
                             }
-                            if (restoreGen != null) {
-                                startTrackFadeIn(activeTrackForPos, currentTrackVolume.coerceIn(0f, 1f), restoreGen)
+                            if (restored) {
+                                runCatching { activeTrackForPos.setVolume(1f) }
                             }
                         }
                     }
@@ -2825,6 +2849,20 @@ class PlayFiPcmAudioPlayer(
                 priority = Thread.MIN_PRIORITY
             }
         }
+        internal const val STUCK_VOLUME_RESTORE_NS = 150_000_000L
+
+        internal fun shouldForceRestoreVolume(
+            trackStarted: Boolean,
+            paused: Boolean,
+            awaitingSyncedStart: Boolean,
+            currentVolume: Float,
+            elapsedSinceFadeStartNs: Long,
+        ): Boolean =
+            trackStarted &&
+                !paused &&
+                !awaitingSyncedStart &&
+                currentVolume < 0.99f &&
+                elapsedSinceFadeStartNs >= STUCK_VOLUME_RESTORE_NS
     }
 }
 

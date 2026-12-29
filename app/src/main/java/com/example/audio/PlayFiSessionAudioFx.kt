@@ -168,7 +168,8 @@ class PlayFiSessionAudioFx {
             prevConfig.masterEnabled != config.masterEnabled ||
             prevConfig.equalizer.enabled != config.equalizer.enabled ||
             prevConfig.sub.enabled != config.sub.enabled ||
-            prevConfig.treble.enabled != config.treble.enabled
+            prevConfig.treble.enabled != config.treble.enabled ||
+            hasActiveFxProcessing(prevConfig) != hasActiveFxProcessing(config)
         val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
         val elapsed = now - lastFxDispatchElapsedMs
         val handler = fxHandler
@@ -234,14 +235,15 @@ class PlayFiSessionAudioFx {
 
     private fun applyDynamicsOrEq(config: AudioFxConfig, masterOn: Boolean) {
         val dp = dynamicsProcessing
+        val dpActive = masterOn && hasActiveFxProcessing(config)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dp != null) {
             var dpFailed = false
             try {
-                if (lastDpEnabled != masterOn) {
-                    dp.enabled = masterOn
-                    lastDpEnabled = masterOn
+                if (lastDpEnabled != dpActive) {
+                    dp.enabled = dpActive
+                    lastDpEnabled = dpActive
                 }
-                if (!masterOn) return
+                if (!dpActive) return
 
                 // Input gain (EQ Gain knob + slight multi-band EQ level lift)
                 val gainDb = if (config.equalizer.enabled) {
@@ -407,7 +409,7 @@ class PlayFiSessionAudioFx {
             val subVolNorm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
             val subBaseDb = subVolNorm.toDouble().pow(0.75).toFloat() * 9.5f
             val subBandScale = subVolNorm.toDouble().pow(0.55).toFloat()
-            val active = masterOn && (config.equalizer.enabled || subActive || config.treble.enabled)
+            val active = masterOn && hasActiveFxProcessing(config)
             if (lastEqEnabled != active) {
                 eq.enabled = active
                 lastEqEnabled = active
@@ -552,5 +554,23 @@ class PlayFiSessionAudioFx {
         private val PRE_EQ_UPPER_CUTOFFS_HZ = floatArrayOf(
             51.85f, 79f, 181f, 362f, 715.5f, 1414f, 2828f, 5657f, 11314f, 20000f,
         )
+
+        /**
+         * Returns true when EQ, Gain, Sub Bass, or Treble introduces any non-neutral processing.
+         * Used on the fallback MediaPlayer session-FX path so Flat bypasses DynamicsProcessing
+         * (including its limiter) for genuinely neutral output.
+         */
+        internal fun hasActiveFxProcessing(config: AudioFxConfig): Boolean {
+            if (!config.masterEnabled) return false
+            val eqActive = config.equalizer.enabled && (
+                kotlin.math.abs(config.equalizer.gainDb) > 0.05f ||
+                    config.equalizer.bandsDb.any { kotlin.math.abs(it) > 0.05f }
+                )
+            val subActive = config.sub.enabled &&
+                config.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB) > 0.01f
+            val trebleActive = config.treble.enabled &&
+                config.treble.gainDb.coerceIn(TrebleState.MIN_DB, TrebleState.MAX_DB) > 0.01f
+            return eqActive || subActive || trebleActive
+        }
     }
 }

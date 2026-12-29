@@ -2309,7 +2309,7 @@ object PlayFiPlaybackController {
                         }
                         if (pendingSeekMs > 0 && (dur <= 0 || pendingSeekMs < dur)) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                runCatching { player.seekTo(pendingSeekMs.toLong(), MediaPlayer.SEEK_CLOSEST) }
+                                runCatching { player.seekTo(pendingSeekMs.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC) }
                                     .onFailure { runCatching { player.seekTo(pendingSeekMs) } }
                             } else {
                                 runCatching { player.seekTo(pendingSeekMs) }

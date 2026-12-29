@@ -241,4 +241,143 @@ class VideoPlaybackAndSpeakerRoutingFixTest {
 
         player.release()
     }
+
+    @Test
+    fun stuckVolumeGuardForcesRestoreOnlyWhenPlayingTrackRemainsMutedPastTimeout() {
+        assertFalse(
+            PlayFiPcmAudioPlayer.shouldForceRestoreVolume(
+                trackStarted = false,
+                paused = false,
+                awaitingSyncedStart = false,
+                currentVolume = 0f,
+                elapsedSinceFadeStartNs = 200_000_000L,
+            ),
+        )
+        assertFalse(
+            PlayFiPcmAudioPlayer.shouldForceRestoreVolume(
+                trackStarted = true,
+                paused = true,
+                awaitingSyncedStart = false,
+                currentVolume = 0f,
+                elapsedSinceFadeStartNs = 200_000_000L,
+            ),
+        )
+        assertFalse(
+            PlayFiPcmAudioPlayer.shouldForceRestoreVolume(
+                trackStarted = true,
+                paused = false,
+                awaitingSyncedStart = true,
+                currentVolume = 0f,
+                elapsedSinceFadeStartNs = 200_000_000L,
+            ),
+        )
+        assertFalse(
+            PlayFiPcmAudioPlayer.shouldForceRestoreVolume(
+                trackStarted = true,
+                paused = false,
+                awaitingSyncedStart = false,
+                currentVolume = 1.0f,
+                elapsedSinceFadeStartNs = 200_000_000L,
+            ),
+        )
+        assertFalse(
+            PlayFiPcmAudioPlayer.shouldForceRestoreVolume(
+                trackStarted = true,
+                paused = false,
+                awaitingSyncedStart = false,
+                currentVolume = 0.2f,
+                elapsedSinceFadeStartNs = 20_000_000L,
+            ),
+        )
+        assertTrue(
+            PlayFiPcmAudioPlayer.shouldForceRestoreVolume(
+                trackStarted = true,
+                paused = false,
+                awaitingSyncedStart = false,
+                currentVolume = 0f,
+                elapsedSinceFadeStartNs = PlayFiPcmAudioPlayer.STUCK_VOLUME_RESTORE_NS,
+            ),
+        )
+    }
+
+    @Test
+    fun sessionAudioFxBypassesProcessingForFlatAndActivatesForLiveFxControls() {
+        val flatCfg = BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO)
+        assertFalse(com.example.audio.PlayFiSessionAudioFx.hasActiveFxProcessing(flatCfg))
+
+        val eqBandCfg = flatCfg.copy(
+            equalizer = flatCfg.equalizer.copy(bandsDb = List(10) { idx -> if (idx == 0) 4f else 0f }),
+        )
+        assertTrue(com.example.audio.PlayFiSessionAudioFx.hasActiveFxProcessing(eqBandCfg))
+
+        val eqGainCfg = flatCfg.copy(equalizer = flatCfg.equalizer.copy(gainDb = -2f))
+        assertTrue(com.example.audio.PlayFiSessionAudioFx.hasActiveFxProcessing(eqGainCfg))
+
+        val subCfg = flatCfg.copy(sub = flatCfg.sub.copy(enabled = true, volumeDb = 6f))
+        assertTrue(com.example.audio.PlayFiSessionAudioFx.hasActiveFxProcessing(subCfg))
+
+        val trebleCfg = flatCfg.copy(treble = flatCfg.treble.copy(enabled = true, gainDb = 4f))
+        assertTrue(com.example.audio.PlayFiSessionAudioFx.hasActiveFxProcessing(trebleCfg))
+
+        val masterOffCfg = eqGainCfg.copy(masterEnabled = false)
+        assertFalse(com.example.audio.PlayFiSessionAudioFx.hasActiveFxProcessing(masterOffCfg))
+    }
+
+    @Test
+    fun liveAudioFxControlsStayIndependentOnVideoOverSpeakerAndEarphonesUnplug() {
+        val wired = createAudioDeviceInfo(id = 31, type = AudioDeviceInfo.TYPE_WIRED_HEADSET)
+        val speaker = createAudioDeviceInfo(id = 32, type = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        shadowAudioManager.setOutputDevices(listOf(speaker, wired))
+        PlayFiPlaybackController.refreshHeadphonesConnected()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val vm = createVm()
+        val videoItem = SampleMediaCatalog.items.first { it.type == MediaType.VIDEO }
+        vm.openMedia(videoItem)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(AudioOutputRoute.WIRED_OR_USB, PlayFiPlaybackController.activeOutputRoute.value)
+
+        // Independent live AudioFX adjustments on earphones during video
+        vm.updateEqBand(3, 5f)
+        vm.updateEqGain(1.5f)
+        vm.toggleSubEnabled()
+        vm.updateSubVolume(7f)
+        vm.toggleTrebleEnabled()
+        vm.updateTrebleGain(4f)
+        vm.toggleReverbEnabled()
+        vm.updateReverbVolume(45f)
+
+        val wiredCfg = PlayFiPlaybackController.audioFxConfig.value
+        assertEquals(5f, wiredCfg.equalizer.bandsDb[3], 0.001f)
+        assertEquals(1.5f, wiredCfg.equalizer.gainDb, 0.001f)
+        assertTrue(wiredCfg.sub.enabled)
+        assertEquals(7f, wiredCfg.sub.volumeDb, 0.001f)
+        assertTrue(wiredCfg.treble.enabled)
+        assertEquals(4f, wiredCfg.treble.gainDb, 0.001f)
+        assertTrue(wiredCfg.reverb.enabled)
+        assertEquals(45f, wiredCfg.reverb.volumePercent, 0.001f)
+
+        // Disconnect earphones -> automatically routes back to built-in speaker with independent config
+        shadowAudioManager.setOutputDevices(listOf(speaker))
+        PlayFiPlaybackController.handleOutputBecomingNoisy()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(AudioOutputRoute.INBUILT_SPEAKER, PlayFiPlaybackController.activeOutputRoute.value)
+
+        // Live adjustments on built-in speaker during video apply immediately without clobbering earphones config
+        vm.selectPreset(BuiltInPresets.flatPreset)
+        assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        vm.updateEqBand(1, 6f)
+        vm.toggleReverbEnabled()
+        vm.updateReverbVolume(55f)
+        assertEquals(6f, PlayFiPlaybackController.audioFxConfig.value.equalizer.bandsDb[1], 0.001f)
+        assertEquals(55f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.001f)
+
+        // Reconnect earphones -> saved wired video config is preserved cleanly
+        shadowAudioManager.setOutputDevices(listOf(speaker, wired))
+        PlayFiPlaybackController.refreshHeadphonesConnected()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(AudioOutputRoute.WIRED_OR_USB, PlayFiPlaybackController.activeOutputRoute.value)
+        assertEquals(5f, PlayFiPlaybackController.audioFxConfig.value.equalizer.bandsDb[3], 0.001f)
+        assertEquals(45f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.001f)
+    }
 }

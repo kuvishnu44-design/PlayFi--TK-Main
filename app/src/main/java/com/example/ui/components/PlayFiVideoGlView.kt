@@ -452,6 +452,11 @@ internal class PlayFiVideoGlRenderer(
                 updated = true
             }
         }
+        val remaining = count - steps
+        if (remaining > 0) {
+            pendingFrames.addAndGet(remaining)
+            requestRenderCallback()
+        }
         if (updated) {
             runCatching { st.getTransformMatrix(texMatrix) }
             hasReceivedFrame = true

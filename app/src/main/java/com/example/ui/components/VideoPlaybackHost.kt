@@ -871,19 +871,9 @@ private fun SharedRealVideoEngine(
                 videoSyncMode = true,
                 onNoAudioTrack = {
                     if (runtime.mediaPlayer === mp && runtime.videoAudioPlayer === pcmVideoAudio) {
-                        runtime.videoAudioPlayer = null
-                        runtime.observedAudioPlayer = null
-                        runtime.usingFallbackSessionFx = false
-                        runtime.observedUsingFallbackFx = false
-                        SharedPlayerReleaseExecutor.execute { runCatching { pcmVideoAudio.release() } }
-                        if (runtime.seekCoordinator.isSeeking && runtime.seekCoordinator.videoCompletedGen == runtime.inFlightVideoSeekGen) {
-                            val decision = runtime.seekCoordinator.onVideoSeekComplete(
-                                gen = runtime.inFlightVideoSeekGen,
-                                actualVideoMs = runtime.seekCoordinator.videoLandedMs,
-                                audioRequired = false,
-                            )
-                            handleSeekBarrierDecision(mp, runtime.inFlightVideoSeekGen, decision)
-                        }
+                        // Switch to fallback session FX so MediaPlayer is unmuted if it decodes
+                        // an audio stream that MediaExtractor failed to detect (harmless if silent).
+                        switchToFallbackSessionFx(mp, pcmVideoAudio)
                     }
                 },
                 onError = {
@@ -1329,6 +1319,8 @@ private fun SharedRealVideoEngine(
                     }
                     runtime.lastAudioResyncWallMs = nowMs
                     audioPlayer.resume()
+                } else if (runtime.usingFallbackSessionFx) {
+                    runtime.videoSessionFx.setTransportScale(1.0f)
                 }
                 if (!mp.isPlaying) {
                     applyMediaPlayerPlaybackSpeed(mp, latestPlaybackSpeed, shouldBePlaying = true)
