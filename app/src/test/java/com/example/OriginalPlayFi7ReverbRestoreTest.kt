@@ -96,62 +96,32 @@ class OriginalPlayFi7ReverbRestoreTest {
     }
 
     @Test
-    fun allSixProfilesMatchOriginalPlayFi7ConstantsVerbatim() {
+    fun cleanReverbConstantsAndSixProfilesMatchExactSpec() {
         val profiles = PlayFiSmoothReverbProcessor.K_ALGORITHM_PROFILES
         assertEquals(6, profiles.size)
         assertEquals(8, PlayFiSmoothReverbProcessor.FDN_ORDER)
+        assertEquals(8, PlayFiSmoothReverbProcessor.CLEAN_COMB_COUNT)
+        assertEquals(4, PlayFiSmoothReverbProcessor.CLEAN_ALLPASS_COUNT)
+        assertEquals(1000.0f, PlayFiSmoothReverbProcessor.CLEAN_REVERB_BANDPASS_HZ, 0f)
+        assertEquals(0.2f, PlayFiSmoothReverbProcessor.CLEAN_REVERB_DAMP, 0f)
+        assertEquals(0.015f, PlayFiSmoothReverbProcessor.CLEAN_REVERB_INPUT_SCALE, 0f)
 
-        // 0: StudioChamber ("Intimate Studio")
-        assertArrayEquals(floatArrayOf(673f, 797f, 929f, 1061f, 1201f, 1361f, 1511f, 1699f), profiles[0].fdnLengths48k, 0f)
-        assertArrayEquals(floatArrayOf(4.7f, 8.1f, 11.9f, 15.8f, 19.7f, 23.9f, 28.1f, 32.7f), profiles[0].earlyTimesMsL, 0f)
-        assertArrayEquals(floatArrayOf(5.3f, 9.1f, 13.1f, 17.2f, 21.1f, 25.4f, 29.7f, 34.9f), profiles[0].earlyTimesMsR, 0f)
-        assertArrayEquals(floatArrayOf(0.34f, -0.28f, 0.24f, -0.21f, 0.18f, -0.15f, 0.12f, -0.09f), profiles[0].earlyGains, 0f)
+        assertArrayEquals(intArrayOf(1674, 1782, 1915, 2034, 2133, 2236, 2335, 2425), PlayFiSmoothReverbProcessor.CLEAN_CL)
+        assertArrayEquals(intArrayOf(1708, 1816, 1950, 2068, 2167, 2271, 2370, 2460), PlayFiSmoothReverbProcessor.CLEAN_CR)
+        assertArrayEquals(intArrayOf(834, 661, 511, 337), PlayFiSmoothReverbProcessor.CLEAN_AL)
+        assertArrayEquals(intArrayOf(868, 696, 546, 372), PlayFiSmoothReverbProcessor.CLEAN_AR)
+
         assertEquals(5.5f, profiles[0].preDelayBaseMs, 0f)
         assertEquals(18.0f, profiles[0].preDelaySpanMs, 0f)
-        assertEquals(0.54f, profiles[0].inputDiffCoeff, 0f)
-        assertEquals(0.36f, profiles[0].tankDiffCoeff, 0f)
-        assertEquals(0.40f, profiles[0].earlyDiffCoeff, 0f)
-        assertEquals(0.18f, profiles[0].givensAngle, 0f)
-        assertEquals(1.00f, profiles[0].hfDampScale, 0f)
-        assertEquals(1.8f, profiles[0].modDepthBase, 0f)
-        assertEquals(0.08f, profiles[0].bloomMix, 0f)
-        assertEquals(0.64f, profiles[0].earlyLevel, 0f)
-        assertEquals(0.60f, profiles[0].lateLevel, 0f)
-        assertEquals(0.12f, profiles[0].crossInject, 0f)
         assertEquals(0.38f, profiles[0].defaultDepth, 0f)
         assertEquals(0.66f, profiles[0].defaultDiffusion, 0f)
-
-        // 1: AcousticWood
-        assertArrayEquals(floatArrayOf(821f, 967f, 1123f, 1297f, 1471f, 1663f, 1861f, 2179f), profiles[1].fdnLengths48k, 0f)
-        assertEquals(0.58f, profiles[1].inputDiffCoeff, 0f)
-        assertEquals(0.16f, profiles[1].bloomMix, 0f)
         assertEquals(0.74f, profiles[1].defaultDiffusion, 0f)
-
-        // 2: ConcertSanctuary ("Concert Stage")
-        assertArrayEquals(floatArrayOf(1031f, 1217f, 1409f, 1627f, 1867f, 2111f, 2357f, 2741f), profiles[2].fdnLengths48k, 0f)
-        assertEquals(0.61f, profiles[2].inputDiffCoeff, 0f)
-        assertEquals(0.24f, profiles[2].bloomMix, 0f)
         assertEquals(0.64f, profiles[2].defaultDepth, 0f)
         assertEquals(0.80f, profiles[2].defaultDiffusion, 0f)
-
-        // 3: CathedralAir
-        assertArrayEquals(floatArrayOf(1279f, 1511f, 1777f, 2039f, 2293f, 2557f, 2833f, 3251f), profiles[3].fdnLengths48k, 0f)
-        assertEquals(0.64f, profiles[3].inputDiffCoeff, 0f)
-        assertEquals(0.38f, profiles[3].bloomMix, 0f)
         assertEquals(0.76f, profiles[3].defaultDepth, 0f)
         assertEquals(0.86f, profiles[3].defaultDiffusion, 0f)
-
-        // 4: CinematicHorizon
-        assertArrayEquals(floatArrayOf(1151f, 1409f, 1693f, 1951f, 2221f, 2503f, 2791f, 3229f), profiles[4].fdnLengths48k, 0f)
-        assertEquals(0.65f, profiles[4].inputDiffCoeff, 0f)
-        assertEquals(0.58f, profiles[4].bloomMix, 0f)
         assertEquals(0.84f, profiles[4].defaultDepth, 0f)
         assertEquals(0.90f, profiles[4].defaultDiffusion, 0f)
-
-        // 5: VelvetBloom
-        assertArrayEquals(floatArrayOf(977f, 1213f, 1453f, 1721f, 1999f, 2287f, 2593f, 3089f), profiles[5].fdnLengths48k, 0f)
-        assertEquals(0.68f, profiles[5].inputDiffCoeff, 0f)
-        assertEquals(0.78f, profiles[5].bloomMix, 0f)
         assertEquals(0.90f, profiles[5].defaultDepth, 0f)
         assertEquals(0.94f, profiles[5].defaultDiffusion, 0f)
     }
@@ -233,8 +203,8 @@ class OriginalPlayFi7ReverbRestoreTest {
                 ReverbState(
                     enabled = true,
                     volumePercent = 80f,
-                    distancePercent = 50f,
-                    spreadPercent = 100f,
+                    distancePercent = algo.distancePercent,
+                    spreadPercent = algo.spreadPercent,
                     algorithmId = algo.id,
                 ),
             )
@@ -275,14 +245,14 @@ class OriginalPlayFi7ReverbRestoreTest {
             assertTrue("Expected audible tail for ${algo.displayName}, got ${tailEnergy[algo.id]}", tailEnergy[algo.id] > 1e-4)
         }
 
-        // Larger decay presets carry more late tail energy than tight studio chamber
+        // Larger distance presets carry more late tail energy than tight studio chamber
         assertTrue(
             "Concert Stage tail (${tailEnergy[2]}) should exceed Intimate Studio (${tailEnergy[0]})",
-            tailEnergy[2] > tailEnergy[0] * 1.5,
+            tailEnergy[2] > tailEnergy[0] * 1.25,
         )
         assertTrue(
             "Cathedral Air tail (${tailEnergy[3]}) should exceed Acoustic Wood (${tailEnergy[1]})",
-            tailEnergy[3] > tailEnergy[1] * 1.5,
+            tailEnergy[3] > tailEnergy[1] * 1.25,
         )
 
         // Every pair of algorithms produces a distinct impulse response
@@ -325,29 +295,37 @@ class OriginalPlayFi7ReverbRestoreTest {
             assertEquals("Dry signal must stay at 100% when Volume=0%", expected[i], testBuf[i], 1e-4f)
         }
 
-        // Spread = 0% yields identical wet L and R for a mono impulse; Spread = 100% yields stereo wet difference
-        fun measureSideRms(spreadPct: Float): Double {
+        // Spread = 0% narrows bandpass Q (0.70) while Spread = 100% widens bandpass Q (0.05) and preserves L/R decorrelation
+        fun measureBandAndSide(spreadPct: Float): Pair<Double, Double> {
             val dsp = PlayFiSmoothReverbProcessor(sr)
             dsp.applyState(
-                ReverbState(enabled = true, volumePercent = 70f, distancePercent = 50f, spreadPercent = spreadPct, algorithmId = 2),
+                ReverbState(enabled = true, volumePercent = 70f, distancePercent = 70f, spreadPercent = spreadPct, algorithmId = 2),
             )
             dsp.processBlock(FloatArray(4096 * 2), 4096)
-            val b = FloatArray(2048 * 2)
-            b[0] = 0.6f
-            b[1] = 0.6f
-            dsp.processBlock(b, 2048)
+            val b = FloatArray(4096 * 2)
+            for (i in 0 until 256) {
+                val s = (0.5 * kotlin.math.sin(2.0 * Math.PI * 350.0 * i / sr)).toFloat()
+                b[i * 2] = s
+                b[i * 2 + 1] = s
+            }
+            dsp.processBlock(b, 4096)
+            var sumSq = 0.0
             var sideSq = 0.0
-            for (i in 100 until 2048) {
-                val side = 0.5 * (b[i * 2] - b[i * 2 + 1])
+            for (i in 2000 until 4096) {
+                val l = b[i * 2].toDouble()
+                val r = b[i * 2 + 1].toDouble()
+                sumSq += 0.5 * (l * l + r * r)
+                val side = 0.5 * (l - r)
                 sideSq += side * side
             }
-            return sqrt(sideSq / 1948.0)
+            return sqrt(sumSq / 2096.0) to sqrt(sideSq / 2096.0)
         }
 
-        val sideNarrow = measureSideRms(0f)
-        val sideWide = measureSideRms(100f)
-        assertTrue("Spread=0% should collapse wet side to mono ($sideNarrow)", sideNarrow < 1e-5)
-        assertTrue("Spread=100% should produce wide stereo wet tail ($sideWide)", sideWide > 5e-4 && sideWide > sideNarrow * 50.0)
+        val (rmsNarrow, sideNarrow) = measureBandAndSide(0f)
+        val (rmsWide, sideWide) = measureBandAndSide(100f)
+        assertTrue("CleanReverb should preserve stereo decorrelation even at Spread=0% ($sideNarrow)", sideNarrow > 1e-4)
+        assertTrue("Spread=100% must widen 350 Hz wet tail relative to 0% ($rmsWide vs $rmsNarrow)", rmsWide > rmsNarrow * 1.6)
+        assertTrue("Spread=100% must produce rich stereo wet tail ($sideWide)", sideWide > 5e-4)
     }
 
     @Test
@@ -394,9 +372,9 @@ class OriginalPlayFi7ReverbRestoreTest {
 
         val deepSubRev = all.first { it.id == BuiltInPresets.DEEP_SUB_REVERB_ID }
         assertEquals(-15f, deepSubRev.gainDb, 0.001f)
-        assertEquals(18f, deepSubRev.reverb!!.volumePercent, 0.001f)
-        assertEquals(100f, deepSubRev.reverb!!.distancePercent, 0.001f)
-        assertEquals(100f, deepSubRev.reverb!!.spreadPercent, 0.001f)
+        assertEquals(69f, deepSubRev.reverb!!.volumePercent, 0.001f)
+        assertEquals(10f, deepSubRev.reverb!!.distancePercent, 0.001f)
+        assertEquals(96f, deepSubRev.reverb!!.spreadPercent, 0.001f)
         assertTrue(deepSubRev.reverb!!.enabled)
 
         val monoSpeaker = all.first { it.id == BuiltInPresets.MONO_SPEAKER_ID }
@@ -428,28 +406,33 @@ class OriginalPlayFi7ReverbRestoreTest {
             return sqrt(sumSq / (16_000.0 * 2.0))
         }
 
-        // Reference tail for algorithm 0 (Intimate Studio)
+        // Reference tail for algorithm 0 (Intimate Studio, distance=20%)
         val ref0 = PlayFiSmoothReverbProcessor(sr)
-        ref0.applyState(ReverbState(enabled = true, volumePercent = 80f, distancePercent = 50f, spreadPercent = 100f, algorithmId = 0))
+        ref0.setAlgorithm(0)
+        ref0.setMechanismEnabled(true)
+        ref0.setVolumePercent(80f)
         ref0.processBlock(FloatArray(4096 * 2), 4096)
         val tailRef0 = measureLateTail(ref0)
 
-        // Reference tail for algorithm 3 (Cathedral Air)
+        // Reference tail for algorithm 3 (Cathedral Air, distance=68%)
         val ref3 = PlayFiSmoothReverbProcessor(sr)
-        ref3.applyState(ReverbState(enabled = true, volumePercent = 80f, distancePercent = 50f, spreadPercent = 100f, algorithmId = 3))
+        ref3.setAlgorithm(3)
+        ref3.setMechanismEnabled(true)
+        ref3.setVolumePercent(80f)
         ref3.processBlock(FloatArray(4096 * 2), 4096)
         val tailRef3 = measureLateTail(ref3)
-        assertTrue("Expected Cathedral Air tail ($tailRef3) to significantly exceed Intimate Studio ($tailRef0)", tailRef3 > tailRef0 * 2.0)
+        assertTrue("Expected Cathedral Air tail ($tailRef3) to significantly exceed Intimate Studio ($tailRef0)", tailRef3 > tailRef0 * 1.5)
 
-        // Start active on 0, switch 0 -> 3 (starts 12 ms = 576-sample fade), then revert 3 -> 0 at 128 samples
+        // Start active on 0, switch 0 -> 3, then revert 3 -> 0
         val dut = PlayFiSmoothReverbProcessor(sr)
-        dut.applyState(ReverbState(enabled = true, volumePercent = 80f, distancePercent = 50f, spreadPercent = 100f, algorithmId = 0))
+        dut.setAlgorithm(0)
+        dut.setMechanismEnabled(true)
+        dut.setVolumePercent(80f)
         dut.processBlock(FloatArray(4096 * 2), 4096)
 
         dut.setAlgorithm(3)
         dut.processBlock(FloatArray(128 * 2), 128)
         dut.setAlgorithm(0)
-        // Let swap fade fully recover and clear any residual energy
         dut.processBlock(FloatArray(4096 * 2), 4096)
         val tailAfterRevert = measureLateTail(dut)
 

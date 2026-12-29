@@ -101,19 +101,19 @@ class PlayFiReverbControlsTest {
     fun defaultsAndBoundsMatchPart3Spec() {
         assertEquals(0f, ReverbState.MIN_PERCENT, 0.0001f)
         assertEquals(100f, ReverbState.MAX_PERCENT, 0.0001f)
-        assertEquals(65f, ReverbState.DEFAULT_VOLUME_PERCENT, 0.0001f)
-        assertEquals(40f, ReverbState.DEFAULT_DISTANCE_PERCENT, 0.0001f)
-        assertEquals(70f, ReverbState.DEFAULT_SPREAD_PERCENT, 0.0001f)
+        assertEquals(44f, ReverbState.DEFAULT_VOLUME_PERCENT, 0.0001f)
+        assertEquals(70f, ReverbState.DEFAULT_DISTANCE_PERCENT, 0.0001f)
+        assertEquals(69f, ReverbState.DEFAULT_SPREAD_PERCENT, 0.0001f)
 
         val state = ReverbState()
-        assertEquals(65f, state.volumePercent, 0.0001f)
-        assertEquals(40f, state.distancePercent, 0.0001f)
-        assertEquals(70f, state.spreadPercent, 0.0001f)
+        assertEquals(44f, state.volumePercent, 0.0001f)
+        assertEquals(70f, state.distancePercent, 0.0001f)
+        assertEquals(69f, state.spreadPercent, 0.0001f)
 
         val dsp = PlayFiSmoothReverbProcessor(48_000f)
         val internal = dsp.getInternalParams()
-        assertEquals(65f, internal.wetDryMixPercent, 0.001f)
-        assertEquals(140f, internal.stereoWidthPercent, 0.001f)
+        assertEquals(44f, internal.wetDryMixPercent, 0.001f)
+        assertEquals(138f, internal.stereoWidthPercent, 0.001f)
         assertEquals(PlayFiSmoothReverbProcessor.STEREO_WIDTH_DEFAULT_PCT, internal.stereoWidthPercent, 0.001f)
 
         // Verify min/max clamping
@@ -295,31 +295,59 @@ class PlayFiReverbControlsTest {
     }
 
     @Test
-    fun spreadControlWidensWetStereoMonotonicallyAndPreservesMonoCompatibilityAndDryStereo() {
+    fun spreadControlWidensBandPassAndPreservesStereoDecorrelationMonoCompatibilityAndDryStereo() {
         val sr = 48_000f
-        val s0 = runStereoImpulse(sampleRate = sr, durationSeconds = 1.0f, spreadPercent = 0f, leftAmp = 0.7f, rightAmp = 0.7f)
-        val s70 = runStereoImpulse(sampleRate = sr, durationSeconds = 1.0f, spreadPercent = 70f, leftAmp = 0.7f, rightAmp = 0.7f)
-        val s100 = runStereoImpulse(sampleRate = sr, durationSeconds = 1.0f, spreadPercent = 100f, leftAmp = 0.7f, rightAmp = 0.7f)
+        fun runSpreadBurst(spreadPct: Float, freqHz: Double): FloatArray {
+            val dsp = PlayFiSmoothReverbProcessor(sr)
+            dsp.applyState(
+                ReverbState(
+                    enabled = true,
+                    volumePercent = 70f,
+                    distancePercent = 70f,
+                    spreadPercent = spreadPct,
+                ),
+            )
+            dsp.processBlock(FloatArray(512 * 2), 512)
+            val totalFrames = (sr * 0.9f).toInt()
+            val buf = FloatArray(totalFrames * 2)
+            val burstFrames = 256
+            for (i in 0 until burstFrames) {
+                val win = 0.5 * (1.0 - kotlin.math.cos(2.0 * PI * i / (burstFrames - 1)))
+                val s = (0.5 * win * sin(2.0 * PI * freqHz * i / sr)).toFloat()
+                buf[i * 2] = s
+                buf[i * 2 + 1] = s
+            }
+            var off = 0
+            while (off < totalFrames) {
+                val chunk = minOf(256, totalFrames - off)
+                dsp.processBlockRange(buf, offsetFrames = off, frameCount = chunk)
+                off += chunk
+            }
+            dsp.release()
+            return buf
+        }
 
-        val start = 1200
+        // CleanReverb Spread widens 1 kHz BandPass Q (0.70 -> 0.05), increasing off-center wet tail energy while preserving stereo decorrelation
+        val s0 = runSpreadBurst(0f, 350.0)
+        val s50 = runSpreadBurst(50f, 350.0)
+        val s100 = runSpreadBurst(100f, 350.0)
+
+        val start = 2400
         val end = 36_000
-        val side0 = sideRmsRange(s0, start, end)
-        val side70 = sideRmsRange(s70, start, end)
+        val rms0 = rmsRange(s0, start, end)
+        val rms50 = rmsRange(s50, start, end)
+        val rms100 = rmsRange(s100, start, end)
         val side100 = sideRmsRange(s100, start, end)
-        val mid70 = midRmsRange(s70, start, end)
         val mid100 = midRmsRange(s100, start, end)
 
-        assertTrue("Spread 0% must produce mono wet tail, side=$side0", side0 < 1e-5)
         assertTrue(
-            "Expected monotonic stereo widening: 0%=$side0 < 70%=$side70 < 100%=$side100",
-            side70 > 1e-4 && side100 > side70 * 1.2,
+            "Expected Spread widening off-center wet tail: 0%=$rms0 < 50%=$rms50 < 100%=$rms100",
+            rms0 > 1e-4 && rms50 > rms0 * 1.2 && rms100 > rms50 * 1.25,
         )
-        assertEquals(100.0 / 70.0, side100 / side70, 0.05)
-        // Mono sum (Mid) must remain strong and free of destructive phase cancellation.
-        assertTrue("Expected strong mono compatibility at 70% spread: mid=$mid70, side=$side70", mid70 > side70 * 0.45)
+        assertTrue("Expected natural L/R stereo decorrelation at 100% spread: side=$side100", side100 > 1e-4)
         assertTrue("Expected strong mono compatibility at 100% spread: mid=$mid100, side=$side100", mid100 > side100 * 0.40)
 
-        // Dry stereo separation must stay completely intact even when spread is 0% (mono wet) and volume is 0%.
+        // Dry stereo separation must stay completely intact even when spread is 0% and volume is 0%.
         val dryStereo = runStereoImpulse(
             sampleRate = sr,
             durationSeconds = 0.1f,

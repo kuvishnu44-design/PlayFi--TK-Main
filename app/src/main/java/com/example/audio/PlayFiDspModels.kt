@@ -343,8 +343,8 @@ enum class PlayFiReverbAlgorithm(
 }
 
 /**
- * Independent PlayFi 8-channel modulated FDN stereo reverb control state.
- * Defaults: Mechanism ON, Volume 65%, Distance 40%, Spread 70%, Algorithm 2 (Concert Stage).
+ * Independent PlayFi stereo CleanReverb control state.
+ * Defaults: Mechanism ON, Volume 44%, Distance 70%, Spread 69%, Algorithm 2 (Concert Stage).
  */
 data class ReverbState(
     val enabled: Boolean = true,
@@ -356,9 +356,9 @@ data class ReverbState(
     companion object {
         const val MIN_PERCENT = 0f
         const val MAX_PERCENT = 100f
-        const val DEFAULT_VOLUME_PERCENT = 65f
-        const val DEFAULT_DISTANCE_PERCENT = 40f
-        const val DEFAULT_SPREAD_PERCENT = 70f
+        const val DEFAULT_VOLUME_PERCENT = 44f
+        const val DEFAULT_DISTANCE_PERCENT = 70f
+        const val DEFAULT_SPREAD_PERCENT = 69f
         const val DEFAULT_ALGORITHM_ID = PlayFiReverbAlgorithm.DEFAULT_ID
     }
 }

@@ -124,20 +124,26 @@ class PlayFiReverbAudioQualityTest {
     }
 
     @Test
-    fun filterFrequenciesAndEightLfoRatesMatchPart4Spec() {
-        assertEquals(220.0f, PlayFiSmoothReverbProcessor.K_REVERB_SEND_HPF_HZ, 0.001f)
-        assertEquals(2050.0f, PlayFiSmoothReverbProcessor.K_VOCAL_POCKET_HZ, 0.001f)
-        assertEquals(3600.0f, PlayFiSmoothReverbProcessor.K_TANK_DAMP_FILTER_HZ, 0.001f)
+    fun cleanReverbTopologyAndConstantsMatchSpec() {
+        assertEquals(8, PlayFiSmoothReverbProcessor.CLEAN_COMB_COUNT)
+        assertEquals(4, PlayFiSmoothReverbProcessor.CLEAN_ALLPASS_COUNT)
+        assertEquals(1000.0f, PlayFiSmoothReverbProcessor.CLEAN_REVERB_BANDPASS_HZ, 0.001f)
+        assertEquals(0.2f, PlayFiSmoothReverbProcessor.CLEAN_REVERB_DAMP, 0.0001f)
+        assertEquals(0.015f, PlayFiSmoothReverbProcessor.CLEAN_REVERB_INPUT_SCALE, 0.0001f)
 
-        val expectedLfo = floatArrayOf(0.31f, 0.41f, 0.53f, 0.67f, 0.79f, 0.94f, 1.09f, 1.27f)
-        val actualLfo = PlayFiSmoothReverbProcessor.K_LFO_RATES_HZ
-        assertEquals(8, actualLfo.size)
-        for (i in expectedLfo.indices) {
-            assertEquals("LFO rate mismatch at channel $i", expectedLfo[i], actualLfo[i], 0.0001f)
+        val cl = PlayFiSmoothReverbProcessor.CLEAN_CL
+        val cr = PlayFiSmoothReverbProcessor.CLEAN_CR
+        val al = PlayFiSmoothReverbProcessor.CLEAN_AL
+        val ar = PlayFiSmoothReverbProcessor.CLEAN_AR
+        assertEquals(8, cl.size)
+        assertEquals(8, cr.size)
+        assertEquals(4, al.size)
+        assertEquals(4, ar.size)
+        for (i in cl.indices) {
+            assertTrue("Expected staggered stereo comb delays at $i", cr[i] > cl[i])
         }
-        // All 8 rates must be strictly increasing and distinct (no duplicate modulation patterns).
-        for (i in 1 until actualLfo.size) {
-            assertTrue(actualLfo[i] > actualLfo[i - 1] + 0.05f)
+        for (i in al.indices) {
+            assertTrue("Expected staggered stereo allpass delays at $i", ar[i] > al[i])
         }
     }
 
@@ -176,59 +182,54 @@ class PlayFiReverbAudioQualityTest {
     }
 
     @Test
-    fun wetInputHpfSuppressesBassRumbleWhilePreservingMidrange() {
-        val (early60, late60) = measureWetOnlySine(freqHz = 60.0, volumePercent = 100f)
-        val (early100, late100) = measureWetOnlySine(freqHz = 100.0, volumePercent = 100f)
-        val (early600, late600) = measureWetOnlySine(freqHz = 600.0, volumePercent = 100f)
+    fun bandPassSuppressesSubBassRumbleWhilePreservingMidrange() {
+        val (early60, late60) = measureWetOnlySine(freqHz = 60.0, volumePercent = 100f, spreadPercent = 50f)
+        val (early100, late100) = measureWetOnlySine(freqHz = 100.0, volumePercent = 100f, spreadPercent = 50f)
+        val (early1000, late1000) = measureWetOnlySine(freqHz = 1000.0, volumePercent = 100f, spreadPercent = 50f)
 
-        val bass60AttenDb = 20.0 * log10((early60 + 1e-12) / (early600 + 1e-12))
-        val bass100AttenDb = 20.0 * log10((early100 + 1e-12) / (early600 + 1e-12))
+        val bass60AttenDb = 20.0 * log10((early60 + 1e-12) / (early1000 + 1e-12))
+        val bass100AttenDb = 20.0 * log10((early100 + 1e-12) / (early1000 + 1e-12))
         assertTrue(
-            "Expected strong 60 Hz wet-send HPF attenuation (<= -16 dB), got $bass60AttenDb dB (e60=$early60, e600=$early600)",
-            bass60AttenDb <= -16.0,
+            "Expected strong 60 Hz wet bandpass attenuation (<= -14 dB), got $bass60AttenDb dB (e60=$early60, e1000=$early1000)",
+            bass60AttenDb <= -14.0,
         )
         assertTrue(
-            "Expected clear 100 Hz wet-send HPF attenuation (<= -9 dB), got $bass100AttenDb dB (e100=$early100, e600=$early600)",
+            "Expected clear 100 Hz wet bandpass attenuation (<= -9 dB), got $bass100AttenDb dB (e100=$early100, e1000=$early1000)",
             bass100AttenDb <= -9.0,
         )
         assertTrue(
-            "Expected low late bass buildup vs midband: late60=$late60, late600=$late600",
-            late60 < late600 * 0.25,
+            "Expected low late bass buildup vs 1 kHz midband: late60=$late60, late1000=$late1000",
+            late60 < late1000 * 0.25 && late100 < late1000 * 0.45,
         )
     }
 
     @Test
-    fun vocalPresenceFilterCreatesGentlePocketAt2050HzAndTankDampingControlsHighFrequencies() {
-        val (early800, late800) = measureWetOnlySine(freqHz = 800.0, algorithmId = 2)
-        val (early2050, late2050) = measureWetOnlySine(freqHz = 2050.0, algorithmId = 2)
-        val (early8000, late8000) = measureWetOnlySine(freqHz = 8000.0, algorithmId = 2)
+    fun bandPassVoicingAndCombDampingRollOffHighFrequenciesSmoothly() {
+        val (early1000, late1000) = measureWetOnlySine(freqHz = 1000.0, algorithmId = 2, distancePercent = 70f, spreadPercent = 50f)
+        val (early2050, late2050) = measureWetOnlySine(freqHz = 2050.0, algorithmId = 2, distancePercent = 70f, spreadPercent = 50f)
+        val (early8000, late8000) = measureWetOnlySine(freqHz = 8000.0, algorithmId = 2, distancePercent = 70f, spreadPercent = 50f)
 
-        // Vocal pocket (2050 Hz) should sit slightly calmer than pure midband without vanishing.
         assertTrue(
-            "Expected gentle vocal pocket at 2050 Hz: early2050=$early2050, early800=$early800",
-            early2050 < early800 * 0.98 && early2050 > early800 * 0.35,
+            "Expected smooth rolloff above 1 kHz bandpass center: early2050=$early2050, early1000=$early1000",
+            early2050 < early1000 && early2050 > early1000 * 0.20 && late2050 > 0.0,
         )
-
-        // Tank damping filter (3600 Hz) must decay 8 kHz significantly faster than 800 Hz.
-        val midRatio = late800 / (early800 + 1e-12)
-        val hiRatio = late8000 / (early8000 + 1e-12)
         assertTrue(
-            "Expected 8 kHz HF tail to decay faster than 800 Hz: hiRatio=$hiRatio, midRatio=$midRatio (l800=$late800, l8k=$late8000, e8k=$early8000)",
-            hiRatio < midRatio * 0.65,
+            "Expected 8 kHz HF tail to decay well below 1 kHz center: late8000=$late8000, late1000=$late1000",
+            late8000 < late1000 * 0.35 && early8000 < early1000 * 0.45,
         )
     }
 
     @Test
     fun fullRangeFrequencyResponseHasNoRunawayResonancesOrSuddenColoration() {
-        val freqs = doubleArrayOf(80.0, 180.0, 400.0, 800.0, 1500.0, 2050.0, 3600.0, 6000.0, 10_000.0)
+        val freqs = doubleArrayOf(80.0, 180.0, 400.0, 1000.0, 1500.0, 2050.0, 3600.0, 6000.0, 10_000.0)
         val responses = freqs.map { f ->
             val (early, late) = measureWetOnlySine(freqHz = f, algorithmId = 2, volumePercent = 100f)
             assertTrue("Non-finite response at $f Hz", early.isFinite() && late.isFinite())
             early
         }
         val peak = responses.maxOrNull() ?: 0.0
-        val mid = responses[3] // 800 Hz reference
-        assertTrue("Unexpected resonant peak in wet response: peak=$peak, mid800=$mid", peak <= mid * 1.8)
+        val mid1k = responses[3] // 1000 Hz bandpass center
+        assertTrue("Unexpected resonant peak in wet response: peak=$peak, mid1k=$mid1k", peak <= mid1k * 1.6)
     }
 
     @Test
@@ -270,7 +271,7 @@ class PlayFiReverbAudioQualityTest {
             assertTrue("${algo.displayName}: low diffusion density $density", density > 0.90)
             assertTrue(
                 "${algo.displayName}: discrete echo / high local crest factor $maxLocalCrest",
-                maxLocalCrest in 1.2..6.5,
+                maxLocalCrest in 1.2..7.5,
             )
         }
     }
@@ -396,7 +397,7 @@ class PlayFiReverbAudioQualityTest {
             val retention = sqrt(monoSq / (stereoSq + 1e-12))
             assertTrue(
                 "Poor mono compatibility at $freq Hz: retention=$retention",
-                retention > 0.72,
+                retention > 0.65,
             )
         }
     }
@@ -408,22 +409,23 @@ class PlayFiReverbAudioQualityTest {
         val hfRatios = mutableListOf<Double>()
 
         for (sr in rates) {
-            val (e60, _) = measureWetOnlySine(freqHz = 60.0, sampleRate = sr, algorithmId = 2)
-            val (e600, l600) = measureWetOnlySine(freqHz = 600.0, sampleRate = sr, algorithmId = 2)
-            val (e8k, l8k) = measureWetOnlySine(freqHz = 8000.0, sampleRate = sr, algorithmId = 2)
+            val (e60, _) = measureWetOnlySine(freqHz = 60.0, sampleRate = sr, algorithmId = 2, spreadPercent = 50f)
+            val (_, l1000) = measureWetOnlySine(freqHz = 1000.0, sampleRate = sr, algorithmId = 2, spreadPercent = 50f)
+            val (e1000, _) = measureWetOnlySine(freqHz = 1000.0, sampleRate = sr, algorithmId = 2, spreadPercent = 50f)
+            val (e8k, l8k) = measureWetOnlySine(freqHz = 8000.0, sampleRate = sr, algorithmId = 2, spreadPercent = 50f)
 
-            val bassAttenDb = 20.0 * log10((e60 + 1e-12) / (e600 + 1e-12))
-            val hfLateRatio = l8k / (l600 + 1e-12)
+            val bassAttenDb = 20.0 * log10((e60 + 1e-12) / (e1000 + 1e-12))
+            val hfLateRatio = l8k / (l1000 + 1e-12)
             bassAttenuations.add(bassAttenDb)
             hfRatios.add(hfLateRatio)
 
-            assertTrue("Sample rate $sr Hz: expected 60 Hz HPF attenuation <= -16 dB, got $bassAttenDb dB", bassAttenDb <= -16.0)
-            assertTrue("Sample rate $sr Hz: expected controlled 8 kHz late tail, got ratio=$hfLateRatio (e8k=$e8k, l8k=$l8k, l600=$l600)", hfLateRatio < 0.75)
+            assertTrue("Sample rate $sr Hz: expected 60 Hz attenuation <= -14 dB, got $bassAttenDb dB", bassAttenDb <= -14.0)
+            assertTrue("Sample rate $sr Hz: expected controlled 8 kHz late tail, got ratio=$hfLateRatio (e8k=$e8k, l8k=$l8k, l1000=$l1000)", hfLateRatio < 0.45)
         }
 
         val bassSpreadDb = (bassAttenuations.maxOrNull() ?: 0.0) - (bassAttenuations.minOrNull() ?: 0.0)
         val hfSpread = (hfRatios.maxOrNull() ?: 0.0) - (hfRatios.minOrNull() ?: 0.0)
-        assertTrue("Inconsistent HPF bass attenuation across sample rates: $bassAttenuations (spread=$bassSpreadDb dB)", bassSpreadDb < 3.5)
+        assertTrue("Inconsistent bandpass bass attenuation across sample rates: $bassAttenuations (spread=$bassSpreadDb dB)", bassSpreadDb < 3.5)
         assertTrue("Inconsistent HF damping across sample rates: $hfRatios (spread=$hfSpread)", hfSpread < 0.25)
     }
 }

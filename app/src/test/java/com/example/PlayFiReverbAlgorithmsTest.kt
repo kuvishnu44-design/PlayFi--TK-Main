@@ -210,8 +210,8 @@ class PlayFiReverbAlgorithmsTest {
             }
             assertTrue("Clipping in ${s.name}: peak=$maxAbs", maxAbs <= 1.0f)
 
-            // Smooth early onset (no harsh slapback spikes)
-            val eStart = (sr * 0.025).toInt()
+            // Smooth comb-allpass onset (first comb arrives ~38 ms)
+            val eStart = (sr * 0.045).toInt()
             val eEnd = (sr * 0.250).toInt()
             var eSq = 0.0
             var ePeak = 0.0
@@ -222,8 +222,8 @@ class PlayFiReverbAlgorithmsTest {
                 ePeak = max(ePeak, max(abs(l), abs(r)))
             }
             val eRms = sqrt(eSq / (eEnd - eStart))
-            assertTrue("Expected audible early ambience in ${s.name}, got $eRms", eRms > 0.002)
-            assertTrue("High crest factor (slapback/spiky ER) in ${s.name}: ${ePeak / eRms}", (ePeak / eRms) < 5.5)
+            assertTrue("Expected audible early ambience in ${s.name}, got $eRms", eRms > 0.001)
+            assertTrue("High crest factor (slapback/spiky ER) in ${s.name}: ${ePeak / eRms}", (ePeak / eRms) < 6.0)
 
             // Low autocorrelation across [12 ms .. 150 ms] (no metallic ringing or repetitive echoes)
             val acStart = (sr * 0.080).toInt()
@@ -369,7 +369,7 @@ class PlayFiReverbAlgorithmsTest {
     fun stereoSeparationAndDistanceBalanceBehaveIndependently() {
         val sr = 48_000f
 
-        fun runImpulse(spreadPct: Float, distancePct: Float): FloatArray {
+        fun runBurst(spreadPct: Float, distancePct: Float, freqHz: Double): FloatArray {
             val dsp = PlayFiSmoothReverbProcessor(sr)
             dsp.setMechanismEnabled(true)
             dsp.setVolumePercent(75f)
@@ -378,31 +378,33 @@ class PlayFiReverbAlgorithmsTest {
             dsp.setDistancePercent(distancePct)
             dsp.processBlock(FloatArray(4096 * 2), 4096)
             val buf = FloatArray(24_000 * 2)
-            buf[0] = 0.65f
-            buf[1] = 0.65f
+            for (i in 0 until 256) {
+                val w = 0.5f * (1.0f - cos(2.0 * PI * i / 255.0)).toFloat()
+                val s = 0.65f * w * sin(2.0 * PI * freqHz * i / sr).toFloat()
+                buf[i * 2] = s
+                buf[i * 2 + 1] = s
+            }
             dsp.processBlock(buf, 24_000)
             return buf
         }
 
-        // Stereo width: Spread 0% -> mono wet, Spread 100% -> wide stereo wet
-        val monoBuf = runImpulse(spreadPct = 0f, distancePct = 48f)
-        val wideBuf = runImpulse(spreadPct = 100f, distancePct = 48f)
-        var monoSideSq = 0.0
+        // Spread controls 1 kHz bandpass Q (0% focused vs 100% broadband) while comb/allpass offsets keep L/R stereo decorrelation
+        val narrowBuf = runBurst(spreadPct = 0f, distancePct = 48f, freqHz = 350.0)
+        val wideBuf = runBurst(spreadPct = 100f, distancePct = 48f, freqHz = 350.0)
+        val narrowRms = computeRms(narrowBuf, 2000, 24_000)
+        val wideRms = computeRms(wideBuf, 2000, 24_000)
         var wideSideSq = 0.0
-        for (f in 200 until 24_000) {
-            val mSide = 0.5 * (monoBuf[f * 2] - monoBuf[f * 2 + 1])
+        for (f in 2000 until 24_000) {
             val wSide = 0.5 * (wideBuf[f * 2] - wideBuf[f * 2 + 1])
-            monoSideSq += mSide * mSide
             wideSideSq += wSide * wSide
         }
-        val monoSide = sqrt(monoSideSq / 23_800.0)
-        val wideSide = sqrt(wideSideSq / 23_800.0)
-        assertTrue("Spread=0% must collapse wet tail to mono ($monoSide)", monoSide < 1e-5)
-        assertTrue("Spread=100% must produce wide stereo tail ($wideSide)", wideSide > 5e-4)
+        val wideSide = sqrt(wideSideSq / 22_000.0)
+        assertTrue("Spread=100% must widen off-center wet tail ($wideRms vs $narrowRms)", wideRms > narrowRms * 1.6)
+        assertTrue("Spread=100% must preserve L/R stereo decorrelation ($wideSide)", wideSide > 5e-4)
 
-        // Distance: higher distance shifts energy from early reflections toward late tail
-        val nearBuf = runImpulse(spreadPct = 94f, distancePct = 10f)
-        val farBuf = runImpulse(spreadPct = 94f, distancePct = 90f)
+        // Distance: higher distance increases comb feedback (0.70..0.90) and extends late tail
+        val nearBuf = runBurst(spreadPct = 94f, distancePct = 10f, freqHz = 1000.0)
+        val farBuf = runBurst(spreadPct = 94f, distancePct = 90f, freqHz = 1000.0)
         val nearLate = computeRms(nearBuf, 10_000, 24_000)
         val farLate = computeRms(farBuf, 10_000, 24_000)
         assertTrue("Higher Distance should increase late spatial tail (near=$nearLate, far=$farLate)", farLate > nearLate * 1.15)
