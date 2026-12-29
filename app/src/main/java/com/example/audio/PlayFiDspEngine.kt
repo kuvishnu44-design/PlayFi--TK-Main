@@ -76,19 +76,19 @@ class PlayFiDspProcessor(
     private val subBoostLimiter = IsolatedSubBoostLimiter(
         sampleRate = sampleRate,
         lookaheadSamples = lookaheadFrames,
-        holdMs = 85f,
-        releaseMs = 380f,
-        slowAttackMs = 110f,
-        slowReleaseDbPerSec = 2.0f,
+        holdMs = 70f,
+        releaseMs = 240f,
+        slowAttackMs = 95f,
+        slowReleaseDbPerSec = 7.5f,
     )
     private val lowBandLimiter = StereoLookaheadLimiter(
         sampleRate = sampleRate,
         lookaheadSamples = lookaheadFrames,
         ceiling = EQ_HEADROOM_CEILING,
-        holdMs = 85f,
-        releaseMs = 380f,
-        slowAttackMs = 110f,
-        slowReleaseDbPerSec = 2.0f,
+        holdMs = 70f,
+        releaseMs = 260f,
+        slowAttackMs = 95f,
+        slowReleaseDbPerSec = 3.5f,
     )
     private val highBandDelay = StereoDelayBuffer(sampleRate, lookaheadFrames)
 
@@ -214,11 +214,23 @@ class PlayFiDspProcessor(
     private var coeffRampRemaining = 0
     private var subRampRemaining = 0
     private var lastSubVolDbForLin = Float.NaN
+    private val subCorrAlpha: Double =
+        (1.0 - exp(-1.0 / (sampleRate.toDouble() * 0.032))).coerceIn(0.0001, 0.05)
+    private val subCorrSignAlpha: Double =
+        (1.0 - exp(-1.0 / (sampleRate.toDouble() * 0.032))).coerceIn(0.0001, 0.05)
+    private val subCorrGainAlpha: Double =
+        (1.0 - exp(-1.0 / (sampleRate.toDouble() * 0.014))).coerceIn(0.0002, 0.08)
+    private var subCorrL2 = 0.0
+    private var subCorrR2 = 0.0
+    private var subCorrLR = 0.0
+    private var monoSubPolarity = 1.0
+    private var monoSubCorrGain = 1.0
     private var trebleWasActive = false
     private var splitWasActive = false
     private var boostSplitWasActive = false
     private var subSplitWasActive = false
     private var eqBoostInBus = false
+    private var hasHighBandEqBoost = false
     private var subBoostInBus = false
     private var reverbWasActiveInEngine = false
     private var smoothSplitMix = 0f
@@ -311,7 +323,7 @@ class PlayFiDspProcessor(
         reverbWasActiveInEngine = cfg.masterEnabled && cfg.reverb.enabled
         smoothMasterMix = if (cfg.masterEnabled) 1f else 0f
         smoothEqMix = if (cfg.equalizer.enabled) 1f else 0f
-        smoothEqGainLin = dbToLinear(cfg.equalizer.gainDb.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB))
+        smoothEqGainLin = computeEffectiveEqGainLin(cfg.equalizer)
         for (b in 0 until EqualizerState.BAND_COUNT) {
             smoothEqDb[b] = cfg.equalizer.bandsDb.getOrElse(b) { 0f }
                 .coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB)
@@ -320,12 +332,11 @@ class PlayFiDspProcessor(
         val subHasGain = cfg.sub.enabled && subVolDbClamped > 0.01f
         val subActive = cfg.sub.enabled
         smoothSubMix = if (subActive) 1f else 0f
-        smoothMonoSubMix = if (cfg.sub.enabled && cfg.sub.monoSubEnabled) 1f else 0f
+        smoothMonoSubMix = if (subActive && cfg.sub.monoSubEnabled) 1f else 0f
         smoothSplitMix = if (subActive || cfg.equalizer.enabled) 1f else 0f
         splitWasActive = subActive || cfg.equalizer.enabled
         smoothSubVolDb = subVolDbClamped
-        val subVolNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-        smoothSubVolLin = if (subHasGain) dbToLinear(subVolNorm * SUB_BASE_MAX_BOOST_DB) else 1f
+        smoothSubVolLin = if (subHasGain) computeSubBaseBoostLin(smoothSubVolDb) else 1f
         subVolLinDelta = 0f
         coeffRampRemaining = 0
         subRampRemaining = 0
@@ -420,7 +431,7 @@ class PlayFiDspProcessor(
         }
         val masterTarget = if (cfg.masterEnabled) 1f else 0f
         val eqMixTarget = if (cfg.equalizer.enabled) 1f else 0f
-        val eqGainTarget = dbToLinear(cfg.equalizer.gainDb.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB))
+        val eqGainTarget = computeEffectiveEqGainLin(cfg.equalizer)
         val subVolDbTarget = cfg.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
         // Keep the phase-exact LR20 crossover warm whenever Sub is enabled (even at Volume = 0 dB,
         // where LP + HP has exact 0.000 dB magnitude) so adjusting Volume never comb-filters dry audio.
@@ -475,12 +486,7 @@ class PlayFiDspProcessor(
             val d = abs(eqTargetArr[b] - smoothEqDb[b])
             if (d > maxNonSubFilterDeltaDb) maxNonSubFilterDeltaDb = d
         }
-        val targetSubVolNorm = if (subVolDbTarget > 0.01f) {
-            (subVolDbTarget / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-        } else {
-            0f
-        }
-        val targetSubVolLin = if (targetSubVolNorm > 0f) dbToLinear(targetSubVolNorm * SUB_BASE_MAX_BOOST_DB) else 1f
+        val targetSubVolLin = computeSubBaseBoostLin(subVolDbTarget)
         val eqGainTol = max(0.0001f, eqGainTarget * 0.00015f)
         val subVolLinTol = max(0.0002f, targetSubVolLin * 0.00015f)
 
@@ -770,13 +776,10 @@ class PlayFiDspProcessor(
         }
         if (smoothMonoSubMix >= 0.9995f) {
             smoothMonoSubMix = 1f
-            for (i in 0 until frameCount) {
-                val m = 0.5 * (workAL[i] + workAR[i])
-                workAL[i] = m
-                workAR[i] = m
-            }
+            applyCorrelationAwareMonoSubSteady(workAL, workAR, frameCount)
         } else {
             smoothMonoSubMix = 0f
+            resetMonoSubCorrelation()
         }
         for (i in 0 until frameCount) {
             baseLBuf[i] = workAL[i] + workBL[i]
@@ -800,9 +803,8 @@ class PlayFiDspProcessor(
                     val nextVolDb = smoothSubVolDb + (subVolDbTarget - smoothSubVolDb) * vStep
                     smoothSubVolDb = if (abs(subVolDbTarget - nextVolDb) <= FILTER_SETTLE_DB) subVolDbTarget else nextVolDb
                     val nextSubVolLin = if (smoothSubVolDb > 0.01f) {
-                        val volNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
                         lastSubVolDbForLin = smoothSubVolDb
-                        dbToLinear(volNorm * SUB_BASE_MAX_BOOST_DB)
+                        computeSubBaseBoostLin(smoothSubVolDb)
                     } else {
                         lastSubVolDbForLin = Float.NaN
                         1f
@@ -1012,15 +1014,9 @@ class PlayFiDspProcessor(
                 sHpRail[s].processHighPassBlock(workBL, workBR, frameCount)
             }
             if (maxMonoSubMixInBlock > 0.0005f) {
-                for (i in 0 until frameCount) {
-                    val ms = monoSubMixScratch[i]
-                    if (ms > 0.0005f) {
-                        val mSub = if (ms > 0.9995f) 1.0 else ms.toDouble()
-                        val lpMono = 0.5 * (workAL[i] + workAR[i])
-                        workAL[i] += (lpMono - workAL[i]) * mSub
-                        workAR[i] += (lpMono - workAR[i]) * mSub
-                    }
-                }
+                applyCorrelationAwareMonoSubRamped(workAL, workAR, monoSubMixScratch, frameCount)
+            } else {
+                resetMonoSubCorrelation()
             }
             for (i in 0 until frameCount) {
                 val sm = subMixScratch[i]
@@ -1089,9 +1085,8 @@ class PlayFiDspProcessor(
                     val nextVolDb = smoothSubVolDb + (subVolDbTarget - smoothSubVolDb) * vStep
                     smoothSubVolDb = if (abs(subVolDbTarget - nextVolDb) <= FILTER_SETTLE_DB) subVolDbTarget else nextVolDb
                     val nextSubVolLin = if (smoothSubVolDb > 0.01f) {
-                        val volNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
                         lastSubVolDbForLin = smoothSubVolDb
-                        dbToLinear(volNorm * SUB_BASE_MAX_BOOST_DB)
+                        computeSubBaseBoostLin(smoothSubVolDb)
                     } else {
                         lastSubVolDbForLin = Float.NaN
                         1f
@@ -1644,16 +1639,23 @@ class PlayFiDspProcessor(
                 val highDryL = highTotL - highBstL
                 val highDryR = highTotR - highBstR
 
-                val dryPeak = max(abs(lowDryL + highDryL), abs(lowDryR + highDryR))
-                val lowBMag = max(abs(lowBstL), abs(lowBstR))
-                val highBMag = max(abs(highBstL), abs(highBstR))
-                val totalBMag = lowBMag + highBMag
-                val lowBoostCeiling = if (highBMag > 1e-4f && totalBMag > 1e-4f && dryPeak < EQ_HEADROOM_CEILING) {
-                    dryPeak + (EQ_HEADROOM_CEILING - dryPeak) * (lowBMag / totalBMag)
+                val highEqBoostActive = hasHighBandEqBoost && (smoothEqGainLin > 1.045f || max(abs(highBstL), abs(highBstR)) > 1e-4f)
+                val lowBoostCeiling: Float
+                val lowBandTotalCeiling: Float
+                if (highEqBoostActive) {
+                    val dryPeak = max(abs(lowDryL + highDryL), abs(lowDryR + highDryR))
+                    val availBoost = (EQ_HEADROOM_CEILING - dryPeak).coerceAtLeast(0f)
+                    val highBMag = max(abs(highBstL), abs(highBstR))
+                    val highReserve = min(highBMag, availBoost * 0.85f)
+                    lowBoostCeiling = (dryPeak + availBoost - highReserve).coerceIn(0.65f, EQ_HEADROOM_CEILING)
+                    lowBandTotalCeiling = 0.78f
                 } else {
-                    EQ_HEADROOM_CEILING
+                    lowBoostCeiling = EQ_HEADROOM_CEILING
+                    lowBandTotalCeiling = EQ_HEADROOM_CEILING
                 }
 
+                // Give bass-only EQ boosts full headroom up to EQ_HEADROOM_CEILING, and when both
+                // low and high EQ bands boost simultaneously, reserve fair headroom so neither starves.
                 lb.processWithBoost(
                     dryL = lowDryL,
                     dryR = lowDryR,
@@ -1661,14 +1663,14 @@ class PlayFiDspProcessor(
                     boostR = lowBstR,
                     otherDryL = highDryL,
                     otherDryR = highDryR,
-                    totalCeiling = lowTotalCeiling,
+                    totalCeiling = lowBandTotalCeiling,
                     boostHeadroomCeiling = lowBoostCeiling,
                 )
 
                 val lowGainPrev = lb.currentTotalHeldGain()
                 val lowBoostPrev = lb.currentBoostHeldGain()
-                val lowPrevL = ((lowDryL + lowBstL * lowBoostPrev) * lowGainPrev).coerceIn(-lowTotalCeiling, lowTotalCeiling)
-                val lowPrevR = ((lowDryR + lowBstR * lowBoostPrev) * lowGainPrev).coerceIn(-lowTotalCeiling, lowTotalCeiling)
+                val lowPrevL = ((lowDryL + lowBstL * lowBoostPrev) * lowGainPrev).coerceIn(-lowBandTotalCeiling, lowBandTotalCeiling)
+                val lowPrevR = ((lowDryR + lowBstR * lowBoostPrev) * lowGainPrev).coerceIn(-lowBandTotalCeiling, lowBandTotalCeiling)
 
                 var oL: Float
                 var oR: Float
@@ -1684,7 +1686,7 @@ class PlayFiDspProcessor(
                             boostR = highBstR,
                             otherPreviewL = lowPrevL,
                             otherPreviewR = lowPrevR,
-                            boostHeadroomCeiling = EQ_HEADROOM_CEILING,
+                            boostHeadroomCeiling = EQ_HIGH_BOOST_CEILING,
                         )
                         oL = lb.outL + hd.outL
                         oR = lb.outR + hd.outR
@@ -1704,7 +1706,7 @@ class PlayFiDspProcessor(
                             boostR = highBstR * sm,
                             otherPreviewL = lowPrevL * sm,
                             otherPreviewR = lowPrevR * sm,
-                            boostHeadroomCeiling = EQ_HEADROOM_CEILING,
+                            boostHeadroomCeiling = EQ_HIGH_BOOST_CEILING,
                         )
                         oL = lb.outL * sm + hd.outL
                         oR = lb.outR * sm + hd.outR
@@ -1728,7 +1730,7 @@ class PlayFiDspProcessor(
                         boostR = highBstR,
                         otherPreviewL = lowPrevL,
                         otherPreviewR = lowPrevR,
-                        boostHeadroomCeiling = EQ_HEADROOM_CEILING,
+                        boostHeadroomCeiling = EQ_HIGH_BOOST_CEILING,
                     )
                     oL = lb.outL + hd.outL
                     oR = lb.outR + hd.outR
@@ -1972,13 +1974,10 @@ class PlayFiDspProcessor(
             }
             if (smoothMonoSubMix >= 0.9995f) {
                 smoothMonoSubMix = 1f
-                for (i in 0 until frameCount) {
-                    val m = 0.5 * (workAL[i] + workAR[i])
-                    workAL[i] = m
-                    workAR[i] = m
-                }
+                applyCorrelationAwareMonoSubSteady(workAL, workAR, frameCount)
             } else {
                 smoothMonoSubMix = 0f
+                resetMonoSubCorrelation()
             }
             for (i in 0 until frameCount) {
                 val apL = workAL[i] + workBL[i]
@@ -2085,12 +2084,123 @@ class PlayFiDspProcessor(
         }
     }
 
+    private fun resetMonoSubCorrelation() {
+        subCorrL2 = 0.0
+        subCorrR2 = 0.0
+        subCorrLR = 0.0
+        monoSubPolarity = 1.0
+        monoSubCorrGain = 1.0
+    }
+
+    private fun applyCorrelationAwareMonoSubSteady(workAL: DoubleArray, workAR: DoubleArray, frameCount: Int) {
+        val cA = subCorrAlpha
+        val sA = subCorrSignAlpha
+        val gA = subCorrGainAlpha
+        var pL2 = subCorrL2
+        var pR2 = subCorrR2
+        var pLR = subCorrLR
+        var pol = monoSubPolarity
+        var cGain = monoSubCorrGain
+        for (i in 0 until frameCount) {
+            val l = workAL[i]
+            val r = workAR[i]
+            pL2 += cA * (l * l - pL2)
+            pR2 += cA * (r * r - pR2)
+            pLR += cA * (l * r - pLR)
+            val energyProd = pL2 * pR2
+            val targetSign = if (energyProd > 1e-18) {
+                val threshold = if (pol >= 0.0) -0.18 else 0.05
+                if (pLR < threshold * sqrt(energyProd)) -1.0 else 1.0
+            } else {
+                1.0
+            }
+            pol += sA * (targetSign - pol)
+
+            val inAvgPow = 0.5 * (pL2 + pR2)
+            val alignedPow = 0.25 * (pL2 + pol * pol * pR2 + 2.0 * pol * pLR)
+            val targetGain = if (inAvgPow > 1e-12 && alignedPow > 1e-16) {
+                sqrt((inAvgPow / alignedPow).coerceIn(1.0, 4.0))
+            } else {
+                1.0
+            }
+            cGain += gA * (targetGain - cGain)
+
+            val m = 0.5 * (l + pol * r) * cGain
+            workAL[i] = m
+            workAR[i] = m
+        }
+        subCorrL2 = pL2
+        subCorrR2 = pR2
+        subCorrLR = pLR
+        monoSubPolarity = pol
+        monoSubCorrGain = cGain
+    }
+
+    private fun applyCorrelationAwareMonoSubRamped(
+        workAL: DoubleArray,
+        workAR: DoubleArray,
+        mixScratch: FloatArray,
+        frameCount: Int,
+    ) {
+        val cA = subCorrAlpha
+        val sA = subCorrSignAlpha
+        val gA = subCorrGainAlpha
+        var pL2 = subCorrL2
+        var pR2 = subCorrR2
+        var pLR = subCorrLR
+        var pol = monoSubPolarity
+        var cGain = monoSubCorrGain
+        for (i in 0 until frameCount) {
+            val ms = mixScratch[i]
+            val l = workAL[i]
+            val r = workAR[i]
+            if (ms > 0.0005f) {
+                pL2 += cA * (l * l - pL2)
+                pR2 += cA * (r * r - pR2)
+                pLR += cA * (l * r - pLR)
+                val energyProd = pL2 * pR2
+                val targetSign = if (energyProd > 1e-18) {
+                    val threshold = if (pol >= 0.0) -0.18 else 0.05
+                    if (pLR < threshold * sqrt(energyProd)) -1.0 else 1.0
+                } else {
+                    1.0
+                }
+                pol += sA * (targetSign - pol)
+
+                val inAvgPow = 0.5 * (pL2 + pR2)
+                val alignedPow = 0.25 * (pL2 + pol * pol * pR2 + 2.0 * pol * pLR)
+                val targetGain = if (inAvgPow > 1e-12 && alignedPow > 1e-16) {
+                    sqrt((inAvgPow / alignedPow).coerceIn(1.0, 4.0))
+                } else {
+                    1.0
+                }
+                cGain += gA * (targetGain - cGain)
+
+                val lpMono = 0.5 * (l + pol * r) * cGain
+                if (ms > 0.9995f) {
+                    workAL[i] = lpMono
+                    workAR[i] = lpMono
+                } else {
+                    val mSub = ms.toDouble()
+                    workAL[i] = l + (lpMono - l) * mSub
+                    workAR[i] = r + (lpMono - r) * mSub
+                }
+            }
+        }
+        subCorrL2 = pL2
+        subCorrR2 = pR2
+        subCorrLR = pLR
+        monoSubPolarity = pol
+        monoSubCorrGain = cGain
+    }
+
     private fun resetSubBranch() {
         for (s in subLpRail) s.reset()
         for (s in subHpRail) s.reset()
         sub32Bell.reset()
         sub42Bell.reset()
         sub52Bell.reset()
+        resetMonoSubCorrelation()
         subBoostWasActive = false
         subBoostInBus = false
         lastSubVolDbForLin = Float.NaN
@@ -2106,12 +2216,36 @@ class PlayFiDspProcessor(
         highBandDelay.reset()
     }
 
+    private fun computeEffectiveEqGainLin(eq: EqualizerState): Float {
+        val clampedGain = eq.gainDb.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB)
+        if (!eq.enabled) return dbToLinear(clampedGain)
+        var nonZeroBands = 0
+        val bands = eq.bandsDb
+        for (b in 0 until min(bands.size, EqualizerState.BAND_COUNT)) {
+            if (abs(bands[b]) > 0.05f) nonZeroBands++
+        }
+        val presenceLiftDb = if (nonZeroBands >= 2 || clampedGain > 0.05f) EQ_OVERALL_PRESENCE_LIFT_DB else 0f
+        return dbToLinear(clampedGain + presenceLiftDb)
+    }
+
+    private fun computeSubBaseBoostLin(subVolDb: Float): Float {
+        if (subVolDb <= 0.01f) return 1f
+        val norm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
+        return dbToLinear(norm.pow(0.75f) * SUB_BASE_MAX_BOOST_DB)
+    }
+
+    private fun computeSubBandScale(subVolDb: Float): Float {
+        if (subVolDb <= 0.01f) return 0f
+        val norm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
+        return norm.pow(0.55f)
+    }
+
     private fun refreshSubCoefficients(rampSamples: Int) {
-        val subVolNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
+        val bandScale = computeSubBandScale(smoothSubVolDb)
         // Independent 32 / 42 / 52 Hz bands: zero cross-band scaling (adjusting one never alters the others).
-        val raw32 = (smoothSub32Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-        val raw42 = (smoothSub42Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-        val raw52 = (smoothSub52Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+        val raw32 = (smoothSub32Db * bandScale).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+        val raw42 = (smoothSub42Db * bandScale).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+        val raw52 = (smoothSub52Db * bandScale).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
         val g32 = if (raw32 <= 0.002f) 0f else raw32
         if (abs(g32 - appliedSub32Db) > 0.002f || (g32 == 0f && appliedSub32Db != 0f)) {
             sub32Bell.setBellPrecomputedRamped(sub32G, SUB_32_BELL_Q, g32.toDouble(), rampSamples)
@@ -2174,11 +2308,21 @@ class PlayFiDspProcessor(
         activeEqCount = count
         activeCutEqCount = cutCount
         activeBoostEqCount = boostCount
+        var highBoost = targetConfig.equalizer.enabled && targetConfig.equalizer.gainDb > 0.1f
+        if (!highBoost) {
+            for (b in 2 until EqualizerState.BAND_COUNT) {
+                if (appliedEqDb[b] > 0.1f || smoothEqDb[b] > 0.1f) {
+                    highBoost = true
+                    break
+                }
+            }
+        }
+        hasHighBandEqBoost = highBoost
         if (force || rampSamples <= 0) {
-            val subVolNorm = (smoothSubVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-            val raw32 = (smoothSub32Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-            val raw42 = (smoothSub42Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-            val raw52 = (smoothSub52Db * subVolNorm).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+            val bandScale = computeSubBandScale(smoothSubVolDb)
+            val raw32 = (smoothSub32Db * bandScale).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+            val raw42 = (smoothSub42Db * bandScale).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
+            val raw52 = (smoothSub52Db * bandScale).coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
             val g32 = if (raw32 <= 0.002f) 0f else raw32
             if (force || abs(g32 - appliedSub32Db) > 0.002f || (g32 == 0f && appliedSub32Db != 0f)) {
                 sub32Bell.setBellPrecomputed(sub32G, SUB_32_BELL_Q, g32.toDouble())
@@ -2218,12 +2362,13 @@ class PlayFiDspProcessor(
         private const val FILTER_SETTLE_DB = 0.005f
         private const val LN10_OVER_20 = 0.11512925464970229
         private const val BUTTERWORTH_Q = 0.7071067811865476
+        private const val EQ_OVERALL_PRESENCE_LIFT_DB = 0.70f
         private const val EQ_BAND_Q = 2.0
-        private const val EQ_42HZ_BAND_Q = 5.0
-        private const val EQ_64HZ_BAND_Q = 5.5
+        private const val EQ_42HZ_BAND_Q = 4.95
+        private const val EQ_64HZ_BAND_Q = 5.45
         private val EQ_BAND_QS = doubleArrayOf(
-            EQ_42HZ_BAND_Q, // 42 Hz: isolated low-frequency control, negligible mid-bass skirt
-            EQ_64HZ_BAND_Q, // 64 Hz: isolated from 42 Hz and 80-160 Hz mid-bass
+            EQ_42HZ_BAND_Q, // 42 Hz: accurate, full low-end impact with negligible mid-bass skirt
+            EQ_64HZ_BAND_Q, // 64 Hz: accurate punch isolated from 42 Hz and 80-160 Hz mid-bass
             EQ_BAND_Q,      // 128 Hz
             EQ_BAND_Q,      // 256 Hz
             EQ_BAND_Q,      // 512 Hz
@@ -2246,19 +2391,20 @@ class PlayFiDspProcessor(
         }
 
         // Strictly 32–52 Hz phase-exact LR20 (-120 dB/oct) sub-bass isolation constants
-        private const val SUB_CROSSOVER_HZ = 51.5
-        private const val SUB_BASE_MAX_BOOST_DB = 8.0f
+        private const val SUB_CROSSOVER_HZ = 51.8
+        private const val SUB_BASE_MAX_BOOST_DB = 9.0f
         private const val SUB_32_BELL_HZ = 32.0
-        private const val SUB_32_BELL_Q = 4.20
+        private const val SUB_32_BELL_Q = 4.10
         private const val SUB_42_BELL_HZ = 42.0
-        private const val SUB_42_BELL_Q = 4.60
+        private const val SUB_42_BELL_Q = 4.50
         private const val SUB_52_BELL_HZ = 52.0
-        private const val SUB_52_BELL_Q = 5.80
+        private const val SUB_52_BELL_Q = 5.85
 
         // Split-band anti-pumping limiter crossover & ceilings
         private const val LOW_SPLIT_HZ = 115.0
-        private const val EQ_HEADROOM_CEILING = 0.96f // Full headroom for dry + EQ without artificial clamp
-        private const val SUB_SAFE_CEILING = 0.96f // Strictly below master limiter so Sub never ducks dry song
+        private const val EQ_HEADROOM_CEILING = 0.96f // Full headroom for dry + EQ without master limiter pumping
+        private const val EQ_HIGH_BOOST_CEILING = 0.975f // High-band boost ceiling below master limiter
+        private const val SUB_SAFE_CEILING = 0.95f // Clean margin below master limiter so Sub never ducks dry song
         private const val TREBLE_SHELF_HZ = 5500.0
         private const val MASTER_LIMIT_CEILING = 0.98f
     }
@@ -3426,7 +3572,7 @@ private class LookaheadMinGainTracker(
                 if (heldGain < slowGain) {
                     heldGain += (slowGain - heldGain) * releaseCoef
                 } else {
-                    val next = heldGain * slowReleaseMul
+                    val next = max(heldGain * slowReleaseMul, heldGain + 2e-8f)
                     heldGain = if (next < windowReq) next else windowReq
                 }
             } else {
@@ -3447,7 +3593,7 @@ private class LookaheadMinGainTracker(
         } else if (windowReq < slowGain) {
             slowGain += (windowReq - slowGain) * slowAttackCoef
         } else {
-            val nextSlow = slowGain * slowReleaseMul
+            val nextSlow = max(slowGain * slowReleaseMul, slowGain + 2e-8f)
             slowGain = if (nextSlow < windowReq) nextSlow else windowReq
             if (slowGain > 0.9999f) slowGain = 1f
         }
@@ -3488,9 +3634,9 @@ private class StereoDelayBuffer(
         sampleRate = sampleRate,
         lookaheadSamples = size,
         holdMs = 60f,
-        releaseMs = 220f,
-        slowAttackMs = 80f,
-        slowReleaseDbPerSec = 4.0f,
+        releaseMs = 190f,
+        slowAttackMs = 75f,
+        slowReleaseDbPerSec = 6.0f,
     )
 
     var outL = 0f
@@ -3712,9 +3858,9 @@ private class StereoLookaheadLimiter(
         sampleRate = sampleRate,
         lookaheadSamples = size,
         holdMs = 60f,
-        releaseMs = 220f,
-        slowAttackMs = 80f,
-        slowReleaseDbPerSec = 4.0f,
+        releaseMs = 190f,
+        slowAttackMs = 75f,
+        slowReleaseDbPerSec = 6.0f,
     )
 
     private val holdSamples = (sampleRate * holdMs * 0.001f).toInt().coerceAtLeast(1)

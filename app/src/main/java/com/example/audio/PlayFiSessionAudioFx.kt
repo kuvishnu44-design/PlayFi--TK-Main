@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import java.lang.ref.WeakReference
+import kotlin.math.pow
 
 /**
  * Attaches real-time platform audio DSP effects directly to a MediaPlayer audioSessionId.
@@ -242,9 +243,12 @@ class PlayFiSessionAudioFx {
                 }
                 if (!masterOn) return
 
-                // Input gain (EQ Gain knob)
+                // Input gain (EQ Gain knob + slight multi-band EQ level lift)
                 val gainDb = if (config.equalizer.enabled) {
-                    config.equalizer.gainDb.coerceIn(-20f, 20f)
+                    val baseGain = config.equalizer.gainDb.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB)
+                    val nonZeroBands = config.equalizer.bandsDb.count { kotlin.math.abs(it) > 0.05f }
+                    val lift = if (nonZeroBands >= 2 || baseGain > 0.05f) 0.70f else 0f
+                    (baseGain + lift).coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB)
                 } else {
                     0f
                 }
@@ -282,7 +286,8 @@ class PlayFiSessionAudioFx {
                 val subVolDb = config.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
                 val subActive = config.sub.enabled && subVolDb > 0.01f
                 val subVolNorm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-                val subBaseDb = subVolNorm * 8.0f
+                val subBaseDb = subVolNorm.toDouble().pow(0.75).toFloat() * 9.5f
+                val subBandScale = subVolNorm.toDouble().pow(0.55).toFloat()
                 val trebleActive = config.treble.enabled
                 val sub32Db = config.sub.gain32HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
                 val sub42Db = config.sub.gain42HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
@@ -300,29 +305,31 @@ class PlayFiSessionAudioFx {
                     val subModuleOn = config.sub.enabled
                     postEq.isEnabled = subModuleOn || trebleActive
 
+                    // DynamicsProcessing cutoffFrequency specifies the UPPER edge of each band, so
+                    // geometric midpoints (36.7, 46.7, 57.7 Hz) center 32, 42, and 52 Hz inside their bands.
                     val b0 = postEq.getBand(0).apply {
                         isEnabled = subModuleOn
-                        cutoffFrequency = 36f
+                        cutoffFrequency = 36.7f
                         gain = if (subActive) {
-                            (subBaseDb + sub32Db * subVolNorm).coerceIn(0f, SubState.MAX_GAIN_DB)
+                            (subBaseDb + sub32Db * subBandScale).coerceIn(0f, SubState.MAX_GAIN_DB)
                         } else {
                             0f
                         }
                     }
                     val b1 = postEq.getBand(1).apply {
                         isEnabled = subModuleOn
-                        cutoffFrequency = 46f
+                        cutoffFrequency = 46.7f
                         gain = if (subActive) {
-                            (subBaseDb + sub42Db * subVolNorm).coerceIn(0f, SubState.MAX_GAIN_DB)
+                            (subBaseDb + sub42Db * subBandScale).coerceIn(0f, SubState.MAX_GAIN_DB)
                         } else {
                             0f
                         }
                     }
                     val b2 = postEq.getBand(2).apply {
                         isEnabled = subModuleOn
-                        cutoffFrequency = 52f
+                        cutoffFrequency = 57.7f
                         gain = if (subActive) {
-                            (subBaseDb + sub52Db * subVolNorm).coerceIn(0f, SubState.MAX_GAIN_DB)
+                            (subBaseDb + sub52Db * subBandScale).coerceIn(0f, SubState.MAX_GAIN_DB)
                         } else {
                             0f
                         }
@@ -352,14 +359,14 @@ class PlayFiSessionAudioFx {
                     lastDpPostTrebleDb = trebleDb
                 }
 
-                // Built-in brickwall anti-clipping safety ceiling only (zero slow compressor pumping)
+                // Built-in anti-clipping safety ceiling with smooth release to avoid bass pumping
                 if (!lastDpLimiterConfigured) {
                     val limiter = dp.getLimiterByChannelIndex(0).apply {
                         isEnabled = true
                         threshold = -0.2f
-                        ratio = 20f
-                        attackTime = 1.0f
-                        releaseTime = 60f
+                        ratio = 16f
+                        attackTime = 1.5f
+                        releaseTime = 180f
                         postGain = 0f
                     }
                     dp.setLimiterAllChannelsTo(limiter)
@@ -398,7 +405,8 @@ class PlayFiSessionAudioFx {
             val subVolDb = config.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
             val subActive = config.sub.enabled && subVolDb > 0.01f
             val subVolNorm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-            val subBaseDb = subVolNorm * 8.0f
+            val subBaseDb = subVolNorm.toDouble().pow(0.75).toFloat() * 9.5f
+            val subBandScale = subVolNorm.toDouble().pow(0.55).toFloat()
             val active = masterOn && (config.equalizer.enabled || subActive || config.treble.enabled)
             if (lastEqEnabled != active) {
                 eq.enabled = active
@@ -409,20 +417,24 @@ class PlayFiSessionAudioFx {
             val minMb = range[0].toInt()
             val maxMb = range[1].toInt()
             val numBands = eq.numberOfBands.toInt()
+            val eqLiftDb = if (config.equalizer.enabled &&
+                (config.equalizer.bandsDb.count { kotlin.math.abs(it) > 0.05f } >= 2 || config.equalizer.gainDb > 0.05f)
+            ) 0.70f else 0f
             for (b in 0 until numBands) {
                 val centerHz = eq.getCenterFreq(b.toShort()) / 1000f
                 var db = if (config.equalizer.enabled) {
-                    config.equalizer.gainDb + interpolateEqBandDb(config.equalizer.bandsDb, centerHz)
+                    config.equalizer.gainDb + eqLiftDb + interpolateEqBandDb(config.equalizer.bandsDb, centerHz)
                 } else {
                     0f
                 }
-                if (subActive && centerHz <= 52f) {
+                if (subActive && centerHz <= 80f) {
                     val subDb = when {
-                        centerHz <= 37f -> config.sub.gain32HzDb
-                        centerHz <= 47f -> config.sub.gain42HzDb
+                        centerHz <= 36.7f -> config.sub.gain32HzDb
+                        centerHz <= 46.7f -> config.sub.gain42HzDb
                         else -> config.sub.gain52HzDb
                     }.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
-                    db += (subBaseDb + subDb * subVolNorm).coerceIn(0f, SubState.MAX_GAIN_DB)
+                    val bandRatio = if (centerHz > 58f) 0.65f else 1f
+                    db += ((subBaseDb + subDb * subBandScale) * bandRatio).coerceIn(0f, SubState.MAX_GAIN_DB)
                 }
                 if (config.treble.enabled && centerHz >= 4500f) {
                     db += config.treble.gainDb.coerceIn(TrebleState.MIN_DB, TrebleState.MAX_DB)

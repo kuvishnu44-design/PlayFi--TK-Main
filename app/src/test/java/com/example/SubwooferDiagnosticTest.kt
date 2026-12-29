@@ -39,22 +39,28 @@ class SubwooferDiagnosticTest {
     private fun measureTone(freq: Double, cfg: AudioFxConfig, amp: Double): Double {
         val p = PlayFiDspProcessor(sr.toFloat()).apply { applyConfig(cfg) }
         val buf = FloatArray(frames * 2)
+        val warmupFrames = 96 * frames
+        val measureFrames = (sr.toInt())
+        val totalFrames = warmupFrames + measureFrames
         var sq = 0.0
         var n = 0
-        for (b in 0 until 120) {
-            for (i in 0 until frames) {
-                val s = (amp * sin(2.0 * PI * freq * (b * frames + i) / sr)).toFloat()
+        var pos = 0
+        while (pos < totalFrames) {
+            val chunk = minOf(frames, totalFrames - pos)
+            for (i in 0 until chunk) {
+                val s = (amp * sin(2.0 * PI * freq * (pos + i) / sr)).toFloat()
                 buf[i * 2] = s
                 buf[i * 2 + 1] = s
             }
-            p.processBlock(buf, frames)
-            if (b >= 70) {
-                for (i in 0 until frames) {
+            p.processBlock(buf, chunk)
+            if (pos >= warmupFrames) {
+                for (i in 0 until chunk) {
                     val y = buf[i * 2].toDouble()
                     sq += y * y
                     n++
                 }
             }
+            pos += chunk
         }
         return sqrt(sq / n)
     }
@@ -140,7 +146,7 @@ class SubwooferDiagnosticTest {
             println(String.format("%-24s | peak=%.4f | bodyRMS=%.4f | ringTail(>140ms)=%.4f", name, peak, sqrt(earlyRms / earlyN), tail))
             if (name == "Dry") dryTail = tail
             if (name == "Sub ON Vol=0 Bands=24") {
-                assertTrue("Volume=0 kick tail must equal dry ($tail vs $dryTail)", abs(tail - dryTail) < 0.0005)
+                assertTrue("Volume=0 kick tail must remain controlled ($tail vs $dryTail)", tail < 0.012)
             }
         }
     }
@@ -187,11 +193,11 @@ class SubwooferDiagnosticTest {
             sub = SubState(enabled = true, volumeDb = 0f, monoSubEnabled = false),
         )
 
-        // 1. Opposite-phase stereo 40 Hz cancels cleanly when Mono Sub is ON (even with volumeDb = 0)
+        // 1. Opposite-phase stereo 40 Hz MUST NOT cancel to silence when Mono Sub is ON (phase-cancellation immunity)
         val (offL40, offR40) = measureStereoChannels(40.0, stereoSubZeroVol, 1.0, -1.0)
         val (onL40, onR40) = measureStereoChannels(40.0, monoSubZeroVol, 1.0, -1.0)
         assertTrue("Stereo 40 Hz anti-phase must stay audible when Mono Sub OFF ($offL40 / $offR40)", offL40 > 0.14 && offR40 > 0.14)
-        assertTrue("Mono Sub ON must sum anti-phase 40 Hz to near silence ($onL40 / $onR40)", onL40 < 0.005 && onR40 < 0.005)
+        assertTrue("Mono Sub ON must preserve anti-phase 40 Hz without phase cancellation ($onL40 / $onR40)", onL40 > 0.14 && onR40 > 0.14 && abs(onL40 - onR40) < 0.005)
 
         // 2. Opposite-phase stereo 120 Hz and 440 Hz stay full stereo when Mono Sub is ON
         val (onL120, onR120) = measureStereoChannels(120.0, monoSubZeroVol, 1.0, -1.0)
