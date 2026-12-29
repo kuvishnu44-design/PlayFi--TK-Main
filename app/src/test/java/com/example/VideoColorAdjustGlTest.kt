@@ -388,6 +388,24 @@ class VideoColorAdjustGlTest {
         assertTrue(abs(bRange.start + 100f) < 0.001f)
     }
 
+    @Test
+    fun glRendererDrainPendingFrameOnlyReturnsFalseWithoutSurfaceAndCaptureIsAllowed() {
+        val renderer = PlayFiVideoGlRenderer(
+            requestRenderCallback = {},
+            onSurfaceReady = {},
+            onSurfaceDestroyed = {},
+        )
+        assertFalse(renderer.drainPendingFrameOnly())
+
+        val pkgFlags = android.content.pm.PackageManager.GET_PERMISSIONS
+        val pkgInfo = app.packageManager.getPackageInfo(app.packageName, pkgFlags)
+        val permissions = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        assertFalse(
+            "DETECT_SCREEN_RECORDING permission must be removed",
+            "android.permission.DETECT_SCREEN_RECORDING" in permissions,
+        )
+    }
+
     private fun chromaOf(rgb: FloatArray): Float {
         val mx = max(rgb[0], max(rgb[1], rgb[2]))
         val mn = min(rgb[0], min(rgb[1], rgb[2]))

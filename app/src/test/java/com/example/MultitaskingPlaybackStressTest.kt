@@ -6,10 +6,13 @@ import android.media.AudioManager
 import androidx.test.core.app.ApplicationProvider
 import com.example.audio.AudioFxDestination
 import com.example.audio.BuiltInPresets
+import com.example.audio.EqualizerState
 import com.example.audio.PlayFiDspProcessor
 import com.example.audio.PlayFiStereoPcmRingBuffer
 import com.example.audio.PlayFiUnderrunMonitor
 import com.example.audio.ReverbState
+import com.example.audio.SubState
+import com.example.audio.TrebleState
 import com.example.model.MediaType
 import com.example.model.SampleMediaCatalog
 import com.example.service.PauseReason
@@ -79,16 +82,15 @@ class MultitaskingPlaybackStressTest {
         val frames = 1024 // ~21.33 ms audio block
         val deadlineUs = (frames.toDouble() / sr.toDouble()) * 1_000_000.0
         val dsp = PlayFiDspProcessor(sr.toFloat())
-        val preset = BuiltInPresets.extremeDeepSubReverbPreset
         val baseCfg = BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
         dsp.applyConfig(
             baseCfg.copy(
                 masterEnabled = true,
-                selectedPresetId = preset.id,
-                equalizer = baseCfg.equalizer.copy(enabled = true, gainDb = preset.gainDb, bandsDb = preset.bandsDb),
-                reverb = preset.reverb ?: ReverbState(enabled = true),
-                sub = preset.sub ?: baseCfg.sub,
-                treble = preset.treble ?: baseCfg.treble,
+                selectedPresetId = "custom_heavy_full_chain",
+                equalizer = EqualizerState(enabled = true, gainDb = -16f, bandsDb = listOf(16f, 12f, 5f, 0f, 0f, 0f, 2f, 4f, 6f, 5f)),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 20f, spreadPercent = 96f),
+                sub = SubState(enabled = true, volumeDb = 18f, gain32HzDb = 16f, gain42HzDb = 16f, gain52HzDb = 10f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 5f),
             ),
         )
 
@@ -210,16 +212,15 @@ class MultitaskingPlaybackStressTest {
         val maxPtsGapViolation = AtomicBoolean(false)
 
         val dsp = PlayFiDspProcessor(sr.toFloat())
-        val preset = BuiltInPresets.extremeDeepSubReverbPreset
         val baseCfg = BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
         dsp.applyConfig(
             baseCfg.copy(
                 masterEnabled = true,
-                selectedPresetId = preset.id,
-                equalizer = baseCfg.equalizer.copy(enabled = true, gainDb = preset.gainDb, bandsDb = preset.bandsDb),
-                reverb = preset.reverb ?: ReverbState(enabled = true),
-                sub = preset.sub ?: baseCfg.sub,
-                treble = preset.treble ?: baseCfg.treble,
+                selectedPresetId = "custom_heavy_full_chain",
+                equalizer = EqualizerState(enabled = true, gainDb = -16f, bandsDb = listOf(16f, 12f, 5f, 0f, 0f, 0f, 2f, 4f, 6f, 5f)),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 20f, spreadPercent = 96f),
+                sub = SubState(enabled = true, volumeDb = 18f, gain32HzDb = 16f, gain42HzDb = 16f, gain52HzDb = 10f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 5f),
             ),
         )
 

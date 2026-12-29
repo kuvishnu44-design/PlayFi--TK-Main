@@ -103,7 +103,7 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         val sr = 48_000.0
         val frames = 512
         val speakerPresets = BuiltInPresets.presetsFor(AudioFxDestination.SPEAKER)
-        assertTrue("Expected at least 2 Inbuilt Speaker presets", speakerPresets.size >= 2)
+        assertTrue("Expected at least 1 Inbuilt Speaker preset", speakerPresets.isNotEmpty())
 
         for (preset in speakerPresets) {
             val cfg = AudioFxConfig(
@@ -191,7 +191,7 @@ class InbuiltSpeakerVideoAudioFxFixTest {
     }
 
     @Test
-    fun dspProducesAudibleOutputWhenSwitchingBetweenMonoSpeakerAndMonoSpeakerReverb() {
+    fun dspProducesAudibleOutputWhenSwitchingBetweenFlatAndSpeakerReverb() {
         val sr = 48_000.0
         val frames = 512
         val proc = PlayFiDspProcessor(sr.toFloat()).apply {
@@ -199,31 +199,30 @@ class InbuiltSpeakerVideoAudioFxFixTest {
             applyConfig(BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER))
         }
         val flatRms = runBlocks(proc, frames, 20, 0, sr)
-        println("Start Mono Speaker RMS = $flatRms")
+        println("Start Flat Speaker RMS = $flatRms")
 
-        val msr = BuiltInPresets.monoSpeakerReverbPreset
-        val msrCfg = AudioFxConfig(
+        val speakerReverbCfg = AudioFxConfig(
             masterEnabled = true,
-            selectedPresetId = msr.id,
-            equalizer = EqualizerState(enabled = true, gainDb = msr.gainDb, bandsDb = msr.bandsDb),
-            reverb = msr.reverb ?: ReverbState(),
-            sub = msr.sub ?: SubState(),
-            treble = msr.treble ?: TrebleState(),
-            channel = msr.channel ?: ChannelState(),
-            adjust = msr.adjust ?: AdjustState(),
+            selectedPresetId = "custom_speaker_reverb",
+            equalizer = EqualizerState(enabled = true, gainDb = 2f, bandsDb = listOf(0f, 0f, 2f, 3f, 2f, 1f, 2f, 3f, 4f, 3f)),
+            reverb = ReverbState(enabled = true, algorithmId = 2, volumePercent = 56f, distancePercent = 40f, spreadPercent = 80f),
+            sub = SubState(enabled = false),
+            treble = TrebleState(enabled = false),
+            channel = ChannelState(enabled = true, mode = ChannelMode.MONO),
+            adjust = AdjustState(),
         )
-        proc.applyConfig(msrCfg)
+        proc.applyConfig(speakerReverbCfg)
         val msrRms = runBlocks(proc, frames, 40, 20 * frames, sr)
-        println("After switching to Mono Speaker Reverb RMS = $msrRms")
+        println("After switching to Speaker Reverb RMS = $msrRms")
         assertTrue(msrRms > 0.05)
 
         // Rapid live toggle sweep mimicking user pressing controls during video playback
-        var cur = msrCfg
+        var cur = speakerReverbCfg
         var off = 60 * frames
         val mutations = listOf(
             cur.copy(channel = ChannelState(enabled = true, mode = ChannelMode.STEREO)),
-            cur.copy(reverb = (msr.reverb ?: ReverbState()).copy(enabled = false)),
-            cur.copy(reverb = (msr.reverb ?: ReverbState()).copy(enabled = true, volumePercent = 90f, distancePercent = 90f, spreadPercent = 100f)),
+            cur.copy(reverb = speakerReverbCfg.reverb.copy(enabled = false)),
+            cur.copy(reverb = speakerReverbCfg.reverb.copy(enabled = true, volumePercent = 90f, distancePercent = 90f, spreadPercent = 100f)),
             cur.copy(sub = SubState(enabled = true, volumeDb = 16f, gain32HzDb = 12f, gain42HzDb = 12f, gain52HzDb = 12f)),
             cur.copy(treble = TrebleState(enabled = true, gainDb = 12f)),
             cur.copy(equalizer = cur.equalizer.copy(enabled = true, gainDb = 0f, bandsDb = List(10) { 0f })),
@@ -304,17 +303,11 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.activeAudioFxDestination)
         assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.effectiveAudioFxDestination)
         assertTrue(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
-        // Open AudioFX panel and select Mono Speaker Reverb
+        // Open AudioFX panel and enable live adjustments during video on speaker
         vm.setAudioFxScreenVisible(true)
-        vm.selectPreset(BuiltInPresets.monoSpeakerReverbPreset)
-        assertEquals(BuiltInPresets.MONO_SPEAKER_REVERB_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
-        assertTrue(PlayFiPlaybackController.audioFxConfig.value.reverb.enabled)
-        assertEquals(56f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.01f)
-        assertEquals(ChannelMode.MONO, PlayFiPlaybackController.audioFxConfig.value.channel.mode)
-
-        // Live adjustments during video on speaker
+        vm.toggleReverbEnabled()
         vm.updateEqBand(2, 6f)
         vm.updateEqGain(1.5f)
         vm.updateReverbVolume(72f)
@@ -359,13 +352,13 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         assertEquals(72f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.01f)
         assertEquals(ChannelMode.STEREO, PlayFiPlaybackController.audioFxConfig.value.channel.mode)
 
-        // Switch to another preset then back to Video and select custom preset
-        vm.selectPreset(BuiltInPresets.monoSpeakerPreset)
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        // Switch to Flat then back to Video and select custom preset
+        vm.selectPreset(BuiltInPresets.flatPreset)
+        assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
         vm.openMedia(videoItem)
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
         assertTrue(vm.uiState.value.visiblePresets.any { it.id == savedPreset.id })
 
         vm.selectPreset(savedPreset)
@@ -407,7 +400,7 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         vm.saveCurrentToDestination(AudioFxDestination.SPEAKER)
         val savedSpeaker = vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]!!
         assertTrue(savedSpeaker.masterEnabled)
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, savedSpeaker.selectedPresetId)
+        assertEquals(BuiltInPresets.FLAT_ID, savedSpeaker.selectedPresetId)
         assertTrue(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
     }
 }

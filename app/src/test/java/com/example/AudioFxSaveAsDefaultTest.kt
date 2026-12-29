@@ -166,9 +166,15 @@ class AudioFxSaveAsDefaultTest {
     }
 
     @Test
-    fun savingAudioOnlyBuiltInAsDefaultForVideoPreservesExactValuesSafely() {
+    fun savingAudioOnlyPresetAsDefaultForVideoPreservesExactValuesSafely() {
         val vm = PlayFiViewModel(app)
-        vm.selectPreset(BuiltInPresets.deepSubPreset)
+        vm.updateEqGain(-15f)
+        vm.updateEqBand(0, 15f)
+        vm.toggleSubEnabled()
+        vm.updateSubVolume(14f)
+        vm.saveAudioFxPreset("Audio Only Bass", setOf(AudioFxDestination.AUDIO), saveAsDefault = false)
+        val audioOnlyPreset = vm.uiState.value.customPresets.single { it.name == "Audio Only Bass" }
+        vm.selectPreset(audioOnlyPreset)
 
         vm.saveAudioFxPreset(
             rawName = "",
@@ -182,7 +188,7 @@ class AudioFxSaveAsDefaultTest {
         assertEquals(-15f, videoDefault.equalizer.gainDb, 0.01f)
         assertEquals(15f, videoDefault.equalizer.bandsDb[0], 0.01f)
         assertTrue(videoDefault.sub.enabled)
-        assertEquals(BuiltInPresets.deepSubPreset.sub!!.volumeDb, videoDefault.sub.volumeDb, 0.01f)
+        assertEquals(14f, videoDefault.sub.volumeDb, 0.01f)
     }
 
     @Test

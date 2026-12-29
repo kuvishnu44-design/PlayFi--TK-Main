@@ -134,7 +134,7 @@ class OriginalPlayFi7ReverbRestoreTest {
 
         val repo = AudioFxRepository(context)
         val saved = AudioFxConfig(
-            selectedPresetId = BuiltInPresets.NORMAL_REVERB_ID,
+            selectedPresetId = "custom_reverb_audio",
             reverb = ReverbState(
                 enabled = true,
                 volumePercent = 42f,
@@ -154,7 +154,7 @@ class OriginalPlayFi7ReverbRestoreTest {
 
         // Video destination persists independently
         val videoSaved = AudioFxConfig(
-            selectedPresetId = BuiltInPresets.MOVIE_MINIMAL_REVERB_ID,
+            selectedPresetId = "custom_reverb_video",
             reverb = ReverbState(
                 enabled = true,
                 volumePercent = 18f,
@@ -366,21 +366,19 @@ class OriginalPlayFi7ReverbRestoreTest {
     }
 
     @Test
-    fun existingBuiltInPresetsRemainPreservedUnchanged() {
+    fun flatRemainsSoleBuiltInPreset() {
         val all = BuiltInPresets.list
-        assertEquals(19, all.size)
+        assertEquals(1, all.size)
 
-        val deepSubRev = all.first { it.id == BuiltInPresets.DEEP_SUB_REVERB_ID }
-        assertEquals(-15f, deepSubRev.gainDb, 0.001f)
-        assertEquals(69f, deepSubRev.reverb!!.volumePercent, 0.001f)
-        assertEquals(10f, deepSubRev.reverb!!.distancePercent, 0.001f)
-        assertEquals(96f, deepSubRev.reverb!!.spreadPercent, 0.001f)
-        assertTrue(deepSubRev.reverb!!.enabled)
-
-        val monoSpeaker = all.first { it.id == BuiltInPresets.MONO_SPEAKER_ID }
-        assertTrue(monoSpeaker.speakerOnly)
-        assertFalse(monoSpeaker.reverb!!.enabled)
-        assertEquals(ChannelMode.MONO, monoSpeaker.channel!!.mode)
+        val flat = all.single()
+        assertEquals(BuiltInPresets.FLAT_ID, flat.id)
+        assertEquals(0f, flat.gainDb, 0.001f)
+        assertFalse(flat.reverb!!.enabled)
+        assertFalse(flat.sub!!.enabled)
+        assertFalse(flat.treble!!.enabled)
+        assertTrue(flat.supportsAudio)
+        assertTrue(flat.supportsVideo)
+        assertTrue(flat.supportsSpeaker)
     }
 
     @Test

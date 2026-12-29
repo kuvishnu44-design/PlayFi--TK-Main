@@ -130,9 +130,14 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 playbackSpeed = snap.playbackSpeed,
             )
         }
+        val initControllerEpoch = PlayFiPlaybackController.controllerEpoch
         var lastObservedRoute = initialRoute
         viewModelScope.launch {
             PlayFiPlaybackController.activeOutputRoute.collect { route ->
+                if (PlayFiPlaybackController.controllerEpoch != initControllerEpoch) {
+                    coroutineContext[Job]?.cancel()
+                    return@collect
+                }
                 if (route == lastObservedRoute) return@collect
                 lastObservedRoute = route
                 _uiState.update { it.copy(activeOutputRoute = route) }
@@ -166,6 +171,10 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             PlayFiPlaybackController.state.collect { playback ->
+                if (PlayFiPlaybackController.controllerEpoch != initControllerEpoch) {
+                    coroutineContext[Job]?.cancel()
+                    return@collect
+                }
                 val prevAudioId = _uiState.value.currentAudioId
                 _uiState.update { state ->
                     if (

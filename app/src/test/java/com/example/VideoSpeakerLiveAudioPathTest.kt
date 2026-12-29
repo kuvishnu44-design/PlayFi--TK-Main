@@ -59,7 +59,6 @@ class VideoSpeakerLiveAudioPathTest {
         val configs = mutableListOf<AudioFxConfig>()
         val routes = mutableListOf<AudioOutputRoute>()
         val duckStates = mutableListOf<Boolean>()
-        val screenRecordStates = mutableListOf<Boolean>()
 
         override fun applyConfig(config: AudioFxConfig) {
             configs.add(config)
@@ -75,10 +74,6 @@ class VideoSpeakerLiveAudioPathTest {
 
         override fun setDucking(ducked: Boolean) {
             duckStates.add(ducked)
-        }
-
-        override fun setScreenRecordingMuted(muted: Boolean) {
-            screenRecordStates.add(muted)
         }
     }
 
@@ -129,14 +124,13 @@ class VideoSpeakerLiveAudioPathTest {
         assertEquals(1, sink.configs.size)
         assertEquals(listOf(AudioOutputRoute.INBUILT_SPEAKER), sink.routes)
         assertEquals(listOf(false), sink.duckStates)
-        assertEquals(listOf(false), sink.screenRecordStates)
 
         val vm = createVm()
         shadowOf(Looper.getMainLooper()).idle()
 
-        // Every Inbuilt Speaker preset propagates directly to the live video sink
+        // Built-in Inbuilt Speaker preset (Flat) propagates directly to the live video sink
         val speakerPresets = BuiltInPresets.presetsFor(AudioFxDestination.SPEAKER)
-        assertTrue(speakerPresets.size >= 2)
+        assertTrue(speakerPresets.isNotEmpty())
         for (preset in speakerPresets) {
             vm.selectPreset(preset)
             shadowOf(Looper.getMainLooper()).idle()
@@ -169,13 +163,11 @@ class VideoSpeakerLiveAudioPathTest {
         assertEquals(4.0f, sink.configs.last().treble.gainDb, 0.01f)
         assertEquals(ChannelMode.STEREO, sink.configs.last().channel.mode)
 
-        // Ducking & screen-recording mute forward immediately
+        // Ducking forwards immediately
         PlayFiPlaybackController.setDucking(true)
         assertEquals(true, sink.duckStates.last())
-        PlayFiPlaybackController.setScreenRecordingActive(true)
-        assertEquals(true, sink.screenRecordStates.last())
-        PlayFiPlaybackController.setScreenRecordingActive(false)
-        assertEquals(false, sink.screenRecordStates.last())
+        PlayFiPlaybackController.setDucking(false)
+        assertEquals(false, sink.duckStates.last())
 
         // After unregistering, no further callbacks arrive
         val countAfterUnreg = sink.configs.size
@@ -188,12 +180,13 @@ class VideoSpeakerLiveAudioPathTest {
     @Test
     fun viewModelInit_alwaysSyncsSavedSpeakerConfigEvenWhenAudioConfigMatchesDefault() {
         val repo = AudioFxRepository(app)
-        val baseSpeaker = configFromPreset(BuiltInPresets.monoSpeakerReverbPreset)
+        val baseSpeaker = BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
         val customSpeakerCfg = baseSpeaker.copy(
+            selectedPresetId = "custom",
             equalizer = baseSpeaker.equalizer.copy(
                 bandsDb = List(10) { idx -> if (idx == 0) 6.0f else 0.0f },
             ),
-            sub = baseSpeaker.sub.copy(volumeDb = 4.0f),
+            sub = baseSpeaker.sub.copy(enabled = true, volumeDb = 4.0f),
         )
         // Save default AUDIO config (matches controller default!) and custom SPEAKER config
         repo.saveActiveDestination(AudioFxDestination.AUDIO)
@@ -212,7 +205,7 @@ class VideoSpeakerLiveAudioPathTest {
         shadowOf(Looper.getMainLooper()).idle()
 
         val liveCfg = PlayFiPlaybackController.audioFxConfig.value
-        assertEquals(BuiltInPresets.MONO_SPEAKER_REVERB_ID, liveCfg.selectedPresetId)
+        assertEquals("custom", liveCfg.selectedPresetId)
         assertEquals(6.0f, liveCfg.equalizer.bandsDb[0], 0.01f)
         assertEquals(4.0f, liveCfg.sub.volumeDb, 0.01f)
     }
@@ -254,7 +247,7 @@ class VideoSpeakerLiveAudioPathTest {
             setHeadphonesConnected(false)
         }
 
-        val baseSpeaker = configFromPreset(BuiltInPresets.monoSpeakerReverbPreset)
+        val baseSpeaker = BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
         val configs: List<Pair<String, AudioFxConfig>> =
             BuiltInPresets.presetsFor(AudioFxDestination.SPEAKER).map { it.name to configFromPreset(it) } +
                 listOf(
@@ -313,7 +306,7 @@ class VideoSpeakerLiveAudioPathTest {
         val vm = createVm()
         shadowOf(Looper.getMainLooper()).idle()
 
-        vm.selectPreset(BuiltInPresets.monoSpeakerPreset)
+        vm.selectPreset(BuiltInPresets.flatPreset)
         vm.updateSubVolume(5.0f)
         vm.updateReverbVolume(30f)
         vm.saveCustomPreset("Speaker Switch Guard")

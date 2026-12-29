@@ -50,12 +50,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.AudioFxConfig
 import com.example.audio.AudioOutputRoute
 import com.example.audio.PlayFiPcmAudioPlayer
-import com.example.audio.PlayFiScreenRecordingGuard
 import com.example.audio.PlayFiSeekCoordinator
 import com.example.audio.PlayFiSessionAudioFx
 import com.example.audio.PlayFiVideoAudioSync
 import com.example.audio.SeekBarrierDecision
 import com.example.model.MediaItem
+import com.example.model.SubtitleParser
 import com.example.model.SubtitleTrack
 import com.example.model.VideoColorAdjustState
 import com.example.model.VideoPlaybackError
@@ -469,7 +469,6 @@ private fun SharedRealVideoEngine(
     val initialRouteSeq = remember(realVideoUri) {
         PlayFiPlaybackController.outputRouteChangeSeq.value
     }
-    val isScreenRecordingActive by PlayFiPlaybackController.isScreenRecordingActive.collectAsStateWithLifecycle()
     val initialIsDucked = remember(realVideoUri) {
         PlayFiPlaybackController.state.value.isDucked
     }
@@ -663,9 +662,6 @@ private fun SharedRealVideoEngine(
             SharedPlayerReleaseExecutor.execute { runCatching { failingAudioPlayer.release() } }
         }
         if (runtime.isPlayerPrepared) {
-            runtime.videoSessionFx.setScreenRecordingMuted(
-                PlayFiPlaybackController.isScreenRecordingActive.value,
-            )
             val activeRoute = PlayFiPlaybackController.activeOutputRoute.value
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && activeRoute != AudioOutputRoute.UNKNOWN) {
                 val preferred = PlayFiPlaybackController.preferredOutputDeviceFor(activeRoute)
@@ -866,7 +862,6 @@ private fun SharedRealVideoEngine(
                 startPositionMs = initialStartMs.toInt(),
                 initialSpeed = latestPlaybackSpeed,
                 initialDucked = initialSnap.isDucked,
-                initialScreenRecordingMuted = PlayFiPlaybackController.isScreenRecordingActive.value,
                 startPaused = true,
                 videoSyncMode = true,
                 onNoAudioTrack = {
@@ -933,14 +928,6 @@ private fun SharedRealVideoEngine(
                         runtime.videoSessionFx.setDucking(ducked)
                     }
                 }
-
-                override fun setScreenRecordingMuted(muted: Boolean) {
-                    if (!runtime.usingFallbackSessionFx) {
-                        runtime.videoAudioPlayer?.setScreenRecordingMuted(muted)
-                    } else {
-                        runtime.videoSessionFx.setScreenRecordingMuted(muted)
-                    }
-                }
             }
             runtime.externalAudioSink?.let { PlayFiPlaybackController.unregisterExternalVideoAudioSink(it) }
             runtime.externalAudioSink = sink
@@ -962,11 +949,10 @@ private fun SharedRealVideoEngine(
                     mp.setDataSource(context, parsedUri)
                 }
                 mp.setAudioAttributes(
-                    PlayFiScreenRecordingGuard.applyNoCapturePolicy(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
-                    ).build(),
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
                 )
                 mp.setVolume(0f, 0f)
                 mp.setSurface(surface)
@@ -1280,7 +1266,7 @@ private fun SharedRealVideoEngine(
                     }
                 }
             }
-            if (forceRecovery && !isScreenRecordingActive) {
+            if (forceRecovery) {
                 runtime.videoSessionFx.setTransportScale(1.0f)
             }
         }
@@ -1304,14 +1290,6 @@ private fun SharedRealVideoEngine(
             audioPlayer.setDucking(isAudioDucked)
         } else if (runtime.observedUsingFallbackFx) {
             runtime.videoSessionFx.setDucking(isAudioDucked)
-        }
-    }
-    LaunchedEffect(isScreenRecordingActive, runtime.observedAudioPlayer, runtime.observedUsingFallbackFx) {
-        val audioPlayer = runtime.observedAudioPlayer
-        if (!runtime.observedUsingFallbackFx && audioPlayer != null) {
-            audioPlayer.setScreenRecordingMuted(isScreenRecordingActive)
-        } else if (runtime.observedUsingFallbackFx) {
-            runtime.videoSessionFx.setScreenRecordingMuted(isScreenRecordingActive)
         }
     }
 
@@ -1465,6 +1443,8 @@ private fun SharedRealVideoEngine(
     LaunchedEffect(runtime.observedMediaPlayer, runtime.observedPrepared, isPlaying, realVideoUri) {
         if (!isPlaying || !runtime.observedPrepared) return@LaunchedEffect
         withContext(Dispatchers.Default) {
+            var lastSubtitleTrack: SubtitleTrack? = null
+            var lastSubtitleText: String? = null
             while (runtime.isPlayerPrepared && latestIsPlaying) {
                 val mp = runtime.mediaPlayer ?: break
                 val nowMs = SystemClock.elapsedRealtime()
@@ -1491,10 +1471,19 @@ private fun SharedRealVideoEngine(
                     val curMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(-1L)
                     if (curMs >= 0L) {
                         stageState.livePositionMsRef.set(curMs)
-                        if (latestClosedCaptionsEnabled && stageState.subtitleTrack != null) {
-                            mainHandler.post {
-                                stageState.subtitlePositionMs = curMs
+                        val track = if (latestClosedCaptionsEnabled) stageState.subtitleTrack else null
+                        if (track != null) {
+                            val activeText = SubtitleParser.findActiveText(track.cues, curMs)
+                            if (track !== lastSubtitleTrack || activeText != lastSubtitleText) {
+                                lastSubtitleTrack = track
+                                lastSubtitleText = activeText
+                                mainHandler.post {
+                                    stageState.subtitlePositionMs = curMs
+                                }
                             }
+                        } else {
+                            lastSubtitleTrack = null
+                            lastSubtitleText = null
                         }
                         val audioPlayer = runtime.videoAudioPlayer
                         // If the decoupled PCM audio decoder never started audio output after 2.5s of active
@@ -1504,7 +1493,6 @@ private fun SharedRealVideoEngine(
                             !runtime.usingFallbackSessionFx &&
                             audioPlayer != null &&
                             !audioPlayer.hasStartedAudioOutput &&
-                            !PlayFiPlaybackController.isScreenRecordingActive.value &&
                             (nowMs - runtime.playbackStableSinceWallMs) >= 2_500L
                         ) {
                             mainHandler.post {

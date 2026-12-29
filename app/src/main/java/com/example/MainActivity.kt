@@ -73,7 +73,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.DeviceMediaScanner
 import com.example.audio.AudioFxDestination
-import com.example.audio.PlayFiScreenRecordingGuard
 import com.example.model.MediaItem
 import com.example.model.PlayFiTab
 import com.example.service.PlayFiPlaybackController
@@ -118,7 +117,6 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: PlayFiViewModel by viewModels()
     private var launchedFromNotification by mutableStateOf(false)
-    private var screenRecordingRegistration: PlayFiScreenRecordingGuard.Registration? = null
     private var activeVideoWidthPx: Int = 0
     private var activeVideoHeightPx: Int = 0
     private var activeVideoSourceRect: Rect? = null
@@ -218,10 +216,6 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.onAppForegrounded()
-        screenRecordingRegistration?.unregister()
-        screenRecordingRegistration = PlayFiScreenRecordingGuard.register(this) { isRecording ->
-            PlayFiPlaybackController.setScreenRecordingActive(isRecording)
-        }
     }
 
     override fun onResume() {
@@ -253,8 +247,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        screenRecordingRegistration?.unregister()
-        screenRecordingRegistration = null
         val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
         viewModel.onAppBackgrounded(isInPip = inPip, isConfigChange = isChangingConfigurations)
         super.onStop()
@@ -611,6 +603,7 @@ private fun PlayFiRoot(
     val onTabSelected = remember(viewModel) { { tab: PlayFiTab -> viewModel.selectTab(tab) } }
     val onTogglePlayPause = remember(viewModel) { { viewModel.togglePlayPause() } }
     val onSeekTo = remember(viewModel) { { sec: Int -> viewModel.seekTo(sec) } }
+    val onSeekToMs = remember(viewModel) { { ms: Long -> viewModel.seekToMs(ms) } }
     val onPrevious = remember(viewModel) { { viewModel.previousTrack() } }
     val onNext = remember(viewModel) { { viewModel.nextTrack() } }
     val onToggleShuffle = remember(viewModel) { { viewModel.toggleShuffle() } }
@@ -625,6 +618,62 @@ private fun PlayFiRoot(
     val onAddToQueue = remember(viewModel) { { item: MediaItem -> viewModel.addToQueue(item) } }
     val onShowDetails = remember(viewModel) { { id: String -> viewModel.openDetails(id) } }
     val onShareItem = remember(context) { { item: MediaItem -> shareMediaItem(context, item) } }
+    val onOpenMedia = remember(viewModel) { { item: MediaItem -> viewModel.openMedia(item) } }
+    val onAddToPlaylist = remember(viewModel) { { item: MediaItem -> viewModel.openPlaylistPicker(item) } }
+    val onRequestDelete = remember(viewModel) { { item: MediaItem -> viewModel.requestDeleteMedia(item) } }
+    val onPlayAudioInQueue = remember(viewModel) {
+        { item: MediaItem, queue: List<String> -> viewModel.openMediaWithQueue(item, queue) }
+    }
+    val onRefreshDeviceMedia = remember(viewModel) { { viewModel.refreshDeviceMedia() } }
+    val onOpenHomeFolder = remember(viewModel) {
+        { folderName: String, hasVideos: Boolean ->
+            if (hasVideos) {
+                viewModel.selectVideoLibraryFolder(folderName)
+                viewModel.setVideoLibraryVisible(true)
+            } else {
+                viewModel.selectAudioFolder(folderName)
+                viewModel.selectTab(PlayFiTab.LIBRARY)
+            }
+        }
+    }
+    val onRequestMediaPermission = remember(mediaPermissionLauncher) {
+        { mediaPermissionLauncher.launch(DeviceMediaScanner.requiredMediaPermissions()) }
+    }
+    val onSeeAllVideos = remember(viewModel) { { viewModel.openSeeAllVideos() } }
+    val onSeeAllAudios = remember(viewModel) { { viewModel.openSeeAllAudios() } }
+    val onSeeAllFavorites = remember(viewModel) { { viewModel.openSeeAllFavorites() } }
+    val onSelectVideoFormat = remember(viewModel) { { fmt: String -> viewModel.setVideoFormatFilter(fmt) } }
+    val onOpenVideoLibrary = remember(viewModel) { { viewModel.setVideoLibraryVisible(true) } }
+    val onBackToHome = remember(viewModel) { { viewModel.selectTab(PlayFiTab.HOME) } }
+    val onSelectAudioLibraryTab = remember(viewModel) { { t: com.example.model.AudioLibraryTab -> viewModel.selectAudioLibraryTab(t) } }
+    val onSetAudioLibrarySort = remember(viewModel) { { t: com.example.model.AudioLibraryTab, s: com.example.model.SortOption -> viewModel.setAudioLibrarySort(t, s) } }
+    val onCreateAudioPlaylist = remember(viewModel) { { name: String -> viewModel.createAudioPlaylist(name) } }
+    val onRenameAudioPlaylist = remember(viewModel) { { id: String, name: String -> viewModel.renameAudioPlaylist(id, name) } }
+    val onDeleteAudioPlaylist = remember(viewModel) { { id: String -> viewModel.deleteAudioPlaylist(id) } }
+    val onSelectAudioPlaylist = remember(viewModel) { { id: String? -> viewModel.selectAudioPlaylist(id) } }
+    val onMoveAudioPlaylist = remember(viewModel) { { order: List<String>, from: Int, to: Int -> viewModel.moveAudioPlaylist(order, from, to) } }
+    val onToggleTrackInAudioPlaylist = remember(viewModel) { { pid: String, aid: String -> viewModel.toggleTrackInAudioPlaylist(pid, aid) } }
+    val onMoveTrackInAudioPlaylist = remember(viewModel) { { pid: String, from: Int, to: Int -> viewModel.moveTrackInAudioPlaylist(pid, from, to) } }
+    val onSelectAudioArtist = remember(viewModel) { { artist: String? -> viewModel.selectAudioArtist(artist) } }
+    val onSelectAudioGenre = remember(viewModel) { { genre: String? -> viewModel.selectAudioGenre(genre) } }
+    val onSelectAudioFolder = remember(viewModel) { { folder: String? -> viewModel.selectAudioFolder(folder) } }
+    val onSelectAudioInternalFolder = remember(viewModel) { { folder: String? -> viewModel.selectAudioInternalFolder(folder) } }
+    val onSelectAudioExternalFolder = remember(viewModel) { { folder: String? -> viewModel.selectAudioExternalFolder(folder) } }
+    val onExternalAudioTreeGranted = remember(viewModel) { { uri: Uri, label: String -> viewModel.onExternalAudioTreeGranted(uri, label) } }
+    val onInternalAudioPicked = remember(viewModel) { { uri: Uri -> viewModel.onInternalAudioPicked(uri) } }
+    val onVideoCompleted = remember(viewModel) { { viewModel.onVideoCompleted() } }
+    val onCloseVideoOverlay = remember(viewModel) { { viewModel.closeVideoOverlay() } }
+    val onExpandVideoFromFloating = remember(viewModel) { { viewModel.expandVideoFromFloatingPlayer() } }
+    val onPreviousVideo = remember(viewModel) { { viewModel.previousVideo(forcePrevious = true) } }
+    val onNextVideo = remember(viewModel) { { viewModel.nextVideo() } }
+    val onSkipBy = remember(viewModel) { { delta: Int -> viewModel.skipBy(delta) } }
+    val onSelectVideoSize = remember(viewModel) { { mode: com.example.model.VideoSizeMode -> viewModel.setVideoSizeMode(mode) } }
+    val onSelectPlaybackSpeed = remember(viewModel) { { speed: Float -> viewModel.setPlaybackSpeed(speed) } }
+    val onToggleClosedCaptions = remember(viewModel) { { viewModel.toggleClosedCaptions() } }
+    val onUpdateColorAdjust = remember(viewModel) { { transform: (com.example.model.VideoColorAdjustState) -> com.example.model.VideoColorAdjustState -> viewModel.updateVideoColorAdjust(transform) } }
+    val onResetColorAdjust = remember(viewModel) { { viewModel.resetVideoColorAdjust() } }
+    val onMinimizeToFloating = remember(viewModel) { { viewModel.minimizeVideoToFloatingPlayer() } }
+    val lastReportedVideoSourceRect = remember { Rect() }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -704,36 +753,26 @@ private fun PlayFiRoot(
                                 favorites = state.favorites,
                                 hasMediaPermission = state.hasMediaPermission,
                                 isScanningDeviceMedia = state.isScanningDeviceMedia,
-                                onRequestMediaPermission = {
-                                    mediaPermissionLauncher.launch(DeviceMediaScanner.requiredMediaPermissions())
-                                },
-                                onRefreshDeviceMedia = { viewModel.refreshDeviceMedia() },
-                                onOpenFolder = { folderName, hasVideos ->
-                                    if (hasVideos) {
-                                        viewModel.selectVideoLibraryFolder(folderName)
-                                        viewModel.setVideoLibraryVisible(true)
-                                    } else {
-                                        viewModel.selectAudioFolder(folderName)
-                                        viewModel.selectTab(PlayFiTab.LIBRARY)
-                                    }
-                                },
-                                onMediaClick = { viewModel.openMedia(it) },
+                                onRequestMediaPermission = onRequestMediaPermission,
+                                onRefreshDeviceMedia = onRefreshDeviceMedia,
+                                onOpenFolder = onOpenHomeFolder,
+                                onMediaClick = onOpenMedia,
                                 onToggleFavorite = onToggleFavorite,
                                 onAddToQueue = onAddToQueue,
                                 onShowDetails = onShowDetails,
                                 onShare = onShareItem,
-                                onAddToPlaylist = { viewModel.openPlaylistPicker(it) },
-                                onRequestDelete = { viewModel.requestDeleteMedia(it) },
-                                onSeeAllVideos = { viewModel.openSeeAllVideos() },
-                                onSeeAllAudios = { viewModel.openSeeAllAudios() },
-                                onSeeAllFavorites = { viewModel.openSeeAllFavorites() },
-                                onPlayAudioInQueue = { item, queue -> viewModel.openMediaWithQueue(item, queue) },
+                                onAddToPlaylist = onAddToPlaylist,
+                                onRequestDelete = onRequestDelete,
+                                onSeeAllVideos = onSeeAllVideos,
+                                onSeeAllAudios = onSeeAllAudios,
+                                onSeeAllFavorites = onSeeAllFavorites,
+                                onPlayAudioInQueue = onPlayAudioInQueue,
                             )
 
                             PlayFiTab.AUDIO_PLAYER -> AudioPlayerScreen(
                                 currentAudio = state.currentAudio,
                                 isPlaying = state.isPlaying,
-                                positionSeconds = state.positionSeconds,
+                                positionSeconds = if (isAudioTab && !showFullVideoOverlay) state.positionSeconds else 0,
                                 shuffleEnabled = state.shuffleEnabled,
                                 repeatMode = state.repeatMode,
                                 onTogglePlayPause = onTogglePlayPause,
@@ -754,45 +793,45 @@ private fun PlayFiRoot(
                                 videos = state.allPlayableVideos,
                                 selectedFormat = state.videoFilterFormat,
                                 sortOption = state.sortOption,
-                                onSelectFormat = { viewModel.setVideoFormatFilter(it) },
-                                onOpenSort = { viewModel.setSortDialogVisible(true) },
-                                onOpenVideoLibrary = { viewModel.setVideoLibraryVisible(true) },
-                                onVideoClick = { viewModel.openMedia(it) },
-                                onToggleFavorite = { viewModel.toggleFavorite(it) },
-                                onAddToQueue = { viewModel.addToQueue(it) },
-                                onShowDetails = { viewModel.openDetails(it) },
-                                onShare = { shareMediaItem(context, it) },
-                                onAddToPlaylist = { viewModel.openPlaylistPicker(it) },
-                                onRequestDelete = { viewModel.requestDeleteMedia(it) },
+                                onSelectFormat = onSelectVideoFormat,
+                                onOpenSort = onSortClick,
+                                onOpenVideoLibrary = onOpenVideoLibrary,
+                                onVideoClick = onOpenMedia,
+                                onToggleFavorite = onToggleFavorite,
+                                onAddToQueue = onAddToQueue,
+                                onShowDetails = onShowDetails,
+                                onShare = onShareItem,
+                                onAddToPlaylist = onAddToPlaylist,
+                                onRequestDelete = onRequestDelete,
                             )
 
                             PlayFiTab.LIBRARY -> AudioLibraryScreen(
                                 internalCatalogAudios = state.audios,
                                 libraryState = state.audioLibrary,
-                                onSelectTab = { viewModel.selectAudioLibraryTab(it) },
-                                onSelectSortForTab = { t, s -> viewModel.setAudioLibrarySort(t, s) },
-                                onPlayAudio = { viewModel.openMedia(it) },
-                                onToggleFavorite = { viewModel.toggleFavorite(it) },
-                                onShowDetails = { viewModel.openDetails(it) },
-                                onShare = { shareMediaItem(context, it) },
-                                onCreatePlaylist = { viewModel.createAudioPlaylist(it) },
-                                onRenamePlaylist = { id, name -> viewModel.renameAudioPlaylist(id, name) },
-                                onDeletePlaylist = { viewModel.deleteAudioPlaylist(it) },
-                                onSelectPlaylist = { viewModel.selectAudioPlaylist(it) },
-                                onMovePlaylist = { order, from, to -> viewModel.moveAudioPlaylist(order, from, to) },
-                                onToggleTrackInPlaylist = { pid, aid -> viewModel.toggleTrackInAudioPlaylist(pid, aid) },
-                                onMoveTrackInPlaylist = { pid, from, to -> viewModel.moveTrackInAudioPlaylist(pid, from, to) },
-                                onSelectArtist = { viewModel.selectAudioArtist(it) },
-                                onSelectGenre = { viewModel.selectAudioGenre(it) },
-                                onSelectFolder = { viewModel.selectAudioFolder(it) },
-                                onSelectInternalFolder = { viewModel.selectAudioInternalFolder(it) },
-                                onSelectExternalFolder = { viewModel.selectAudioExternalFolder(it) },
-                                onExternalTreeGranted = { uri, label -> viewModel.onExternalAudioTreeGranted(uri, label) },
-                                onInternalAudioPicked = { uri -> viewModel.onInternalAudioPicked(uri) },
-                                onBackToHome = { viewModel.selectTab(PlayFiTab.HOME) },
-                                onOpenPlaylistPicker = { viewModel.openPlaylistPicker(it) },
-                                onRequestDelete = { viewModel.requestDeleteMedia(it) },
-                                onPlayAudioInQueue = { item, queue -> viewModel.openMediaWithQueue(item, queue) },
+                                onSelectTab = onSelectAudioLibraryTab,
+                                onSelectSortForTab = onSetAudioLibrarySort,
+                                onPlayAudio = onOpenMedia,
+                                onToggleFavorite = onToggleFavorite,
+                                onShowDetails = onShowDetails,
+                                onShare = onShareItem,
+                                onCreatePlaylist = onCreateAudioPlaylist,
+                                onRenamePlaylist = onRenameAudioPlaylist,
+                                onDeletePlaylist = onDeleteAudioPlaylist,
+                                onSelectPlaylist = onSelectAudioPlaylist,
+                                onMovePlaylist = onMoveAudioPlaylist,
+                                onToggleTrackInPlaylist = onToggleTrackInAudioPlaylist,
+                                onMoveTrackInPlaylist = onMoveTrackInAudioPlaylist,
+                                onSelectArtist = onSelectAudioArtist,
+                                onSelectGenre = onSelectAudioGenre,
+                                onSelectFolder = onSelectAudioFolder,
+                                onSelectInternalFolder = onSelectAudioInternalFolder,
+                                onSelectExternalFolder = onSelectAudioExternalFolder,
+                                onExternalTreeGranted = onExternalAudioTreeGranted,
+                                onInternalAudioPicked = onInternalAudioPicked,
+                                onBackToHome = onBackToHome,
+                                onOpenPlaylistPicker = onAddToPlaylist,
+                                onRequestDelete = onRequestDelete,
+                                onPlayAudioInQueue = onPlayAudioInQueue,
                             )
                         }
                     }
@@ -874,6 +913,9 @@ private fun PlayFiRoot(
                     .graphicsLayer { alpha = 0f }
             }
 
+            val hasRealVideoUri = !activeVideo.storageUri.isNullOrBlank()
+            val stableVideoPropSeconds = if (hasRealVideoUri) 0 else state.positionSeconds
+
             Box(
                 modifier = hostModifier.onGloballyPositioned { coords ->
                     if (coords.isAttached &&
@@ -890,7 +932,13 @@ private fun PlayFiRoot(
                             val top = bounds.top.roundToInt().coerceAtLeast(0)
                             val right = bounds.right.roundToInt()
                             val bottom = bounds.bottom.roundToInt()
-                            if (right > left && bottom > top) {
+                            if (right > left && bottom > top &&
+                                (lastReportedVideoSourceRect.left != left ||
+                                    lastReportedVideoSourceRect.top != top ||
+                                    lastReportedVideoSourceRect.right != right ||
+                                    lastReportedVideoSourceRect.bottom != bottom)
+                            ) {
+                                lastReportedVideoSourceRect.set(left, top, right, bottom)
                                 onVideoSourceRectChanged(Rect(left, top, right, bottom))
                             }
                         }
@@ -900,7 +948,7 @@ private fun PlayFiRoot(
                 SharedVideoPlaybackEngine(
                     video = activeVideo,
                     isPlaying = state.isPlaying,
-                    positionSeconds = state.positionSeconds,
+                    positionSeconds = stableVideoPropSeconds,
                     videoSizeMode = state.videoSizeMode,
                     playbackSpeed = state.playbackSpeed,
                     closedCaptionsEnabled = state.closedCaptionsEnabled,
@@ -909,7 +957,7 @@ private fun PlayFiRoot(
                     isInPictureInPicture = state.isInPictureInPicture,
                     displayMode = videoDisplayMode,
                     stageState = videoStageState,
-                    onVideoCompleted = { viewModel.onVideoCompleted() },
+                    onVideoCompleted = onVideoCompleted,
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -930,19 +978,19 @@ private fun PlayFiRoot(
                         positionSeconds = livePositionSec,
                         durationSeconds = liveDurationSec,
                         playbackError = videoStageState.playbackError,
-                        onTogglePlayPause = { viewModel.togglePlayPause() },
+                        onTogglePlayPause = onTogglePlayPause,
                         onSeekToMs = { targetMs ->
                             val clampedMs = targetMs.coerceAtLeast(0L)
                             videoStageState.livePositionMsRef.set(clampedMs)
                             videoStageState.displayedSeconds = (clampedMs / 1000L).toInt()
-                            viewModel.seekToMs(clampedMs)
+                            onSeekToMs(clampedMs)
                         },
                         onUserSeekingChanged = { seeking, sec ->
                             videoStageState.isUserSeeking = seeking
                             videoStageState.sliderSeekSeconds = sec
                         },
-                        onExpand = { viewModel.expandVideoFromFloatingPlayer() },
-                        onClose = { viewModel.closeVideoOverlay() },
+                        onExpand = onExpandVideoFromFloating,
+                        onClose = onCloseVideoOverlay,
                         onDragBy = { dx, dy ->
                             floatingWindowState.moveBy(
                                 dx = dx,
@@ -973,41 +1021,42 @@ private fun PlayFiRoot(
 
         // Layer 3: Full-screen video player controls layered transparently above the live texture
         if (showFullVideoOverlay) {
+            val fullVideoPropSeconds = if (activeVideo.storageUri.isNullOrBlank()) state.positionSeconds else 0
             VideoPlayerScreen(
                 video = activeVideo,
                 playlistVideos = state.allPlayableVideos,
                 isPlaying = state.isPlaying,
-                positionSeconds = state.positionSeconds,
+                positionSeconds = fullVideoPropSeconds,
                 videoSizeMode = state.videoSizeMode,
                 playbackSpeed = state.playbackSpeed,
                 closedCaptionsEnabled = state.closedCaptionsEnabled,
                 colorAdjust = state.videoColorAdjust,
                 audioFxEnabled = state.displayedAudioFxConfig.masterEnabled,
                 isAudioFxOpen = state.isAudioFxScreenVisible,
-                onClose = { viewModel.closeVideoOverlay() },
-                onTogglePlayPause = { viewModel.togglePlayPause() },
-                onPreviousVideo = { viewModel.previousVideo(forcePrevious = true) },
-                onNextVideo = { viewModel.nextVideo() },
-                onSeekTo = { viewModel.seekTo(it) },
-                onSeekToMs = { viewModel.seekToMs(it) },
-                onSkipBy = { viewModel.skipBy(it) },
-                onSelectVideoSize = { viewModel.setVideoSizeMode(it) },
-                onSelectPlaybackSpeed = { viewModel.setPlaybackSpeed(it) },
-                onToggleClosedCaptions = { viewModel.toggleClosedCaptions() },
-                onUpdateColorAdjust = { viewModel.updateVideoColorAdjust(it) },
-                onResetColorAdjust = { viewModel.resetVideoColorAdjust() },
-                onSelectVideo = { viewModel.openMedia(it) },
-                onOpenAudioFx = { viewModel.setAudioFxScreenVisible(true) },
-                onOpenCast = { viewModel.setCastSheetVisible(true) },
-                onOpenSleepTimer = { viewModel.setSleepTimerDialogVisible(true) },
-                onShowDetails = { viewModel.openDetails(it) },
-                onShare = { shareMediaItem(context, it) },
-                onToggleFavorite = { viewModel.toggleFavorite(it) },
-                onAddToPlaylist = { viewModel.openPlaylistPicker(it) },
-                onRequestDelete = { viewModel.requestDeleteMedia(it) },
-                onMinimizeToFloating = { viewModel.minimizeVideoToFloatingPlayer() },
+                onClose = onCloseVideoOverlay,
+                onTogglePlayPause = onTogglePlayPause,
+                onPreviousVideo = onPreviousVideo,
+                onNextVideo = onNextVideo,
+                onSeekTo = onSeekTo,
+                onSeekToMs = onSeekToMs,
+                onSkipBy = onSkipBy,
+                onSelectVideoSize = onSelectVideoSize,
+                onSelectPlaybackSpeed = onSelectPlaybackSpeed,
+                onToggleClosedCaptions = onToggleClosedCaptions,
+                onUpdateColorAdjust = onUpdateColorAdjust,
+                onResetColorAdjust = onResetColorAdjust,
+                onSelectVideo = onOpenMedia,
+                onOpenAudioFx = onAudioFxClick,
+                onOpenCast = onCastClick,
+                onOpenSleepTimer = onSleepTimerClick,
+                onShowDetails = onShowDetails,
+                onShare = onShareItem,
+                onToggleFavorite = onToggleFavorite,
+                onAddToPlaylist = onAddToPlaylist,
+                onRequestDelete = onRequestDelete,
+                onMinimizeToFloating = onMinimizeToFloating,
                 onEnterPip = onEnterPip,
-                onVideoCompleted = { viewModel.onVideoCompleted() },
+                onVideoCompleted = onVideoCompleted,
                 externalStageState = videoStageState,
             )
         }

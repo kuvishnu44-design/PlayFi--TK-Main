@@ -76,17 +76,7 @@ data class VideoColorAdjustState(
 }
 
 enum class EqPreset(val label: String, val bands: List<Float>) {
-    NORMAL("Normal", listOf(14f, 6f, 0f, 1f, 7f)),
-    NORMAL_REVERB("Normal + Reverb", listOf(14f, 6f, 0f, 1f, 7f)),
     FLAT("Flat", listOf(0f, 0f, 0f, 0f, 0f)),
-    FLAT_SUB("Flat + Sub", listOf(0f, 0f, 0f, 0f, 0f)),
-    STANDARD_SUB("Standard + Sub", listOf(14f, 6f, 0f, 1f, 9f)),
-    STANDARD_REVERB_SUB("Standard Sub + Reverb", listOf(14f, 6f, 0f, 1f, 9f)),
-    DEEP_SUB("Deep Sub", listOf(15f, 6f, 0f, 1f, 10f)),
-    DEEP_SUB_REVERB("Deep Sub + Reverb", listOf(15f, 6f, 0f, 1f, 10f)),
-    EXTREME_DEEP_SUB("Extreme Deep Sub", listOf(15f, 6f, 0f, 1f, 10f)),
-    EXTREME_DEEP_SUB_REVERB("Extreme Deep Sub + Reverb", listOf(15f, 6f, 0f, 1f, 10f)),
-    DREAM_NIGHT("Dream Night", listOf(15f, 7f, 1f, 1f, 4f)),
 }
 
 data class MediaItem(

@@ -136,7 +136,7 @@ class AudioFxSavedPresetActionsTest {
 
         assertFalse(vm.renameCustomPreset(target.id, "   "))
         assertFalse(vm.renameCustomPreset(target.id, "deep punch"))
-        assertFalse(vm.renameCustomPreset(target.id, "normal + reverb"))
+        assertFalse(vm.renameCustomPreset(target.id, "flat"))
         assertEquals("Vocal Glow", vm.uiState.value.customPresets[0].name)
 
         // Renaming to the exact same name is a clean no-op

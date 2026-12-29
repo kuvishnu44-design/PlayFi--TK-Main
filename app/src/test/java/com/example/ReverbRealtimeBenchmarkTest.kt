@@ -6,9 +6,12 @@ import com.example.audio.AudioFxDestination
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.ChannelState
+import com.example.audio.EqualizerState
 import com.example.audio.PlayFiDspProcessor
 import com.example.audio.PlayFiSmoothReverbProcessor
 import com.example.audio.ReverbState
+import com.example.audio.SubState
+import com.example.audio.TrebleState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -190,16 +193,15 @@ class ReverbRealtimeBenchmarkTest {
         val deadlineUs = (frames.toDouble() / sr.toDouble()) * 1_000_000.0
 
         val dsp = PlayFiDspProcessor(sr.toFloat())
-        val preset = BuiltInPresets.extremeDeepSubReverbPreset
         val baseCfg = BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO)
         dsp.applyConfig(
             baseCfg.copy(
                 masterEnabled = true,
-                selectedPresetId = preset.id,
-                equalizer = baseCfg.equalizer.copy(enabled = true, gainDb = preset.gainDb, bandsDb = preset.bandsDb),
-                reverb = preset.reverb ?: ReverbState(),
-                sub = preset.sub ?: baseCfg.sub,
-                treble = preset.treble ?: baseCfg.treble,
+                selectedPresetId = "custom_heavy_full_chain",
+                equalizer = EqualizerState(enabled = true, gainDb = -16f, bandsDb = listOf(16f, 12f, 5f, 0f, 0f, 0f, 2f, 4f, 6f, 5f)),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 20f, spreadPercent = 96f),
+                sub = SubState(enabled = true, volumeDb = 18f, gain32HzDb = 16f, gain42HzDb = 16f, gain52HzDb = 10f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 5f),
             ),
         )
 
@@ -328,33 +330,22 @@ class ReverbRealtimeBenchmarkTest {
 
         val buf = FloatArray(frames * 2)
         // Pre-build realistic preset configs (all branches: EQ, Sub, Treble, Reverb ON/OFF)
-        val presetConfigs = presets.mapIndexed { idx, preset ->
+        val presetConfigs = listOf(
+            baseCfg,
             baseCfg.copy(
-                masterEnabled = true,
-                selectedPresetId = preset.id,
-                equalizer = baseCfg.equalizer.copy(enabled = true, gainDb = preset.gainDb, bandsDb = preset.bandsDb),
-                reverb = (preset.reverb ?: ReverbState()).copy(
-                    enabled = (idx % 2 == 0) || (preset.reverb?.enabled == true),
-                    volumePercent = ((idx * 17 + 20) % 101).toFloat(),
-                    distancePercent = ((idx * 23 + 15) % 101).toFloat(),
-                    spreadPercent = ((idx * 31 + 25) % 101).toFloat(),
-                ),
-                sub = preset.sub ?: baseCfg.sub,
-                treble = preset.treble ?: baseCfg.treble,
-            )
-        }
-        // Warm up ALL DSP branches thoroughly (Sub, EQ, Treble, Split Limiter, Reverb, Master Limiter)
-        val warmCfg = BuiltInPresets.extremeDeepSubReverbPreset
-        dsp.applyConfig(
+                selectedPresetId = "custom_reverb",
+                reverb = ReverbState(enabled = true, volumePercent = 65f, distancePercent = 40f, spreadPercent = 85f),
+            ),
             baseCfg.copy(
-                masterEnabled = true,
-                selectedPresetId = warmCfg.id,
-                equalizer = baseCfg.equalizer.copy(enabled = true, gainDb = warmCfg.gainDb, bandsDb = warmCfg.bandsDb),
-                reverb = warmCfg.reverb ?: ReverbState(enabled = true),
-                sub = warmCfg.sub ?: baseCfg.sub,
-                treble = warmCfg.treble ?: baseCfg.treble,
+                selectedPresetId = "custom_sub_reverb",
+                equalizer = EqualizerState(enabled = true, gainDb = -8f, bandsDb = listOf(10f, 7f, 3f, 0f, 0f, 0f, 1f, 3f, 4f, 4f)),
+                reverb = ReverbState(enabled = true, volumePercent = 50f, distancePercent = 30f, spreadPercent = 75f),
+                sub = SubState(enabled = true, volumeDb = 14f, gain32HzDb = 12f, gain42HzDb = 12f, gain52HzDb = 8f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 4f),
             ),
         )
+        // Warm up ALL DSP branches thoroughly (Sub, EQ, Treble, Split Limiter, Reverb, Master Limiter)
+        dsp.applyConfig(presetConfigs.last())
         repeat(200) {
             fillMusicalTestSignal(buf, frames, sr.toDouble(), it.toLong() * frames)
             dsp.processBlock(buf, frames)

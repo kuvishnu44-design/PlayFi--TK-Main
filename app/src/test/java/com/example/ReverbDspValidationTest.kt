@@ -325,7 +325,11 @@ class ReverbDspValidationTest {
         app.getSharedPreferences("playfi_audiofx_store", Context.MODE_PRIVATE).edit().clear().commit()
 
         val vm = PlayFiViewModel(app)
-        vm.selectPreset(BuiltInPresets.normalReverbPreset)
+        vm.toggleReverbEnabled()
+        vm.selectReverbAlgorithm(com.example.audio.PlayFiReverbAlgorithm.CATHEDRAL_AIR.id)
+        vm.updateReverbVolume(72f)
+        vm.updateReverbDistance(35f)
+        vm.updateReverbSpread(79f)
         val initial = vm.uiState.value.audioFxConfig
         assertEquals(AudioFxElement.REVERB, vm.uiState.value.activeAudioFxElement)
         assertTrue(initial.reverb.enabled)
@@ -361,7 +365,13 @@ class ReverbDspValidationTest {
     @Config(qualifiers = "w411dp-h891dp")
     fun audioFxScreenDisplaysReverbTabBeforeSubAndFourIndependentControls() {
         val baseCfg = BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO).copy(
-            reverb = BuiltInPresets.defaultNormalReverbReverb(),
+            reverb = ReverbState(
+                enabled = true,
+                volumePercent = 72f,
+                distancePercent = 35f,
+                spreadPercent = 79f,
+                algorithmId = com.example.audio.PlayFiReverbAlgorithm.CATHEDRAL_AIR.id,
+            ),
         )
         var currentCfg = baseCfg
         var selectedElement = AudioFxElement.REVERB

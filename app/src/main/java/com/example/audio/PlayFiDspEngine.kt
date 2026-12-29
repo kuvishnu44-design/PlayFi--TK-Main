@@ -2277,8 +2277,6 @@ class PlayFiAudioEngine {
     private var paused = false
     @Volatile
     private var targetOutputGain = 1f
-    @Volatile
-    private var screenRecordingMuted = false
     private var smoothOutputGain = 1f
     @Volatile
     private var activeTrack: AudioTrack? = null
@@ -2308,19 +2306,6 @@ class PlayFiAudioEngine {
         val next = if (ducked) 0.25f else 1f
         if (targetOutputGain == next) return
         targetOutputGain = next
-    }
-
-    fun setScreenRecordingMuted(muted: Boolean) {
-        if (screenRecordingMuted == muted) return
-        screenRecordingMuted = muted
-        val track = activeTrack ?: return
-        if (muted) {
-            currentTrackVol = 0f
-            runCatching { track.setVolume(0f) }
-        } else if (running && !paused) {
-            currentTrackVol = 1f
-            runCatching { track.setVolume(1f) }
-        }
     }
 
     fun setPlaying(play: Boolean) {
@@ -2465,11 +2450,10 @@ class PlayFiAudioEngine {
         val track = try {
             val builder = AudioTrack.Builder()
                 .setAudioAttributes(
-                    PlayFiScreenRecordingGuard.applyNoCapturePolicy(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC),
-                    ).build(),
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
                 )
                 .setAudioFormat(
                     AudioFormat.Builder()
@@ -2604,21 +2588,16 @@ class PlayFiAudioEngine {
                     }
                 }
 
-                if (screenRecordingMuted) {
-                    smoothOutputGain = 0f
-                    pcmBlock.fill(0)
-                } else {
-                    val gTarget = targetOutputGain
-                    for (i in 0 until BLOCK_FRAMES) {
-                        smoothOutputGain += (gTarget - smoothOutputGain) * 0.004f
-                        val env = startEnvelope.nextGain()
-                        val gain = smoothOutputGain * env
-                        val base = i * 2
-                        val lOut = (floatBlock[base] * gain).coerceIn(-1f, 1f)
-                        val rOut = (floatBlock[base + 1] * gain).coerceIn(-1f, 1f)
-                        pcmBlock[base] = (lOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
-                        pcmBlock[base + 1] = (rOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
-                    }
+                val gTarget = targetOutputGain
+                for (i in 0 until BLOCK_FRAMES) {
+                    smoothOutputGain += (gTarget - smoothOutputGain) * 0.004f
+                    val env = startEnvelope.nextGain()
+                    val gain = smoothOutputGain * env
+                    val base = i * 2
+                    val lOut = (floatBlock[base] * gain).coerceIn(-1f, 1f)
+                    val rOut = (floatBlock[base + 1] * gain).coerceIn(-1f, 1f)
+                    pcmBlock[base] = (lOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
+                    pcmBlock[base + 1] = (rOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
                 }
 
                 var written = 0

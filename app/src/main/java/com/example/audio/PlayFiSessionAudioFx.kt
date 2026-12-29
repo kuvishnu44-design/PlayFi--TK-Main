@@ -27,7 +27,6 @@ class PlayFiSessionAudioFx {
     private var attachedSessionId: Int = 0
     private var mediaPlayerRef: WeakReference<MediaPlayer>? = null
     private var isDucked: Boolean = false
-    private var screenRecordingMuted: Boolean = false
     private var transportScale: Float = 1.0f
     private var lastConfig: AudioFxConfig = BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO)
     private var lastAppliedFxConfig: AudioFxConfig? = null
@@ -144,12 +143,6 @@ class PlayFiSessionAudioFx {
         applyBalance(lastConfig)
     }
 
-    fun setScreenRecordingMuted(muted: Boolean) {
-        if (screenRecordingMuted == muted) return
-        screenRecordingMuted = muted
-        applyBalance(lastConfig)
-    }
-
     /**
      * Scales MediaPlayer output smoothly during Play/Pause/Start transitions
      * without altering the user's selected volume, balance, or AudioFX configuration.
@@ -215,8 +208,7 @@ class PlayFiSessionAudioFx {
     private fun applyBalance(config: AudioFxConfig) {
         val mp = mediaPlayerRef?.get() ?: return
         val duckMul = if (isDucked) 0.28f else 1.0f
-        val captureMul = if (screenRecordingMuted) 0f else 1.0f
-        val scale = duckMul * captureMul * transportScale
+        val scale = duckMul * transportScale
         val (l, r) = if (config.masterEnabled && config.adjust.enabled) {
             when (config.adjust.position) {
                 AdjustPosition.LEFT -> 1.0f to 0.0f

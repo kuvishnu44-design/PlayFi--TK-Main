@@ -107,7 +107,7 @@ class PlayFiVideoGlTextureView(
         if (usingDirectFallback) {
             applyDirectFallbackTransform()
         } else if (changed) {
-            requestRender()
+            renderThread?.notifyParamsChanged()
         }
     }
 
@@ -247,7 +247,9 @@ class PlayFiVideoGlTextureView(
         private var width = initialWidth.coerceAtLeast(1)
         private var height = initialHeight.coerceAtLeast(1)
         private var sizeDirty = true
+        private var paramsDirty = false
         private var renderDirty = true
+        private var hasPresentedSurface = false
         private var threadPaused = initiallyPaused
         private var threadSuppressed = initiallySuppressed
         private var shouldQuit = false
@@ -265,6 +267,14 @@ class PlayFiVideoGlTextureView(
 
         fun requestRender() {
             synchronized(lock) {
+                renderDirty = true
+                lock.notifyAll()
+            }
+        }
+
+        fun notifyParamsChanged() {
+            synchronized(lock) {
+                paramsDirty = true
                 renderDirty = true
                 lock.notifyAll()
             }
@@ -288,6 +298,7 @@ class PlayFiVideoGlTextureView(
             synchronized(lock) {
                 threadPaused = paused
                 if (!paused) {
+                    paramsDirty = true
                     renderDirty = true
                 }
                 lock.notifyAll()
@@ -298,6 +309,7 @@ class PlayFiVideoGlTextureView(
             synchronized(lock) {
                 threadSuppressed = suppressed
                 if (!suppressed) {
+                    paramsDirty = true
                     renderDirty = true
                 }
                 lock.notifyAll()
@@ -331,11 +343,12 @@ class PlayFiVideoGlTextureView(
 
                 while (true) {
                     var doSize = false
+                    var doParams = false
                     var suppressedNow = false
                     var curW = 1
                     var curH = 1
                     synchronized(lock) {
-                        while (!shouldQuit && (threadPaused || (!renderDirty && !sizeDirty))) {
+                        while (!shouldQuit && (threadPaused || (!renderDirty && !sizeDirty && !paramsDirty))) {
                             try {
                                 lock.wait()
                             } catch (_: InterruptedException) {
@@ -347,23 +360,29 @@ class PlayFiVideoGlTextureView(
                         if (!suppressedNow) {
                             doSize = sizeDirty
                             sizeDirty = false
+                            doParams = paramsDirty
+                            paramsDirty = false
                         }
                         curW = width
                         curH = height
                         renderDirty = false
                     }
 
+                    val latchedNewFrame = renderer.drainPendingFrameOnly()
                     if (suppressedNow) {
                         // Drain SurfaceTexture without GL shader draws or eglSwapBuffers so MediaCodec never stalls
                         // while AudioFxScreen covers the video surface.
-                        renderer.drainPendingFrameOnly()
+                        continue
+                    }
+                    if (!latchedNewFrame && !doSize && !doParams && hasPresentedSurface) {
+                        // Avoid redundant GL draw + blocking eglSwapBuffers vsync stall when frame was already latched.
                         continue
                     }
 
                     if (doSize) {
                         renderer.onSurfaceChangedDirect(curW, curH)
                     }
-                    renderer.onDrawFrame(null)
+                    renderer.drawCurrentFrame()
                     val display = eglDisplay
                     val surface = eglSurface
                     val localEgl = egl
@@ -372,7 +391,9 @@ class PlayFiVideoGlTextureView(
                         surface != EGL10.EGL_NO_SURFACE
                     ) {
                         val swapped = localEgl.eglSwapBuffers(display, surface)
-                        if (!swapped) {
+                        if (swapped) {
+                            hasPresentedSurface = true
+                        } else {
                             val err = localEgl.eglGetError()
                             if (err == EGL11.EGL_CONTEXT_LOST) {
                                 break

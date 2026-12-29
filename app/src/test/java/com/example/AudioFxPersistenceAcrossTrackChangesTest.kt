@@ -111,10 +111,16 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         val vm = createVm()
         vm.setMediaItemsForTesting(allTracks)
 
-        // Select a preset and start Folder A playback
-        vm.selectPreset(BuiltInPresets.deepSubReverbPreset)
+        // Customize + save a preset and start Folder A playback
+        vm.updateEqGain(-15f)
+        vm.updateEqBand(0, 15f)
+        vm.toggleSubEnabled()
+        vm.updateSubVolume(12f)
+        vm.toggleReverbEnabled()
+        vm.updateReverbVolume(69f)
+        vm.saveAudioFxPreset("Deep Sub Reverb Custom", setOf(AudioFxDestination.AUDIO), saveAsDefault = false)
         val expectedCfg = vm.uiState.value.audioFxConfig
-        assertEquals(BuiltInPresets.DEEP_SUB_REVERB_ID, expectedCfg.selectedPresetId)
+        assertEquals(vm.uiState.value.customPresets.single().id, expectedCfg.selectedPresetId)
 
         vm.openMediaWithQueue(folderA[0], folderA.map { it.id })
         assertEquals(expectedCfg, PlayFiPlaybackController.audioFxConfig.value)
@@ -173,14 +179,13 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         vm.setMediaItemsForTesting(tracks)
         vm.openMediaWithQueue(tracks[0], tracks.map { it.id })
 
-        // Start from a built-in preset, then customize EVERY DSP control
-        vm.selectPreset(BuiltInPresets.standardSubPreset)
+        // Start from Flat, then customize EVERY DSP control
+        vm.selectPreset(BuiltInPresets.flatPreset)
         vm.updateEqGain(-4f)
         vm.updateEqBand(0, 11f)
         vm.updateEqBand(1, 3f)
         vm.updateEqBand(2, -2f)
         vm.updateEqBand(9, 8f)
-        vm.toggleSubEnabled() // off
         vm.toggleSubEnabled() // on
         vm.updateSubVolume(14f)
         vm.updateSub32Hz(7f)
@@ -249,7 +254,7 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         PlayFiPlaybackController.setHeadphonesConnectedInternal(connected = false, inbuiltSpeakerActive = true)
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
         // Reconnect headphones -> MUST restore the exact live AUDIO edit, NOT stale Flat from disk
         PlayFiPlaybackController.setHeadphonesConnectedInternal(connected = true, inbuiltSpeakerActive = false)
@@ -265,7 +270,8 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         val vm = createVm()
         vm.setMediaItemsForTesting(videos)
         vm.switchDestination(AudioFxDestination.VIDEO)
-        vm.selectPreset(BuiltInPresets.movieMinimalReverbPreset)
+        vm.toggleReverbEnabled()
+        vm.updateReverbVolume(25f)
         vm.updateEqBand(1, 9f)
         val videoCfg = vm.uiState.value.audioFxConfig
 
@@ -424,7 +430,8 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         vm.setMediaItemsForTesting(tracks + videos)
 
         // Customize & save Audio default
-        vm.selectPreset(BuiltInPresets.deepSubPreset)
+        vm.toggleSubEnabled()
+        vm.updateSubVolume(12f)
         vm.updateEqBand(0, 12f)
         vm.saveAudioFxPreset("Audio Fav", setOf(AudioFxDestination.AUDIO), saveAsDefault = true)
         val audioCfg = vm.uiState.value.audioFxConfig
@@ -432,7 +439,7 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         // Switch to Video, customize & save Video default
         vm.openMedia(videos[0])
         assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.activeAudioFxDestination)
-        vm.selectPreset(BuiltInPresets.moviePreset)
+        vm.toggleTrebleEnabled()
         vm.updateTrebleGain(8f)
         vm.saveAudioFxPreset("Video Fav", setOf(AudioFxDestination.VIDEO), saveAsDefault = true)
         val videoCfg = vm.uiState.value.audioFxConfig

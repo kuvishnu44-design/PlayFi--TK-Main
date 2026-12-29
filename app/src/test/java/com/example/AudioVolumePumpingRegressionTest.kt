@@ -96,12 +96,12 @@ class AudioVolumePumpingRegressionTest {
                 sub = SubState(true, 16f, 16f, 18f, 16f, true),
                 treble = TrebleState(enabled = false),
             ),
-            "Standard+Sub" to BuiltInPresets.standardSubPreset.let { p ->
-                BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO).copy(
-                    equalizer = EqualizerState(true, p.gainDb, p.bandsDb),
-                    reverb = p.reverb!!, sub = p.sub!!, treble = p.treble!!,
-                )
-            },
+            "BoostedEQ+Sub" to BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO).copy(
+                equalizer = EqualizerState(true, -6f, listOf(8f, 6f, 2f, 0f, -1f, 0f, 1f, 3f, 5f, 4f)),
+                reverb = ReverbState(enabled = false),
+                sub = SubState(true, 12f, 10f, 12f, 8f, true),
+                treble = TrebleState(enabled = true, gainDb = 3f),
+            ),
         )
 
         val buf = FloatArray(block * 2)
@@ -454,7 +454,7 @@ class AudioVolumePumpingRegressionTest {
 
         // 5. Combined EQ + Reverb + max Sub: zero clipping, zero non-finite samples, lowBandLimiter untouched
         val comboCfg = base.copy(
-            equalizer = EqualizerState(true, 0f, BuiltInPresets.normalPreset.bandsDb),
+            equalizer = EqualizerState(true, 0f, listOf(3f, 2f, 1f, 0f, -1f, 0f, 1f, 2f, 4f, 3f)),
             reverb = ReverbState(enabled = true, volumePercent = 65f, distancePercent = 40f, spreadPercent = 70f),
             sub = SubState(true, 24f, 24f, 24f, 24f),
         )

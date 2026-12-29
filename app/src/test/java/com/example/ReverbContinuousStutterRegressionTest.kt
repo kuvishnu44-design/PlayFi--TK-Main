@@ -6,6 +6,8 @@ import com.example.audio.AudioFxPreset
 import com.example.audio.BuiltInPresets
 import com.example.audio.PlayFiDspProcessor
 import com.example.audio.ReverbState
+import com.example.audio.SubState
+import com.example.audio.TrebleState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -72,7 +74,15 @@ class ReverbContinuousStutterRegressionTest {
         val totalBlocks = (sr * totalSeconds) / frames
         val deadlineUs = (frames.toDouble() / sr.toDouble()) * 1_000_000.0
 
-        val preset = BuiltInPresets.standardReverbSubPreset
+        val preset = AudioFxPreset(
+            id = "test_std_reverb_sub",
+            name = "Test Std Reverb Sub",
+            gainDb = -6f,
+            bandsDb = listOf(8f, 6f, 2f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+            reverb = ReverbState(enabled = true, volumePercent = 58f, distancePercent = 30f, spreadPercent = 88f),
+            sub = SubState(enabled = true, volumeDb = 10f, gain32HzDb = 8f, gain42HzDb = 10f, gain52HzDb = 6f, monoSubEnabled = true),
+            treble = TrebleState(enabled = true, gainDb = 3f),
+        )
         val dsp = PlayFiDspProcessor(sr.toFloat())
         dsp.applyConfig(configForPreset(preset))
 
@@ -185,10 +195,42 @@ class ReverbContinuousStutterRegressionTest {
         val deadlineUs = (frames.toDouble() / sr.toDouble()) * 1_000_000.0
 
         val presets = listOf(
-            BuiltInPresets.standardReverbSubPreset,
-            BuiltInPresets.normalReverbPreset,
-            BuiltInPresets.deepSubReverbPreset,
-            BuiltInPresets.extremeDeepSubReverbPreset,
+            AudioFxPreset(
+                id = "test_std_reverb_sub",
+                name = "Test Std Reverb Sub",
+                gainDb = -6f,
+                bandsDb = listOf(8f, 6f, 2f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+                reverb = ReverbState(enabled = true, volumePercent = 58f, distancePercent = 30f, spreadPercent = 88f),
+                sub = SubState(enabled = true, volumeDb = 10f, gain32HzDb = 8f, gain42HzDb = 10f, gain52HzDb = 6f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 3f),
+            ),
+            AudioFxPreset(
+                id = "test_normal_reverb",
+                name = "Test Normal Reverb",
+                gainDb = -3f,
+                bandsDb = listOf(2f, 3f, 1f, 0f, -1f, 0f, 2f, 3f, 4f, 3f),
+                reverb = ReverbState(enabled = true, volumePercent = 72f, distancePercent = 35f, spreadPercent = 79f),
+                sub = SubState(enabled = false),
+                treble = TrebleState(enabled = false),
+            ),
+            AudioFxPreset(
+                id = "test_deep_sub_reverb",
+                name = "Test Deep Sub Reverb",
+                gainDb = -15f,
+                bandsDb = listOf(15f, 10f, 4f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 10f, spreadPercent = 96f),
+                sub = SubState(enabled = true, volumeDb = 16f, gain32HzDb = 14f, gain42HzDb = 14f, gain52HzDb = 8f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 4f),
+            ),
+            AudioFxPreset(
+                id = "test_extreme_deep_sub_reverb",
+                name = "Test Extreme Deep Sub Reverb",
+                gainDb = -16f,
+                bandsDb = listOf(16f, 12f, 5f, 0f, 0f, 0f, 2f, 4f, 6f, 5f),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 20f, spreadPercent = 96f),
+                sub = SubState(enabled = true, volumeDb = 18f, gain32HzDb = 16f, gain42HzDb = 16f, gain52HzDb = 10f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 5f),
+            ),
         )
 
         val dsp = PlayFiDspProcessor(sr.toFloat())

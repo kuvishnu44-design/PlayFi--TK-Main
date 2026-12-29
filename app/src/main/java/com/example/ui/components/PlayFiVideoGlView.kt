@@ -17,7 +17,7 @@ import com.example.model.computeVideoScaleLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.max
@@ -238,7 +238,7 @@ internal class PlayFiVideoGlRenderer(
 ) : GLSurfaceView.Renderer {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val frameAvailable = AtomicBoolean(false)
+    private val pendingFrames = AtomicInteger(0)
     private val surfaceLock = Any()
     private val frameThreadLock = Any()
     private var frameThread: HandlerThread? = null
@@ -351,7 +351,7 @@ internal class PlayFiVideoGlRenderer(
         releaseGlObjects(notifyDestroyed = true)
         hasReceivedFrame = false
         notifiedFirstFrame = false
-        frameAvailable.set(false)
+        pendingFrames.set(0)
         Matrix.setIdentityM(texMatrix, 0)
 
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -409,7 +409,7 @@ internal class PlayFiVideoGlRenderer(
         val callbackHandler = ensureFrameHandler()
         val st = SurfaceTexture(oesTextureId).apply {
             setOnFrameAvailableListener({
-                frameAvailable.set(true)
+                pendingFrames.incrementAndGet()
                 requestRenderCallback()
             }, callbackHandler)
         }
@@ -438,24 +438,37 @@ internal class PlayFiVideoGlRenderer(
         GLES20.glViewport(0, 0, viewWidth, viewHeight)
     }
 
-    internal fun drainPendingFrameOnly() {
-        val st = synchronized(surfaceLock) { surfaceTexture } ?: return
-        if (frameAvailable.compareAndSet(true, false)) {
-            runCatching {
+    internal fun drainPendingFrameOnly(): Boolean {
+        val st = synchronized(surfaceLock) { surfaceTexture } ?: return false
+        val count = pendingFrames.getAndSet(0)
+        if (count <= 0) return false
+        var updated = false
+        val steps = count.coerceAtMost(8)
+        for (i in 0 until steps) {
+            val ok = runCatching {
                 st.updateTexImage()
                 st.getTransformMatrix(texMatrix)
-                hasReceivedFrame = true
-                if (!notifiedFirstFrame) {
-                    notifiedFirstFrame = true
-                    mainHandler.post { onFirstFrameRendered() }
-                }
+            }.isSuccess
+            if (ok) {
+                updated = true
             }
         }
+        if (updated) {
+            hasReceivedFrame = true
+            if (!notifiedFirstFrame) {
+                notifiedFirstFrame = true
+                mainHandler.post { onFirstFrameRendered() }
+            }
+        }
+        return updated
     }
 
     override fun onDrawFrame(gl: GL10?) {
         drainPendingFrameOnly()
+        drawCurrentFrame()
+    }
 
+    internal fun drawCurrentFrame() {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         if (!hasReceivedFrame || programId == 0 || oesTextureId == 0) {
             return

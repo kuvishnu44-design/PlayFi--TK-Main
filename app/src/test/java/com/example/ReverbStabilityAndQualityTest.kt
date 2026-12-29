@@ -2,6 +2,7 @@ package com.example
 
 import android.media.MediaPlayer
 import com.example.audio.AudioFxDestination
+import com.example.audio.AudioFxPreset
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.ChannelState
@@ -9,6 +10,8 @@ import com.example.audio.PlayFiDspProcessor
 import com.example.audio.PlayFiSessionAudioFx
 import com.example.audio.PlayFiSmoothReverbProcessor
 import com.example.audio.ReverbState
+import com.example.audio.SubState
+import com.example.audio.TrebleState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,11 +39,46 @@ class ReverbStabilityAndQualityTest {
         val processor = PlayFiDspProcessor(sr)
         val presets = listOf(
             BuiltInPresets.flatPreset,
-            BuiltInPresets.normalReverbPreset,
-            BuiltInPresets.flatSubPreset,
-            BuiltInPresets.standardReverbSubPreset,
-            BuiltInPresets.deepSubPreset,
-            BuiltInPresets.deepSubReverbPreset,
+            AudioFxPreset(
+                id = "test_reverb",
+                name = "Test Reverb",
+                gainDb = -3f,
+                bandsDb = listOf(2f, 3f, 1f, 0f, -1f, 0f, 2f, 3f, 4f, 3f),
+                reverb = ReverbState(enabled = true, volumePercent = 72f, distancePercent = 35f, spreadPercent = 79f),
+            ),
+            AudioFxPreset(
+                id = "test_flat_sub",
+                name = "Test Flat Sub",
+                gainDb = -4f,
+                bandsDb = List(10) { 0f },
+                reverb = ReverbState(enabled = false),
+                sub = SubState(enabled = true, volumeDb = 10f, gain32HzDb = 6f, gain42HzDb = 8f, gain52HzDb = 4f),
+            ),
+            AudioFxPreset(
+                id = "test_std_reverb_sub",
+                name = "Test Std Reverb Sub",
+                gainDb = -6f,
+                bandsDb = listOf(8f, 6f, 2f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+                reverb = ReverbState(enabled = true, volumePercent = 58f, distancePercent = 30f, spreadPercent = 88f),
+                sub = SubState(enabled = true, volumeDb = 10f, gain32HzDb = 8f, gain42HzDb = 10f, gain52HzDb = 6f),
+                treble = TrebleState(enabled = true, gainDb = 3f),
+            ),
+            AudioFxPreset(
+                id = "test_deep_sub",
+                name = "Test Deep Sub",
+                gainDb = -15f,
+                bandsDb = listOf(15f, 10f, 4f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+                reverb = ReverbState(enabled = false),
+                sub = SubState(enabled = true, volumeDb = 16f, gain32HzDb = 14f, gain42HzDb = 14f, gain52HzDb = 8f),
+            ),
+            AudioFxPreset(
+                id = "test_deep_sub_reverb",
+                name = "Test Deep Sub Reverb",
+                gainDb = -15f,
+                bandsDb = listOf(15f, 10f, 4f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 10f, spreadPercent = 96f),
+                sub = SubState(enabled = true, volumeDb = 16f, gain32HzDb = 14f, gain42HzDb = 14f, gain52HzDb = 8f),
+            ),
         )
 
         val buf = FloatArray(frames * 2)
@@ -267,9 +305,30 @@ class ReverbStabilityAndQualityTest {
         val frames = 512
         val processor = PlayFiDspProcessor(sr)
         val presets = listOf(
-            BuiltInPresets.normalReverbPreset,
-            BuiltInPresets.standardReverbSubPreset,
-            BuiltInPresets.deepSubReverbPreset,
+            AudioFxPreset(
+                id = "test_reverb",
+                name = "Test Reverb",
+                gainDb = -3f,
+                bandsDb = listOf(2f, 3f, 1f, 0f, -1f, 0f, 2f, 3f, 4f, 3f),
+                reverb = ReverbState(enabled = true, volumePercent = 72f, distancePercent = 35f, spreadPercent = 79f),
+            ),
+            AudioFxPreset(
+                id = "test_std_reverb_sub",
+                name = "Test Std Reverb Sub",
+                gainDb = -6f,
+                bandsDb = listOf(8f, 6f, 2f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+                reverb = ReverbState(enabled = true, volumePercent = 58f, distancePercent = 30f, spreadPercent = 88f),
+                sub = SubState(enabled = true, volumeDb = 10f, gain32HzDb = 8f, gain42HzDb = 10f, gain52HzDb = 6f),
+                treble = TrebleState(enabled = true, gainDb = 3f),
+            ),
+            AudioFxPreset(
+                id = "test_deep_sub_reverb",
+                name = "Test Deep Sub Reverb",
+                gainDb = -15f,
+                bandsDb = listOf(15f, 10f, 4f, 0f, -1f, 0f, 1f, 3f, 5f, 4f),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 10f, spreadPercent = 96f),
+                sub = SubState(enabled = true, volumeDb = 16f, gain32HzDb = 14f, gain42HzDb = 14f, gain52HzDb = 8f),
+            ),
         )
 
         for (preset in presets) {

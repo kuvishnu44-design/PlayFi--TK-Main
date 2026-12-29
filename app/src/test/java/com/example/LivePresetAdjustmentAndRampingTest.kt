@@ -84,43 +84,43 @@ class LivePresetAdjustmentAndRampingTest {
         )
 
         val sequence = listOf(
-            "MONO_SPEAKER" to AudioFxConfig(
+            "SPEAKER_MONO" to AudioFxConfig(
                 masterEnabled = true,
-                selectedPresetId = BuiltInPresets.MONO_SPEAKER_ID,
-                equalizer = BuiltInPresets.defaultMonoSpeakerEqualizer(),
-                reverb = BuiltInPresets.defaultMonoSpeakerReverb(),
-                sub = BuiltInPresets.defaultMonoSpeakerSub(),
-                treble = BuiltInPresets.defaultMonoSpeakerTreble(),
-                channel = BuiltInPresets.defaultMonoSpeakerChannel(),
+                selectedPresetId = "custom_mono_speaker",
+                equalizer = EqualizerState(enabled = true, gainDb = 2f, bandsDb = listOf(0f, 1f, 3f, 2f, 0f, 0f, 2f, 3f, 4f, 3f)),
+                reverb = ReverbState(enabled = false),
+                sub = SubState(enabled = false),
+                treble = TrebleState(enabled = false),
+                channel = ChannelState(enabled = true, mode = ChannelMode.MONO),
             ),
-            "MONO_SPEAKER_REVERB" to AudioFxConfig(
+            "SPEAKER_REVERB" to AudioFxConfig(
                 masterEnabled = true,
-                selectedPresetId = BuiltInPresets.MONO_SPEAKER_REVERB_ID,
-                equalizer = BuiltInPresets.defaultMonoSpeakerReverbEqualizer(),
-                reverb = BuiltInPresets.defaultMonoSpeakerReverbReverb(),
-                sub = BuiltInPresets.defaultMonoSpeakerSub(),
-                treble = BuiltInPresets.defaultMonoSpeakerTreble(),
-                channel = BuiltInPresets.defaultMonoSpeakerChannel(),
+                selectedPresetId = "custom_mono_reverb",
+                equalizer = EqualizerState(enabled = true, gainDb = 2f, bandsDb = listOf(0f, 1f, 3f, 2f, 0f, 0f, 2f, 3f, 4f, 3f)),
+                reverb = ReverbState(enabled = true, volumePercent = 56f, distancePercent = 40f, spreadPercent = 80f),
+                sub = SubState(enabled = false),
+                treble = TrebleState(enabled = false),
+                channel = ChannelState(enabled = true, mode = ChannelMode.MONO),
             ),
             "CUSTOM_SPEAKER" to customSpeakerCfg,
             "FLAT" to BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO),
-            "NORMAL_REVERB" to AudioFxConfig(
+            "HEAVY_REVERB" to AudioFxConfig(
                 masterEnabled = true,
-                selectedPresetId = BuiltInPresets.NORMAL_REVERB_ID,
-                equalizer = EqualizerState(enabled = true, gainDb = -3f, bandsDb = BuiltInPresets.normalReverbPreset.bandsDb),
-                reverb = BuiltInPresets.normalReverbPreset.reverb!!,
-                sub = BuiltInPresets.normalReverbPreset.sub!!,
-                treble = BuiltInPresets.normalReverbPreset.treble!!,
-                channel = BuiltInPresets.normalReverbPreset.channel!!,
+                selectedPresetId = "custom_heavy_reverb",
+                equalizer = EqualizerState(enabled = true, gainDb = -3f, bandsDb = listOf(2f, 3f, 1f, 0f, -1f, 0f, 2f, 3f, 4f, 3f)),
+                reverb = ReverbState(enabled = true, volumePercent = 72f, distancePercent = 35f, spreadPercent = 79f, algorithmId = PlayFiReverbAlgorithm.CATHEDRAL_AIR.id),
+                sub = SubState(enabled = false),
+                treble = TrebleState(enabled = false),
+                channel = BuiltInPresets.defaultFlatChannel(),
             ),
             "EXTREME_DEEP_SUB_REVERB" to AudioFxConfig(
                 masterEnabled = true,
-                selectedPresetId = BuiltInPresets.EXTREME_DEEP_SUB_REVERB_ID,
-                equalizer = EqualizerState(enabled = true, gainDb = BuiltInPresets.extremeDeepSubReverbPreset.gainDb, bandsDb = BuiltInPresets.extremeDeepSubReverbPreset.bandsDb),
-                reverb = BuiltInPresets.extremeDeepSubReverbPreset.reverb!!,
-                sub = BuiltInPresets.extremeDeepSubReverbPreset.sub!!,
-                treble = BuiltInPresets.extremeDeepSubReverbPreset.treble!!,
-                channel = BuiltInPresets.extremeDeepSubReverbPreset.channel ?: BuiltInPresets.defaultFlatChannel(),
+                selectedPresetId = "custom_extreme_deep_sub_reverb",
+                equalizer = EqualizerState(enabled = true, gainDb = -16f, bandsDb = listOf(16f, 12f, 5f, 0f, 0f, 0f, 2f, 4f, 6f, 5f)),
+                reverb = ReverbState(enabled = true, volumePercent = 69f, distancePercent = 20f, spreadPercent = 96f, algorithmId = PlayFiReverbAlgorithm.CINEMATIC_HORIZON.id),
+                sub = SubState(enabled = true, volumeDb = 18f, gain32HzDb = 16f, gain42HzDb = 16f, gain52HzDb = 10f, monoSubEnabled = true),
+                treble = TrebleState(enabled = true, gainDb = 5f),
+                channel = BuiltInPresets.defaultFlatChannel(),
             ),
         )
 
@@ -168,7 +168,7 @@ class LivePresetAdjustmentAndRampingTest {
         processor.setHeadphonesConnected(false)
 
         var cfg = BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER).copy(
-            reverb = BuiltInPresets.defaultMonoSpeakerReverbReverb(),
+            reverb = ReverbState(enabled = true, volumePercent = 56f, distancePercent = 40f, spreadPercent = 80f),
             sub = SubState(enabled = true, volumeDb = 4f, gain32HzDb = 6f, gain42HzDb = 6f, gain52HzDb = 3f, monoSubEnabled = true),
             treble = TrebleState(enabled = true, gainDb = 3f),
         )

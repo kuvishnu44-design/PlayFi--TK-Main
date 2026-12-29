@@ -43,41 +43,16 @@ class PresetCompatibilityAndOutputRouteTest {
     }
 
     @Test
-    fun builtInPresetsAreStrictlySeparatedByCategoryAndNeverMixSpeakerWithRegular() {
+    fun builtInPresetsContainsOnlyFlatSupportingAllDestinations() {
         val audioIds = BuiltInPresets.presetsFor(AudioFxDestination.AUDIO).map { it.id }.toSet()
         val videoIds = BuiltInPresets.presetsFor(AudioFxDestination.VIDEO).map { it.id }.toSet()
         val speakerIds = BuiltInPresets.presetsFor(AudioFxDestination.SPEAKER).map { it.id }.toSet()
 
-        // Speaker list contains ONLY Inbuilt Speaker presets
-        assertEquals(
-            setOf(BuiltInPresets.MONO_SPEAKER_ID, BuiltInPresets.MONO_SPEAKER_REVERB_ID),
-            speakerIds,
-        )
-        assertTrue(audioIds.intersect(speakerIds).isEmpty())
-        assertTrue(videoIds.intersect(speakerIds).isEmpty())
-
-        // Audio & Video presets appear in both Audio and Video
-        assertEquals(AudioFxPlaybackCategory.AUDIO_AND_VIDEO, BuiltInPresets.normalPreset.playbackCategory)
-        assertEquals(AudioFxPlaybackCategory.AUDIO_AND_VIDEO, BuiltInPresets.flatPreset.playbackCategory)
-        assertTrue(BuiltInPresets.FLAT_ID in audioIds && BuiltInPresets.FLAT_ID in videoIds)
-        assertFalse(BuiltInPresets.FLAT_ID in speakerIds)
-
-        // Audio-only presets appear ONLY in Audio
-        assertEquals(AudioFxPlaybackCategory.AUDIO_ONLY, BuiltInPresets.standardReverbSubPreset.playbackCategory)
-        assertTrue(BuiltInPresets.STANDARD_REVERB_SUB_ID in audioIds)
-        assertFalse(BuiltInPresets.STANDARD_REVERB_SUB_ID in videoIds)
-        assertFalse(BuiltInPresets.STANDARD_REVERB_SUB_ID in speakerIds)
-
-        // Video-only presets appear ONLY in Video
-        assertEquals(AudioFxPlaybackCategory.VIDEO_ONLY, BuiltInPresets.moviePreset.playbackCategory)
-        assertTrue(BuiltInPresets.MOVIE_ID in videoIds)
-        assertFalse(BuiltInPresets.MOVIE_ID in audioIds)
-        assertFalse(BuiltInPresets.MOVIE_ID in speakerIds)
-
-        // Repository rejects regular preset stored under SPEAKER and speaker preset under AUDIO/VIDEO
-        val repo = AudioFxRepository(app)
-        repo.saveConfig(AudioFxDestination.SPEAKER, BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO))
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, repo.loadConfig(AudioFxDestination.SPEAKER).selectedPresetId)
+        assertEquals(listOf(BuiltInPresets.flatPreset), BuiltInPresets.list)
+        assertEquals(AudioFxPlaybackCategory.ALL_DESTINATIONS, BuiltInPresets.flatPreset.playbackCategory)
+        assertEquals(setOf(BuiltInPresets.FLAT_ID), audioIds)
+        assertEquals(setOf(BuiltInPresets.FLAT_ID), videoIds)
+        assertEquals(setOf(BuiltInPresets.FLAT_ID), speakerIds)
     }
 
     @Test
@@ -86,59 +61,76 @@ class PresetCompatibilityAndOutputRouteTest {
         val audioItem = SampleMediaCatalog.items.first { it.id == "aud_ocean_breeze" }
         val videoItem = SampleMediaCatalog.items.first { it.id == "vid_alpine_village" }
 
-        // 1. Wired / USB active: regular Audio preset allowed, Speaker preset rejected
+        // Seed destination-specific custom presets
+        vm.updateEqGain(-3f)
+        vm.saveAudioFxPreset("Custom Audio", setOf(AudioFxDestination.AUDIO), saveAsDefault = false)
+        vm.switchDestination(AudioFxDestination.VIDEO)
+        vm.updateEqGain(2f)
+        vm.saveAudioFxPreset("Custom Video", setOf(AudioFxDestination.VIDEO), saveAsDefault = false)
+        vm.saveAudioFxPreset("Custom Video Alt", setOf(AudioFxDestination.VIDEO), saveAsDefault = false)
+        vm.switchDestination(AudioFxDestination.SPEAKER)
+        vm.updateEqGain(-1f)
+        vm.saveAudioFxPreset("Custom Speaker", setOf(AudioFxDestination.SPEAKER), saveAsDefault = false)
+
+        val byName = vm.uiState.value.customPresets.associateBy { it.name }
+        val audioPreset = byName["Custom Audio"]!!
+        val videoPreset = byName["Custom Video"]!!
+        val videoAltPreset = byName["Custom Video Alt"]!!
+        val speakerPreset = byName["Custom Speaker"]!!
+
+        // 1. Wired / USB active: regular Audio preset allowed, Speaker-only preset rejected
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.WIRED_OR_USB)
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(AudioOutputRoute.WIRED_OR_USB, vm.uiState.value.activeOutputRoute)
 
         vm.openMedia(audioItem)
-        vm.selectPreset(BuiltInPresets.standardReverbSubPreset)
-        assertEquals(BuiltInPresets.STANDARD_REVERB_SUB_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
+        vm.selectPreset(audioPreset)
+        assertEquals(audioPreset.id, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
 
-        // Attempt to apply Inbuilt Speaker preset on wired/USB -> rejected without overwriting
-        vm.selectPreset(BuiltInPresets.monoSpeakerPreset)
-        assertEquals(BuiltInPresets.STANDARD_REVERB_SUB_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
-        assertEquals("\"Mono Speaker\" is for inbuilt speaker only", vm.uiState.value.statusMessage)
+        // Attempt to apply Inbuilt Speaker-only preset on wired/USB -> rejected without overwriting
+        vm.selectPreset(speakerPreset)
+        assertEquals(audioPreset.id, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
+        assertEquals("\"Custom Speaker\" is for inbuilt speaker only", vm.uiState.value.statusMessage)
 
-        // 2. Switch to Video on wired/USB -> select Movie (Video-only)
+        // 2. Switch to Video on wired/USB -> select Custom Video
         vm.openMedia(videoItem)
-        vm.selectPreset(BuiltInPresets.moviePreset)
-        assertEquals(BuiltInPresets.MOVIE_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.MOVIE_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        vm.selectPreset(videoPreset)
+        assertEquals(videoPreset.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals(videoPreset.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
         // Unplug during Video playback -> live DSP switches to Speaker config WITHOUT overwriting saved Video config
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.INBUILT_SPEAKER)
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
-        assertEquals(BuiltInPresets.MOVIE_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals(speakerPreset.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(videoPreset.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
 
-        // Attempt to apply regular Video preset while built-in speaker is active -> rejected
-        vm.selectPreset(BuiltInPresets.movieMinimalReverbPreset)
-        assertEquals(BuiltInPresets.MOVIE_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
-        assertEquals("\"Movie Reverb\" requires wired headphones or USB audio", vm.uiState.value.statusMessage)
+        // Attempt to apply wired/USB Video-only preset while built-in speaker is active -> rejected
+        vm.selectPreset(videoAltPreset)
+        assertEquals(videoPreset.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals("\"Custom Video Alt\" requires wired headphones or USB audio", vm.uiState.value.statusMessage)
 
         // Switch to external audio (e.g. Bluetooth/HDMI) -> live DSP bypassed, saved configs preserved
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.OTHER_EXTERNAL)
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
-        assertEquals(BuiltInPresets.STANDARD_REVERB_SUB_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
-        assertEquals(BuiltInPresets.MOVIE_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals(audioPreset.id, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO]?.selectedPresetId)
+        assertEquals(videoPreset.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
 
         // Reconnect wired/USB -> exact saved Video config immediately restored to DSP
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.WIRED_OR_USB)
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
-        assertEquals(BuiltInPresets.MOVIE_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(videoPreset.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
         // Return to Audio -> exact saved Audio config immediately restored
         vm.closeVideoOverlay()
-        assertEquals(BuiltInPresets.STANDARD_REVERB_SUB_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(audioPreset.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
-        // Switch Audio output to built-in speaker -> switches to Speaker destination & Mono Speaker
+        // Switch Audio output to built-in speaker -> switches to Speaker destination
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.INBUILT_SPEAKER)
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(BuiltInPresets.MONO_SPEAKER_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(speakerPreset.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
     }
 
     @Test
@@ -219,14 +211,14 @@ class PresetCompatibilityAndOutputRouteTest {
         restarted.selectPreset(byName["Combo V"]!!)
         assertEquals(byName["Combo V"]!!.id, restarted.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
 
-        // Verify Video + Inbuilt Speaker route shows VS, AVS, S (not A, V, AV, AS)
+        // Verify Video + Inbuilt Speaker route shows VS, AVS, S (not A, V, AV, AS) plus Flat
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.INBUILT_SPEAKER)
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(
             setOf("Combo VS", "Combo AVS", "Combo S"),
             restarted.uiState.value.visiblePresets.filter { it.isCustom }.map { it.name }.toSet(),
         )
-        assertTrue(restarted.uiState.value.visiblePresets.any { it.id == BuiltInPresets.MONO_SPEAKER_ID })
+        assertTrue(restarted.uiState.value.visiblePresets.any { it.id == BuiltInPresets.FLAT_ID })
 
         // Applying Video & Inbuilt Speaker preset during Video on built-in speaker updates live Speaker DSP
         // WITHOUT overwriting the saved wired/USB Video config.
