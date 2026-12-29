@@ -372,12 +372,19 @@ class VideoPlaybackAndSpeakerRoutingFixTest {
         assertEquals(6f, PlayFiPlaybackController.audioFxConfig.value.equalizer.bandsDb[1], 0.001f)
         assertEquals(55f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.001f)
 
-        // Reconnect earphones -> saved wired video config is preserved cleanly
+        // Reconnect earphones -> active unified video AudioFX stays seamlessly engaged
         shadowAudioManager.setOutputDevices(listOf(speaker, wired))
         PlayFiPlaybackController.refreshHeadphonesConnected()
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(AudioOutputRoute.WIRED_OR_USB, PlayFiPlaybackController.activeOutputRoute.value)
-        assertEquals(5f, PlayFiPlaybackController.audioFxConfig.value.equalizer.bandsDb[3], 0.001f)
-        assertEquals(45f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.001f)
+        assertEquals(6f, PlayFiPlaybackController.audioFxConfig.value.equalizer.bandsDb[1], 0.001f)
+        assertEquals(55f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.001f)
+
+        // Switching to OTHER_EXTERNAL (Bluetooth/HDMI) keeps AudioFX active without bypassing
+        PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.OTHER_EXTERNAL)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
+        assertEquals(6f, PlayFiPlaybackController.audioFxConfig.value.equalizer.bandsDb[1], 0.001f)
+        assertEquals(55f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.001f)
     }
 }

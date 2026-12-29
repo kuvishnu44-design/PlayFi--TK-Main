@@ -169,8 +169,7 @@ class AudioFxSavedPresetActionsTest {
         vm.updateSubVolume(14f)
         vm.updateEqBand(1, 5f)
 
-        // Save with custom preset name to both AUDIO and VIDEO only (leaving SPEAKER independent)
-        val speakerBefore = AudioFxRepository(app).loadConfig(com.example.audio.AudioFxDestination.SPEAKER)
+        // Save with custom preset name -> persists uniformly across AUDIO, VIDEO, and SPEAKER
         vm.saveAudioFxPreset(
             rawName = "Cinema Mix",
             destinations = setOf(
@@ -189,7 +188,8 @@ class AudioFxSavedPresetActionsTest {
         assertTrue(savedVideo.sub.enabled)
         assertEquals(14f, savedVideo.sub.volumeDb, 0.01f)
         assertEquals(5f, savedVideo.equalizer.bandsDb[1], 0.01f)
-        assertEquals(speakerBefore, savedSpeaker)
+        assertTrue(savedSpeaker.sub.enabled)
+        assertEquals(14f, savedSpeaker.sub.volumeDb, 0.01f)
         assertEquals(1, vm.uiState.value.customPresets.size)
         assertEquals("Cinema Mix", vm.uiState.value.customPresets[0].name)
 

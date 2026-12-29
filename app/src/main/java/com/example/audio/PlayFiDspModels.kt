@@ -174,82 +174,19 @@ data class AudioFxPreset(
             }
         }
 
-    fun isCompatibleWithDestination(destination: AudioFxDestination): Boolean =
-        destination in compatibleDestinations
+    fun isCompatibleWithDestination(destination: AudioFxDestination): Boolean = true
 
     fun isCompatibleWith(
         destination: AudioFxDestination,
         outputRoute: AudioOutputRoute,
         isVideoPlayback: Boolean = destination == AudioFxDestination.VIDEO,
-    ): Boolean {
-        val dests = compatibleDestinations
-        val hasA = AudioFxDestination.AUDIO in dests
-        val hasV = AudioFxDestination.VIDEO in dests
-        val hasS = AudioFxDestination.SPEAKER in dests
-        return when (outputRoute) {
-            AudioOutputRoute.UNKNOWN -> destination in dests
-            AudioOutputRoute.OTHER_EXTERNAL -> false
-            AudioOutputRoute.WIRED_OR_USB -> when (destination) {
-                AudioFxDestination.AUDIO -> hasA
-                AudioFxDestination.VIDEO -> hasV
-                AudioFxDestination.SPEAKER -> false
-            }
-            AudioOutputRoute.INBUILT_SPEAKER -> {
-                if (!hasS) return false
-                when (destination) {
-                    AudioFxDestination.SPEAKER -> {
-                        if (isSpeakerPreset) true
-                        else if (isVideoPlayback) hasV
-                        else hasA
-                    }
-                    AudioFxDestination.AUDIO -> isSpeakerPreset || hasA
-                    AudioFxDestination.VIDEO -> isSpeakerPreset || hasV
-                }
-            }
-        }
-    }
+    ): Boolean = true
 
     fun incompatibilityReason(
         destination: AudioFxDestination,
         outputRoute: AudioOutputRoute,
         isVideoPlayback: Boolean = destination == AudioFxDestination.VIDEO,
-    ): String? {
-        if (isCompatibleWith(destination, outputRoute, isVideoPlayback)) return null
-        return when (outputRoute) {
-            AudioOutputRoute.UNKNOWN -> when (playbackCategory) {
-                AudioFxPlaybackCategory.AUDIO_ONLY -> "\"$name\" is for audio playback only"
-                AudioFxPlaybackCategory.VIDEO_ONLY -> "\"$name\" is for video playback only"
-                AudioFxPlaybackCategory.INBUILT_SPEAKER -> "\"$name\" is for inbuilt speaker only"
-                AudioFxPlaybackCategory.AUDIO_AND_SPEAKER -> "\"$name\" is for audio playback and inbuilt speaker only"
-                AudioFxPlaybackCategory.VIDEO_AND_SPEAKER -> "\"$name\" is for video playback and inbuilt speaker only"
-                AudioFxPlaybackCategory.AUDIO_AND_VIDEO ->
-                    "\"$name\" cannot be applied to the inbuilt speaker"
-                AudioFxPlaybackCategory.ALL_DESTINATIONS -> null
-            }
-            AudioOutputRoute.WIRED_OR_USB -> when {
-                isSpeakerPreset -> "\"$name\" is for inbuilt speaker only"
-                destination == AudioFxDestination.AUDIO && AudioFxDestination.AUDIO !in compatibleDestinations ->
-                    "\"$name\" is for video playback only"
-                destination == AudioFxDestination.VIDEO && AudioFxDestination.VIDEO !in compatibleDestinations ->
-                    "\"$name\" is for audio playback only"
-                else -> "\"$name\" is not compatible with wired headphones or USB audio"
-            }
-            AudioOutputRoute.INBUILT_SPEAKER -> when {
-                AudioFxDestination.SPEAKER !in compatibleDestinations ->
-                    "\"$name\" requires wired headphones or USB audio"
-                isVideoPlayback && AudioFxDestination.VIDEO !in compatibleDestinations ->
-                    "\"$name\" is for audio playback and inbuilt speaker only"
-                !isVideoPlayback && AudioFxDestination.AUDIO !in compatibleDestinations ->
-                    "\"$name\" is for video playback and inbuilt speaker only"
-                else -> "\"$name\" is not compatible with the inbuilt speaker"
-            }
-            AudioOutputRoute.OTHER_EXTERNAL -> if (isSpeakerPreset) {
-                "\"$name\" is for inbuilt speaker only"
-            } else {
-                "\"$name\" requires wired headphones or USB audio"
-            }
-        }
-    }
+    ): String? = null
 }
 
 /**
@@ -438,8 +375,7 @@ object BuiltInPresets {
 
     val list: List<AudioFxPreset> = listOf(flatPreset)
 
-    fun presetsFor(destination: AudioFxDestination): List<AudioFxPreset> =
-        list.filter { it.isCompatibleWithDestination(destination) }
+    fun presetsFor(destination: AudioFxDestination): List<AudioFxPreset> = list
 
     fun bypassConfig(): AudioFxConfig = AudioFxConfig(
         masterEnabled = false,

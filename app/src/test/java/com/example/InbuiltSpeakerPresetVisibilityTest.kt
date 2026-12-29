@@ -109,89 +109,57 @@ class InbuiltSpeakerPresetVisibilityTest {
 
         val videoVisible = vm.uiState.value.visiblePresets
         val videoVisibleIds = videoVisible.map { it.id }.toSet()
-        assertEquals(
-            setOf(
-                BuiltInPresets.FLAT_ID,
-                byName["SpeakerTest VS"]!!.id,
-                byName["SpeakerTest AVS"]!!.id,
-                byName["SpeakerTest S"]!!.id,
-            ),
-            videoVisibleIds,
-        )
-        // Wired/USB-only and Audio+Speaker-only presets must not appear in Video AudioFX on speaker.
-        assertFalse(byName["SpeakerTest A"]!!.id in videoVisibleIds)
-        assertFalse(byName["SpeakerTest V"]!!.id in videoVisibleIds)
-        assertFalse(byName["SpeakerTest AV"]!!.id in videoVisibleIds)
-        assertFalse(byName["SpeakerTest AS"]!!.id in videoVisibleIds)
+        val allExpectedIds = setOf(BuiltInPresets.FLAT_ID) + byName.values.map { it.id }.toSet()
+        assertEquals(allExpectedIds, videoVisibleIds)
 
-        // Displayed config in Video AudioFX reflects live SPEAKER config, not stale wired/USB VIDEO config.
+        // Displayed config in Video AudioFX matches live unified DSP config.
         assertEquals(
             PlayFiPlaybackController.audioFxConfig.value.selectedPresetId,
             vm.uiState.value.displayedAudioFxConfig.selectedPresetId,
         )
 
-        // Selecting Video & Inbuilt Speaker custom preset during Video-on-speaker updates live DSP & displayed config
-        // while keeping wired/USB VIDEO config intact.
+        // Selecting any custom preset during Video-on-speaker updates live DSP & displayed config universally.
         vm.selectPreset(byName["SpeakerTest VS"]!!)
         assertEquals(byName["SpeakerTest VS"]!!.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
         assertEquals(byName["SpeakerTest VS"]!!.id, vm.uiState.value.displayedAudioFxConfig.selectedPresetId)
-        assertEquals(byName["SpeakerTest V"]!!.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals(byName["SpeakerTest VS"]!!.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
 
-        // Editing EQ slider in Video AudioFX on speaker edits SPEAKER without clobbering wired/USB VIDEO.
+        // Editing EQ slider in Video AudioFX on speaker updates live DSP universally.
         vm.updateEqGain(-5f)
         assertEquals(-5f, vm.uiState.value.displayedAudioFxConfig.equalizer.gainDb, 0.001f)
         assertEquals(-5f, PlayFiPlaybackController.audioFxConfig.value.equalizer.gainDb, 0.001f)
-        assertEquals(byName["SpeakerTest V"]!!.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals(-5f, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.equalizer?.gainDb ?: 0f, 0.001f)
 
-        // Selecting AVS custom preset applies to SPEAKER and live DSP.
+        // Selecting AVS custom preset applies universally to live DSP.
         vm.selectPreset(byName["SpeakerTest AVS"]!!)
         assertEquals(byName["SpeakerTest AVS"]!!.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
         assertEquals(byName["SpeakerTest AVS"]!!.id, vm.uiState.value.displayedAudioFxConfig.selectedPresetId)
-        assertEquals(byName["SpeakerTest V"]!!.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals(byName["SpeakerTest AVS"]!!.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
 
-        // Resetting Video AudioFX on speaker resets SPEAKER without wiping wired/USB VIDEO.
+        // Resetting Video AudioFX on speaker resets unified config to Flat.
         vm.resetActiveAudioFx()
         assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
-        assertEquals(byName["SpeakerTest V"]!!.id, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
+        assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.selectedPresetId)
 
-        // Close video overlay -> Audio Player AudioFX on built-in speaker.
+        // Close video overlay -> Audio Player AudioFX on built-in speaker shows all presets universally.
         vm.closeVideoOverlay()
         vm.setAudioFxScreenVisible(true)
-        assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.activeAudioFxDestination)
-        val audioVisibleIds = vm.uiState.value.visiblePresets.map { it.id }.toSet()
-        assertEquals(
-            setOf(
-                BuiltInPresets.FLAT_ID,
-                byName["SpeakerTest AS"]!!.id,
-                byName["SpeakerTest AVS"]!!.id,
-                byName["SpeakerTest S"]!!.id,
-            ),
-            audioVisibleIds,
-        )
-        assertFalse(byName["SpeakerTest VS"]!!.id in audioVisibleIds)
-        assertFalse(byName["SpeakerTest A"]!!.id in audioVisibleIds)
-        assertFalse(byName["SpeakerTest V"]!!.id in audioVisibleIds)
-        assertFalse(byName["SpeakerTest AV"]!!.id in audioVisibleIds)
+        assertEquals(allExpectedIds, vm.uiState.value.visiblePresets.map { it.id }.toSet())
 
-        // Opening AudioFX from Videos tab (no video overlay playing) on built-in speaker
-        // still shows all Video-compatible Inbuilt Speaker presets and live Speaker config.
+        // Opening AudioFX from Videos tab (no video overlay playing) on built-in speaker shows all presets.
         vm.setAudioFxScreenVisible(false)
         vm.selectTab(PlayFiTab.VIDEOS)
         vm.setAudioFxScreenVisible(true)
         assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(videoVisibleIds, vm.uiState.value.visiblePresets.map { it.id }.toSet())
+        assertEquals(allExpectedIds, vm.uiState.value.visiblePresets.map { it.id }.toSet())
         assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
         assertEquals(BuiltInPresets.FLAT_ID, vm.uiState.value.displayedAudioFxConfig.selectedPresetId)
 
-        // Reconnect wired/USB while browsing Video AudioFX from Videos tab -> live DSP restores saved VIDEO preset
-        // and visiblePresets refreshes automatically to wired/USB Video presets.
+        // Reconnect wired/USB -> keeps active unified config and all presets remain visible.
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.WIRED_OR_USB)
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(byName["SpeakerTest V"]!!.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
-        assertEquals(byName["SpeakerTest V"]!!.id, vm.uiState.value.displayedAudioFxConfig.selectedPresetId)
-        assertTrue(vm.uiState.value.visiblePresets.any { it.id == byName["SpeakerTest V"]!!.id })
-        assertTrue(vm.uiState.value.visiblePresets.any { it.id == BuiltInPresets.FLAT_ID })
-        assertFalse(vm.uiState.value.visiblePresets.any { it.id == byName["SpeakerTest S"]!!.id })
+        assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(allExpectedIds, vm.uiState.value.visiblePresets.map { it.id }.toSet())
     }
 
     @Test
@@ -243,6 +211,8 @@ class InbuiltSpeakerPresetVisibilityTest {
 
         val expectedIds = listOf(
             BuiltInPresets.FLAT_ID,
+            byName["SpeakerTest A"]!!.id,
+            byName["SpeakerTest AS"]!!.id,
             byName["SpeakerTest VS"]!!.id,
             byName["SpeakerTest AVS"]!!.id,
             byName["SpeakerTest S"]!!.id,
@@ -252,7 +222,5 @@ class InbuiltSpeakerPresetVisibilityTest {
                 .performScrollToNode(hasTestTag("preset_$presetId"))
             composeRule.onNodeWithTag("preset_$presetId").assertIsDisplayed()
         }
-        composeRule.onNodeWithTag("preset_${byName["SpeakerTest A"]!!.id}").assertDoesNotExist()
-        composeRule.onNodeWithTag("preset_${byName["SpeakerTest AS"]!!.id}").assertDoesNotExist()
     }
 }

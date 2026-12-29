@@ -10,6 +10,7 @@ import com.example.audio.AdjustPosition
 import com.example.audio.AudioFxConfig
 import com.example.audio.AudioFxDestination
 import com.example.audio.AudioFxRepository
+import com.example.audio.AudioOutputRoute
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.EqualizerState
@@ -250,16 +251,17 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         vm.updateSubVolume(10f)
         val liveAudioCfg = vm.uiState.value.audioFxConfig
 
-        // Unplug headphones -> switch to SPEAKER -> plug headphones back in
+        // Unplug headphones -> switch to SPEAKER -> unified live config remains active without reverting
         PlayFiPlaybackController.setHeadphonesConnectedInternal(connected = false, inbuiltSpeakerActive = true)
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        assertEquals(AudioOutputRoute.INBUILT_SPEAKER, PlayFiPlaybackController.activeOutputRoute.value)
+        assertEquals(liveAudioCfg, PlayFiPlaybackController.audioFxConfig.value)
+        assertEquals(liveAudioCfg, vm.uiState.value.audioFxConfig)
 
-        // Reconnect headphones -> MUST restore the exact live AUDIO edit, NOT stale Flat from disk
+        // Reconnect headphones -> MUST keep the exact live edit, NOT stale Flat from disk
         PlayFiPlaybackController.setHeadphonesConnectedInternal(connected = true, inbuiltSpeakerActive = false)
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(AudioFxDestination.AUDIO, vm.uiState.value.activeAudioFxDestination)
+        assertEquals(AudioOutputRoute.WIRED_OR_USB, PlayFiPlaybackController.activeOutputRoute.value)
         assertEquals(liveAudioCfg, PlayFiPlaybackController.audioFxConfig.value)
         assertEquals(liveAudioCfg, vm.uiState.value.audioFxConfig)
     }
@@ -436,7 +438,7 @@ class AudioFxPersistenceAcrossTrackChangesTest {
         vm.saveAudioFxPreset("Audio Fav", setOf(AudioFxDestination.AUDIO), saveAsDefault = true)
         val audioCfg = vm.uiState.value.audioFxConfig
 
-        // Switch to Video, customize & save Video default
+        // Switch to Video, customize & save Video default (unified live config applies to both)
         vm.openMedia(videos[0])
         assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.activeAudioFxDestination)
         vm.toggleTrebleEnabled()
@@ -446,22 +448,22 @@ class AudioFxPersistenceAcrossTrackChangesTest {
 
         assertNotEquals(audioCfg, videoCfg)
 
-        // Return to Audio -> exact Audio config preserved
+        // Return to Audio -> unified live config stays active seamlessly
         vm.openMedia(tracks[0])
         assertEquals(AudioFxDestination.AUDIO, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(audioCfg, vm.uiState.value.audioFxConfig)
-        assertEquals(audioCfg, PlayFiPlaybackController.audioFxConfig.value)
+        assertEquals(videoCfg, vm.uiState.value.audioFxConfig)
+        assertEquals(videoCfg, PlayFiPlaybackController.audioFxConfig.value)
 
-        // Return to Video -> exact Video config preserved
+        // Return to Video -> exact same unified config remains active
         vm.openMedia(videos[1])
         assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.activeAudioFxDestination)
         assertEquals(videoCfg, vm.uiState.value.audioFxConfig)
         assertEquals(videoCfg, PlayFiPlaybackController.audioFxConfig.value)
 
-        // Restart preserves both destinations and defaults independently
+        // Restart preserves unified active config and saved per-destination defaults
         val restarted = createVm()
         assertEquals(videoCfg, restarted.uiState.value.destinationConfigs[AudioFxDestination.VIDEO])
-        assertEquals(audioCfg, restarted.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
+        assertEquals(videoCfg, restarted.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
         val repo = AudioFxRepository(app)
         assertEquals(audioCfg, repo.loadDefaultConfig(AudioFxDestination.AUDIO))
         assertEquals(videoCfg, repo.loadDefaultConfig(AudioFxDestination.VIDEO))

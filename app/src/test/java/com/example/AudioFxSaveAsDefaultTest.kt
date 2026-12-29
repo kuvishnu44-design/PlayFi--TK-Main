@@ -63,7 +63,7 @@ class AudioFxSaveAsDefaultTest {
         assertFalse(repo.hasCustomDefault(AudioFxDestination.VIDEO))
         assertFalse(repo.hasCustomDefault(AudioFxDestination.SPEAKER))
         assertEquals(setOf(AudioFxDestination.AUDIO), vm.uiState.value.customDefaultDestinations)
-        assertEquals("Saved \"My Audio Default\" as default for Audio", vm.uiState.value.statusMessage)
+        assertEquals("Saved \"My Audio Default\" as default", vm.uiState.value.statusMessage)
 
         // Mutate live Audio config WITHOUT saveAsDefault, then Reset -> restores saved custom default!
         vm.updateEqGain(4f)
@@ -82,7 +82,7 @@ class AudioFxSaveAsDefaultTest {
         assertTrue(resetCfg.sub.enabled)
         assertEquals(11f, resetCfg.sub.volumeDb, 0.01f)
         assertEquals(38f, resetCfg.reverb.volumePercent, 0.01f)
-        assertEquals("AudioFX reset to default (Audio)", vm.uiState.value.statusMessage)
+        assertEquals("AudioFX reset to default", vm.uiState.value.statusMessage)
 
         // Simulate full app restart
         val restartedVm = PlayFiViewModel(app)
@@ -162,7 +162,7 @@ class AudioFxSaveAsDefaultTest {
             BuiltInPresets.defaultConfigFor(AudioFxDestination.AUDIO),
             vm.uiState.value.audioFxConfig,
         )
-        assertEquals("AudioFX reset (Audio)", vm.uiState.value.statusMessage)
+        assertEquals("AudioFX reset to Flat", vm.uiState.value.statusMessage)
     }
 
     @Test
@@ -184,7 +184,7 @@ class AudioFxSaveAsDefaultTest {
 
         val repo = AudioFxRepository(app)
         val videoDefault = repo.loadDefaultConfig(AudioFxDestination.VIDEO)
-        assertEquals("custom", videoDefault.selectedPresetId)
+        assertEquals(audioOnlyPreset.id, videoDefault.selectedPresetId)
         assertEquals(-15f, videoDefault.equalizer.gainDb, 0.01f)
         assertEquals(15f, videoDefault.equalizer.bandsDb[0], 0.01f)
         assertTrue(videoDefault.sub.enabled)

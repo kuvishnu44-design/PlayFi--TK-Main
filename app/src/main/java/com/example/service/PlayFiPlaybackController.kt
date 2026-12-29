@@ -376,13 +376,7 @@ object PlayFiPlaybackController {
                     val loadedByDest = preloadedDestinationConfigs?.takeIf { it.isNotEmpty() }
                         ?: AudioFxDestination.entries.associateWith { repo.loadConfig(it) }
                     val persistedDest = preloadedActiveDestination ?: repo.loadActiveDestination()
-                    val effectiveDest = when {
-                        persistedDest == AudioFxDestination.AUDIO &&
-                            _activeOutputRoute.value == AudioOutputRoute.INBUILT_SPEAKER -> AudioFxDestination.SPEAKER
-                        persistedDest == AudioFxDestination.SPEAKER &&
-                            _activeOutputRoute.value == AudioOutputRoute.WIRED_OR_USB -> AudioFxDestination.AUDIO
-                        else -> persistedDest
-                    }
+                    val effectiveDest = persistedDest
                     val savedFx = loadedByDest[effectiveDest] ?: BuiltInPresets.defaultConfigFor(effectiveDest)
                     val liveDspFx = resolveLiveDspConfig(
                         destination = effectiveDest,
@@ -570,25 +564,16 @@ object PlayFiPlaybackController {
         config: AudioFxConfig,
         route: AudioOutputRoute,
         fallbackSpeakerConfig: AudioFxConfig?,
-    ): AudioFxConfig = when (route) {
-        AudioOutputRoute.UNKNOWN -> config
-        AudioOutputRoute.OTHER_EXTERNAL -> BuiltInPresets.bypassConfig()
-        AudioOutputRoute.INBUILT_SPEAKER -> if (destination == AudioFxDestination.SPEAKER) {
-            config
-        } else {
-            // Audio/Video routed through the built-in speaker uses Speaker config live
-            // without overwriting the saved wired/USB Audio or Video configuration.
-            fallbackSpeakerConfig ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
-        }
-        AudioOutputRoute.WIRED_OR_USB -> config
-    }
+    ): AudioFxConfig = config
 
     fun applyAudioFxConfig(destination: AudioFxDestination, config: AudioFxConfig) {
         val liveDspConfig: AudioFxConfig
         val changed: Boolean
         synchronized(destinationConfigsLock) {
             activeAudioFxDestination = destination
-            destinationConfigs[destination] = config
+            AudioFxDestination.entries.forEach { dest ->
+                destinationConfigs[dest] = config
+            }
             liveDspConfig = resolveLiveDspConfig(
                 destination = destination,
                 config = config,
@@ -850,33 +835,14 @@ object PlayFiPlaybackController {
         _inbuiltSpeakerActive.value = speakerActive
         val shouldForceRecovery = forceRouteRecovery || prevRoute != AudioOutputRoute.UNKNOWN
         dispatchRouteToLivePlayers(route, forceRecovery = shouldForceRecovery)
-        val ctx = appContext ?: return
-        val hasVideoOverlay = _state.value.activeVideoOverlayId != null
-        when (route) {
-            AudioOutputRoute.INBUILT_SPEAKER -> {
-                if (hasVideoOverlay || activeAudioFxDestination == AudioFxDestination.VIDEO) {
-                    // Apply Speaker config live to the DSP without clobbering saved Video config.
-                    val speakerCfg = loadCachedOrRepoConfig(ctx, AudioFxDestination.SPEAKER)
-                    applyLiveDspOnly(speakerCfg)
-                } else {
-                    applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.SPEAKER)
-                }
-            }
-            AudioOutputRoute.WIRED_OR_USB -> {
-                if (hasVideoOverlay || activeAudioFxDestination == AudioFxDestination.VIDEO) {
-                    val videoCfg = loadCachedOrRepoConfig(ctx, AudioFxDestination.VIDEO)
-                    applyLiveDspOnly(videoCfg)
-                } else {
-                    applyDestinationConfigFromLiveOrRepo(ctx, AudioFxDestination.AUDIO)
-                }
-            }
-            AudioOutputRoute.OTHER_EXTERNAL -> {
-                // Neither regular wired/USB presets nor Inbuilt Speaker presets apply to
-                // external wireless/HDMI routes; bypass live DSP without altering saved configs.
-                applyLiveDspOnly(BuiltInPresets.bypassConfig())
-            }
-            AudioOutputRoute.UNKNOWN -> Unit
-        }
+        // Unified AudioFX: never bypass DSP or swap presets when the output route changes.
+        // Re-assert the current active AudioFX configuration on every live engine so speaker,
+        // earphones, and external routes all continue processing identically.
+        val activeCfg = _audioFxConfig.value
+        audioEngineInstance?.applyConfig(activeCfg)
+        pcmAudioPlayer?.applyConfig(activeCfg)
+        externalVideoAudioSink?.applyConfig(activeCfg)
+        fallbackSessionFx.applyConfig(activeCfg)
     }
 
     private fun applyLiveDspOnly(config: AudioFxConfig) {

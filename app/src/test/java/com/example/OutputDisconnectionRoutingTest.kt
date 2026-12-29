@@ -132,14 +132,15 @@ class OutputDisconnectionRoutingTest {
         assertFalse(PlayFiPlaybackController.headphonesConnected.value)
         assertTrue(PlayFiPlaybackController.outputRouteChangeSeq.value > seqBefore)
 
-        // Speaker AudioFX must be active live while wired Audio config stays untouched
+        // Unified active AudioFX remains live across output disconnect and all presets stay visible
         assertEquals(savedSpeakerCfg, PlayFiPlaybackController.audioFxConfig.value)
-        assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(savedWiredAudioCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
+        assertEquals(savedSpeakerCfg, vm.uiState.value.audioFxConfig)
+        assertEquals(savedSpeakerCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
         assertEquals(savedSpeakerCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER])
+        assertTrue(vm.uiState.value.visiblePresets.isNotEmpty())
         assertTrue(
-            "Wired/USB-only presets must not appear on Inbuilt Speaker",
-            vm.uiState.value.visiblePresets.all { AudioFxDestination.SPEAKER in it.compatibleDestinations },
+            "All presets must remain available on Inbuilt Speaker",
+            vm.uiState.value.visiblePresets.all { it.isCompatibleWith(AudioFxDestination.SPEAKER, AudioOutputRoute.INBUILT_SPEAKER) },
         )
     }
 
@@ -172,14 +173,15 @@ class OutputDisconnectionRoutingTest {
         assertTrue("Video must stay playing on USB disconnect", PlayFiPlaybackController.state.value.isPlaying)
         assertEquals(75_500L, PlayFiPlaybackController.state.value.positionMs)
 
-        // Live DSP must switch to Speaker config while saved Video config remains completely intact
-        assertEquals(expectedSpeakerCfg, PlayFiPlaybackController.audioFxConfig.value)
+        // Live unified DSP config persists seamlessly when USB disconnects to built-in speaker
+        assertEquals(savedVideoCfg, PlayFiPlaybackController.audioFxConfig.value)
         assertEquals(savedVideoCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO])
-        assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.effectiveAudioFxDestination)
-        assertEquals(expectedSpeakerCfg, vm.uiState.value.displayedAudioFxConfig)
+        assertEquals(savedVideoCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER])
+        assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.effectiveAudioFxDestination)
+        assertEquals(savedVideoCfg, vm.uiState.value.displayedAudioFxConfig)
         assertTrue(
-            "Only Inbuilt Speaker compatible presets may appear in Video AudioFX on speaker",
-            vm.uiState.value.visiblePresets.all { AudioFxDestination.SPEAKER in it.compatibleDestinations },
+            "All presets remain available during Video playback on speaker",
+            vm.uiState.value.visiblePresets.all { it.isCompatibleWith(AudioFxDestination.VIDEO, AudioOutputRoute.INBUILT_SPEAKER) },
         )
     }
 
@@ -207,7 +209,7 @@ class OutputDisconnectionRoutingTest {
         repeat(4) {
             PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.WIRED_OR_USB)
             shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(audioCfg, PlayFiPlaybackController.audioFxConfig.value)
+            assertEquals(speakerCfg, PlayFiPlaybackController.audioFxConfig.value)
             assertTrue(PlayFiPlaybackController.state.value.isPlaying)
 
             PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.INBUILT_SPEAKER)
@@ -216,11 +218,12 @@ class OutputDisconnectionRoutingTest {
             assertTrue(PlayFiPlaybackController.state.value.isPlaying)
         }
 
-        // Saved configs must remain unmixed and exact
-        assertEquals(audioCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
+        // Unified active config remains consistent without dropping or resetting across rapid switches
+        assertEquals(speakerCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
         assertEquals(speakerCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER])
+        vm.flushPendingAudioFxSave()
         val repo = AudioFxRepository(app)
-        assertEquals(audioCfg.equalizer.gainDb, repo.loadConfig(AudioFxDestination.AUDIO).equalizer.gainDb, 0.01f)
+        assertEquals(speakerCfg.equalizer.gainDb, repo.loadConfig(AudioFxDestination.AUDIO).equalizer.gainDb, 0.01f)
         assertEquals(speakerCfg.equalizer.gainDb, repo.loadConfig(AudioFxDestination.SPEAKER).equalizer.gainDb, 0.01f)
         assertEquals(18_000L, PlayFiPlaybackController.state.value.positionMs)
     }

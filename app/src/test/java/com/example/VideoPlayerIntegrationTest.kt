@@ -69,13 +69,13 @@ class VideoPlayerIntegrationTest {
         assertEquals(AdjustPosition.LEFT, vm.uiState.value.audioFxConfig.adjust.position)
         assertNotEquals(initialAudioCfg?.adjust?.position, vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO]?.adjust?.position)
 
-        // Audio destination must stay untouched
-        assertEquals(initialAudioCfg, vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
+        // Audio destination mirrors unified live AudioFX state
+        assertEquals(vm.uiState.value.destinationConfigs[AudioFxDestination.VIDEO], vm.uiState.value.destinationConfigs[AudioFxDestination.AUDIO])
 
-        // Closing video restores AUDIO destination cleanly
+        // Closing video keeps unified AudioFX state active cleanly
         vm.closeVideoOverlay()
         assertEquals(AudioFxDestination.AUDIO, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(initialAudioCfg, vm.uiState.value.audioFxConfig)
+        assertEquals(AdjustPosition.LEFT, vm.uiState.value.audioFxConfig.adjust.position)
         assertTrue(vm.uiState.value.activeVideo == null)
     }
 }

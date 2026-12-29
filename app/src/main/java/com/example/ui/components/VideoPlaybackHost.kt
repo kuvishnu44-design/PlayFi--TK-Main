@@ -1484,15 +1484,15 @@ private fun SharedRealVideoEngine(
                             lastSubtitleText = null
                         }
                         val audioPlayer = runtime.videoAudioPlayer
-                        // If the decoupled PCM audio decoder fails or never starts audio output after 1s of
+                        // If the decoupled PCM audio decoder fails or never starts audio output after 3.5s of
                         // active playback, automatically fall back to unmuted MediaPlayer with PlayFiSessionAudioFx
-                        // so video never plays silently.
+                        // so video never plays silently while giving full DSP/reverb startup enough headroom.
                         if (mpPlaying &&
                             !runtime.usingFallbackSessionFx &&
                             audioPlayer != null &&
                             (audioPlayer.isErrored ||
                                 (!audioPlayer.hasStartedAudioOutput &&
-                                    (nowMs - runtime.playbackStableSinceWallMs) >= 1_000L))
+                                    (nowMs - runtime.playbackStableSinceWallMs) >= 3_500L))
                         ) {
                             mainHandler.post {
                                 if (runtime.mediaPlayer === mp && !runtime.usingFallbackSessionFx) {
@@ -1508,7 +1508,7 @@ private fun SharedRealVideoEngine(
                             val audioMs = audioPlayer.currentAudiblePositionMs
                             val absDrift = abs(curMs - audioMs)
                             val effectiveCooldown = if (runtime.autoResyncAttempts >= 2) {
-                                4_000L
+                                6_000L
                             } else {
                                 PlayFiVideoAudioSync.TIGHT_DRIFT_COOLDOWN_MS
                             }
@@ -1517,7 +1517,7 @@ private fun SharedRealVideoEngine(
                             ) {
                                 runtime.consecutiveRateDriftCount = 0
                                 runtime.consecutiveDriftCount++
-                                if (runtime.consecutiveDriftCount >= 3) {
+                                if (runtime.consecutiveDriftCount >= 4) {
                                     runtime.consecutiveDriftCount = 0
                                     runtime.autoResyncAttempts = (runtime.autoResyncAttempts + 1).coerceAtMost(10)
                                     runtime.lastAudioSeekTargetMs = curMs
@@ -1574,7 +1574,7 @@ private fun SharedRealVideoEngine(
                         }
                     }
                 }
-                delay(100L)
+                delay(200L)
             }
         }
     }

@@ -250,7 +250,7 @@ fun AudioFxScreen(
                 val routeText = when (activeOutputRoute) {
                     AudioOutputRoute.WIRED_OR_USB -> "Wired/USB"
                     AudioOutputRoute.INBUILT_SPEAKER -> "Speaker"
-                    AudioOutputRoute.OTHER_EXTERNAL -> "External • Off"
+                    AudioOutputRoute.OTHER_EXTERNAL -> "External"
                     AudioOutputRoute.UNKNOWN -> ""
                 }
                 Surface(
@@ -258,7 +258,7 @@ fun AudioFxScreen(
                     color = Color(0x55040A16),
                     border = BorderStroke(
                         1.dp,
-                        if (activeOutputRoute == AudioOutputRoute.OTHER_EXTERNAL) SubtleDivider else PlayFiBlue.copy(alpha = 0.55f),
+                        PlayFiBlue.copy(alpha = 0.55f),
                     ),
                     modifier = Modifier
                         .padding(end = 6.dp)
@@ -267,7 +267,7 @@ fun AudioFxScreen(
                     Text(
                         text = routeText,
                         style = MaterialTheme.typography.labelSmall.copy(
-                            color = if (activeOutputRoute == AudioOutputRoute.OTHER_EXTERNAL) TextSecondary else TextPrimary,
+                            color = TextPrimary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
                         ),

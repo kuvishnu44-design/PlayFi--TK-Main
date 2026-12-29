@@ -225,14 +225,7 @@ data class PlayFiUiState(
             ?: BuiltInPresets.defaultConfigFor(activeAudioFxDestination)
 
     val effectiveAudioFxDestination: AudioFxDestination
-        get() = if (
-            activeAudioFxDestination == AudioFxDestination.VIDEO &&
-            activeOutputRoute == AudioOutputRoute.INBUILT_SPEAKER
-        ) {
-            AudioFxDestination.SPEAKER
-        } else {
-            activeAudioFxDestination
-        }
+        get() = activeAudioFxDestination
 
     val displayedAudioFxConfig: AudioFxConfig
         get() = destinationConfigs[effectiveAudioFxDestination]
@@ -243,14 +236,7 @@ data class PlayFiUiState(
     }
 
     val visiblePresets: List<AudioFxPreset> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        allPresets.filter {
-            it.isCompatibleWith(
-                destination = activeAudioFxDestination,
-                outputRoute = activeOutputRoute,
-                isVideoPlayback = activeVideoOverlayId != null ||
-                    activeAudioFxDestination == AudioFxDestination.VIDEO,
-            )
-        }
+        allPresets
     }
     val videos: List<MediaItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         sorted(mediaItems.filter { it.type == MediaType.VIDEO })

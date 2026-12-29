@@ -188,9 +188,9 @@ class FlatPresetTest {
             assertEquals(0f, cfg.treble.gainDb, 0.001f)
         }
 
-        // Channel Output preserved independently per destination
+        // Channel Output preserved uniformly across all destinations
         assertEquals(ChannelMode.MONO, audioCfg.channel.mode)
-        assertEquals(ChannelMode.STEREO, videoCfg.channel.mode)
+        assertEquals(ChannelMode.MONO, videoCfg.channel.mode)
         assertEquals(ChannelMode.MONO, speakerCfg.channel.mode)
 
         // Restart persistence check — Flat does NOT create custom Save as Default entries

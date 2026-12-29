@@ -2982,9 +2982,9 @@ object PlayFiVideoAudioSync {
 
     const val TIGHT_DRIFT_CONVERGED_MS = 35L
     const val TIGHT_DRIFT_NUDGE_THRESHOLD_MS = 90L
-    const val TIGHT_DRIFT_HARD_RESYNC_MS = 900L
-    const val TIGHT_DRIFT_COOLDOWN_MS = 3_000L
-    const val POST_SEEK_SETTLE_MS = 800L
+    const val TIGHT_DRIFT_HARD_RESYNC_MS = 1_800L
+    const val TIGHT_DRIFT_COOLDOWN_MS = 5_000L
+    const val POST_SEEK_SETTLE_MS = 1_200L
 }
 
 enum class SeekBarrierDecision {

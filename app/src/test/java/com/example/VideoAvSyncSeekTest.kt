@@ -250,12 +250,22 @@ class VideoAvSyncSeekTest {
                 ),
             )
         }
-        // Only severe drift (> 900 ms) outside the 3 s cooldown triggers hard resync
+        // Only severe drift (> 1800 ms) outside the 5 s cooldown triggers hard resync
         assertFalse(
             PlayFiVideoAudioSync.shouldResyncAudio(
                 videoPosMs = 20_000L,
                 audioPosMs = 18_800L,
-                lastResyncElapsedMs = 8_000L,
+                lastResyncElapsedMs = 0L,
+                nowElapsedMs = 10_000L,
+                driftThresholdMs = PlayFiVideoAudioSync.TIGHT_DRIFT_HARD_RESYNC_MS,
+                cooldownMs = PlayFiVideoAudioSync.TIGHT_DRIFT_COOLDOWN_MS,
+            ),
+        )
+        assertFalse(
+            PlayFiVideoAudioSync.shouldResyncAudio(
+                videoPosMs = 20_000L,
+                audioPosMs = 18_000L,
+                lastResyncElapsedMs = 6_000L,
                 nowElapsedMs = 10_000L,
                 driftThresholdMs = PlayFiVideoAudioSync.TIGHT_DRIFT_HARD_RESYNC_MS,
                 cooldownMs = PlayFiVideoAudioSync.TIGHT_DRIFT_COOLDOWN_MS,
@@ -264,15 +274,15 @@ class VideoAvSyncSeekTest {
         assertTrue(
             PlayFiVideoAudioSync.shouldResyncAudio(
                 videoPosMs = 20_000L,
-                audioPosMs = 18_800L,
-                lastResyncElapsedMs = 6_500L,
+                audioPosMs = 18_000L,
+                lastResyncElapsedMs = 4_500L,
                 nowElapsedMs = 10_000L,
                 driftThresholdMs = PlayFiVideoAudioSync.TIGHT_DRIFT_HARD_RESYNC_MS,
                 cooldownMs = PlayFiVideoAudioSync.TIGHT_DRIFT_COOLDOWN_MS,
             ),
         )
-        assertTrue(PlayFiVideoAudioSync.POST_SEEK_SETTLE_MS >= 800L)
-        assertTrue(PlayFiVideoAudioSync.TIGHT_DRIFT_COOLDOWN_MS >= 3_000L)
+        assertTrue(PlayFiVideoAudioSync.POST_SEEK_SETTLE_MS >= 1_200L)
+        assertTrue(PlayFiVideoAudioSync.TIGHT_DRIFT_COOLDOWN_MS >= 5_000L)
     }
 
     @Test

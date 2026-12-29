@@ -14,6 +14,7 @@ import com.example.service.PlayFiPlaybackController
 import com.example.ui.PlayFiViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -234,11 +235,13 @@ class VideoAudioFxDspIntegrationTest {
         vm.toggleSubEnabled()
         assertTrue(PlayFiPlaybackController.audioFxConfig.value.sub.enabled)
 
-        // Closing video restores AUDIO destination untouched
+        // Closing video keeps unified AudioFX active seamlessly
         vm.setAudioFxScreenVisible(false)
         vm.closeVideoOverlay()
         assertEquals(AudioFxDestination.AUDIO, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(audioCfgBefore, PlayFiPlaybackController.audioFxConfig.value)
+        assertEquals(14f, PlayFiPlaybackController.audioFxConfig.value.sub.volumeDb, 0.01f)
+        assertTrue(PlayFiPlaybackController.audioFxConfig.value.sub.monoSubEnabled)
+        assertNotEquals(audioCfgBefore, PlayFiPlaybackController.audioFxConfig.value)
     }
 
     @Test

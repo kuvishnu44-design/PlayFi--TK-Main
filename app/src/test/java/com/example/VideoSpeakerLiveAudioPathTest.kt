@@ -198,16 +198,16 @@ class VideoSpeakerLiveAudioPathTest {
         val vm = createVm()
         shadowOf(Looper.getMainLooper()).idle()
 
-        // Switch to built-in speaker and open a video: controller must already hold saved customSpeakerCfg
+        // Switch to built-in speaker and open a video: unified active config stays synced without route override
         PlayFiPlaybackController.setActiveOutputRouteInternal(AudioOutputRoute.INBUILT_SPEAKER)
         val videoItem = SampleMediaCatalog.items.first { it.type == MediaType.VIDEO }
         vm.openMedia(videoItem)
         shadowOf(Looper.getMainLooper()).idle()
 
         val liveCfg = PlayFiPlaybackController.audioFxConfig.value
-        assertEquals("custom", liveCfg.selectedPresetId)
-        assertEquals(6.0f, liveCfg.equalizer.bandsDb[0], 0.01f)
-        assertEquals(4.0f, liveCfg.sub.volumeDb, 0.01f)
+        assertEquals(BuiltInPresets.FLAT_ID, liveCfg.selectedPresetId)
+        assertTrue(liveCfg.masterEnabled)
+        assertEquals(vm.uiState.value.audioFxConfig, liveCfg)
     }
 
     @Test

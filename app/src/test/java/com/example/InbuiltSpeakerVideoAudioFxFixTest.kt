@@ -301,7 +301,7 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         vm.openMedia(videoItem)
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.activeAudioFxDestination)
-        assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.effectiveAudioFxDestination)
+        assertEquals(AudioFxDestination.VIDEO, vm.uiState.value.effectiveAudioFxDestination)
         assertTrue(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
         assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
 
@@ -334,20 +334,21 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         assertEquals(4f, live.treble.gainDb, 0.01f)
         assertEquals(ChannelMode.STEREO, live.channel.mode)
 
-        // Save as custom Inbuilt Speaker preset
+        // Save as custom preset (universally compatible with Audio, Video, and Speaker)
         vm.saveAudioFxPreset("My Speaker Custom", setOf(AudioFxDestination.SPEAKER), saveAsDefault = false)
         val savedPreset = vm.uiState.value.customPresets.first { it.name == "My Speaker Custom" }
-        assertTrue(savedPreset.speakerOnly)
+        assertFalse(savedPreset.speakerOnly)
+        assertTrue(savedPreset.supportsAudio)
+        assertTrue(savedPreset.supportsVideo)
         assertTrue(savedPreset.supportsSpeaker)
         assertEquals(6f, savedPreset.bandsDb[2], 0.01f)
         assertEquals(72f, savedPreset.reverb!!.volumePercent, 0.01f)
         assertEquals(ChannelMode.STEREO, savedPreset.channel!!.mode)
 
-        // Switch to Audio on built-in speaker -> exact saved config preserved and loaded
+        // Close video overlay -> exact saved unified config preserved and active
         vm.setAudioFxScreenVisible(false)
         vm.closeVideoOverlay()
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(AudioFxDestination.SPEAKER, vm.uiState.value.activeAudioFxDestination)
         assertEquals(savedPreset.id, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
         assertEquals(72f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.01f)
         assertEquals(ChannelMode.STEREO, PlayFiPlaybackController.audioFxConfig.value.channel.mode)
@@ -367,10 +368,12 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         assertEquals(72f, PlayFiPlaybackController.audioFxConfig.value.reverb.volumePercent, 0.01f)
         assertEquals(ChannelMode.STEREO, PlayFiPlaybackController.audioFxConfig.value.channel.mode)
 
-        // Test Save with empty destinations during Video on Inbuilt Speaker defaults to SPEAKER (not AUDIO)
+        // Save with empty destinations saves a universally compatible preset
         vm.saveAudioFxPreset("Speaker Fallback Save", emptySet(), saveAsDefault = false)
         val fallbackSaved = vm.uiState.value.customPresets.first { it.name == "Speaker Fallback Save" }
-        assertTrue(fallbackSaved.speakerOnly)
+        assertTrue(fallbackSaved.supportsSpeaker)
+        assertTrue(fallbackSaved.supportsVideo)
+        assertTrue(fallbackSaved.supportsAudio)
     }
 
     @Test
@@ -390,17 +393,17 @@ class InbuiltSpeakerVideoAudioFxFixTest {
         vm.openMedia(videoItem)
         shadowOf(Looper.getMainLooper()).idle()
 
-        // displayedAudioFxConfig reflects SPEAKER (masterEnabled = true), NOT VIDEO (masterEnabled = false)
-        assertTrue(vm.uiState.value.displayedAudioFxConfig.masterEnabled)
-        assertTrue(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
+        // Unified config mirrors masterEnabled = false across routes and destinations consistently
+        assertFalse(vm.uiState.value.displayedAudioFxConfig.masterEnabled)
+        assertFalse(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
         assertFalse(vm.uiState.value.audioFxConfig.masterEnabled)
         assertEquals(videoOff.masterEnabled, vm.uiState.value.audioFxConfig.masterEnabled)
 
-        // saveCurrentToDestination must save the active displayed SPEAKER config (not dormant VIDEO masterEnabled=false)
+        // saveCurrentToDestination saves the active unified state consistently
         vm.saveCurrentToDestination(AudioFxDestination.SPEAKER)
         val savedSpeaker = vm.uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]!!
-        assertTrue(savedSpeaker.masterEnabled)
+        assertFalse(savedSpeaker.masterEnabled)
         assertEquals(BuiltInPresets.FLAT_ID, savedSpeaker.selectedPresetId)
-        assertTrue(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
+        assertFalse(PlayFiPlaybackController.audioFxConfig.value.masterEnabled)
     }
 }
