@@ -529,13 +529,15 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
             flushPendingAudioFxSave()
+            PlayFiPlaybackController.refreshHeadphonesConnected()
+            val freshRoute = PlayFiPlaybackController.activeOutputRoute.value
             val currentDest = currentState.activeAudioFxDestination
             if (currentDest != AudioFxDestination.VIDEO && previousAudioFxDestination == null) {
                 previousAudioFxDestination = currentDest
             }
             val videoCfg = _uiState.value.destinationConfigs[AudioFxDestination.VIDEO]
                 ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.VIDEO)
-            if (PlayFiPlaybackController.activeOutputRoute.value == AudioOutputRoute.INBUILT_SPEAKER) {
+            if (freshRoute == AudioOutputRoute.INBUILT_SPEAKER) {
                 val speakerCfg = _uiState.value.destinationConfigs[AudioFxDestination.SPEAKER]
                     ?: BuiltInPresets.defaultConfigFor(AudioFxDestination.SPEAKER)
                 PlayFiPlaybackController.updateDestinationConfig(AudioFxDestination.SPEAKER, speakerCfg)
@@ -563,6 +565,7 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 state.copy(
                     activeVideoOverlayId = item.id,
                     activeAudioFxDestination = AudioFxDestination.VIDEO,
+                    activeOutputRoute = freshRoute,
                     videoLibrary = state.videoLibrary.copy(recentAccessOrder = updatedRecent),
                     isPlaying = true,
                     positionSeconds = startSec,

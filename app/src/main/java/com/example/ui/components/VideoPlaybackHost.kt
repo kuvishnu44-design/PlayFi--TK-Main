@@ -224,6 +224,9 @@ private class SharedVideoPlaybackRuntime(
     var consecutiveDriftCount: Int = 0
 
     @Volatile
+    var consecutiveRateDriftCount: Int = 0
+
+    @Volatile
     var autoResyncAttempts: Int = 0
 
     @Volatile
@@ -546,6 +549,7 @@ private fun SharedRealVideoEngine(
                 runtime.isSeekingForSync = false
                 runtime.seekStartedAtElapsedMs = 0L
                 runtime.consecutiveDriftCount = 0
+                runtime.consecutiveRateDriftCount = 0
                 runtime.autoResyncAttempts = 0
                 runtime.currentDriftRatio = 1.0f
                 val nowMs = SystemClock.elapsedRealtime()
@@ -601,6 +605,7 @@ private fun SharedRealVideoEngine(
         runtime.seekStartedAtElapsedMs = nowMs
         runtime.playbackStableSinceWallMs = nowMs
         runtime.consecutiveDriftCount = 0
+        runtime.consecutiveRateDriftCount = 0
         runtime.autoResyncAttempts = 0
         runtime.currentDriftRatio = 1.0f
         runtime.inFlightVideoSeekGen = gen
@@ -637,7 +642,7 @@ private fun SharedRealVideoEngine(
 
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
+                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST_SYNC)
             } else {
                 player.seekTo(targetMs.toInt())
             }
@@ -1047,6 +1052,7 @@ private fun SharedRealVideoEngine(
                     val nowMs = SystemClock.elapsedRealtime()
                     runtime.playbackStableSinceWallMs = nowMs
                     runtime.consecutiveDriftCount = 0
+                    runtime.consecutiveRateDriftCount = 0
                     runtime.autoResyncAttempts = 0
                     runtime.currentDriftRatio = 1.0f
                     stageState.livePositionMsRef.set(clampedStartMs)
@@ -1096,7 +1102,7 @@ private fun SharedRealVideoEngine(
                     if (clampedStartMs > 0L) {
                         runCatching {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                player.seekTo(clampedStartMs, MediaPlayer.SEEK_CLOSEST)
+                                player.seekTo(clampedStartMs, MediaPlayer.SEEK_CLOSEST_SYNC)
                             } else {
                                 player.seekTo(clampedStartMs.toInt())
                             }
@@ -1432,7 +1438,6 @@ private fun SharedRealVideoEngine(
         }
         runtime.lastPolledSec = targetSec
 
-        delay(40L)
         if (runtime.seekCoordinator.activeSeekGen != myGen || runtime.mediaPlayer !== mp || !runtime.isPlayerPrepared) {
             return@LaunchedEffect
         }
@@ -1453,6 +1458,7 @@ private fun SharedRealVideoEngine(
                         runtime.isSeekingForSync = false
                         runtime.seekStartedAtElapsedMs = 0L
                         runtime.consecutiveDriftCount = 0
+                        runtime.consecutiveRateDriftCount = 0
                         runtime.playbackStableSinceWallMs = nowMs
                         if (latestIsPlaying && !stageState.isUserSeeking) {
                             mainHandler.post {
@@ -1486,14 +1492,15 @@ private fun SharedRealVideoEngine(
                             lastSubtitleText = null
                         }
                         val audioPlayer = runtime.videoAudioPlayer
-                        // If the decoupled PCM audio decoder never started audio output after 2.5s of active
-                        // playback (e.g., stuck AudioTrack/codec), automatically fall back to unmuted MediaPlayer
-                        // with PlayFiSessionAudioFx so video never plays silently forever.
+                        // If the decoupled PCM audio decoder fails or never starts audio output after 1s of
+                        // active playback, automatically fall back to unmuted MediaPlayer with PlayFiSessionAudioFx
+                        // so video never plays silently.
                         if (mpPlaying &&
                             !runtime.usingFallbackSessionFx &&
                             audioPlayer != null &&
-                            !audioPlayer.hasStartedAudioOutput &&
-                            (nowMs - runtime.playbackStableSinceWallMs) >= 2_500L
+                            (audioPlayer.isErrored ||
+                                (!audioPlayer.hasStartedAudioOutput &&
+                                    (nowMs - runtime.playbackStableSinceWallMs) >= 1_000L))
                         ) {
                             mainHandler.post {
                                 if (runtime.mediaPlayer === mp && !runtime.usingFallbackSessionFx) {
@@ -1516,6 +1523,7 @@ private fun SharedRealVideoEngine(
                             if (absDrift > PlayFiVideoAudioSync.TIGHT_DRIFT_HARD_RESYNC_MS &&
                                 (nowMs - runtime.lastAudioResyncWallMs) >= effectiveCooldown
                             ) {
+                                runtime.consecutiveRateDriftCount = 0
                                 runtime.consecutiveDriftCount++
                                 if (runtime.consecutiveDriftCount >= 3) {
                                     runtime.consecutiveDriftCount = 0
@@ -1535,9 +1543,20 @@ private fun SharedRealVideoEngine(
                                     currentRatio = runtime.currentDriftRatio,
                                 )
                                 val resetToUnity = nextRatio == 1.0f && runtime.currentDriftRatio != 1.0f
-                                if (resetToUnity || abs(nextRatio - runtime.currentDriftRatio) >= 0.005f) {
-                                    runtime.currentDriftRatio = nextRatio
-                                    audioPlayer.setDriftCompensationRatio(nextRatio)
+                                if (nextRatio == 1.0f) {
+                                    runtime.consecutiveRateDriftCount = 0
+                                    if (resetToUnity) {
+                                        runtime.currentDriftRatio = 1.0f
+                                        audioPlayer.setDriftCompensationRatio(1.0f)
+                                    }
+                                } else {
+                                    runtime.consecutiveRateDriftCount++
+                                    if (runtime.consecutiveRateDriftCount >= 2 &&
+                                        abs(nextRatio - runtime.currentDriftRatio) >= 0.005f
+                                    ) {
+                                        runtime.currentDriftRatio = nextRatio
+                                        audioPlayer.setDriftCompensationRatio(nextRatio)
+                                    }
                                 }
                                 if (runtime.autoResyncAttempts > 0 && (nowMs - runtime.lastAudioResyncWallMs) >= 6_000L) {
                                     runtime.autoResyncAttempts = 0
@@ -1545,6 +1564,7 @@ private fun SharedRealVideoEngine(
                             }
                         } else if (!mpPlaying) {
                             runtime.consecutiveDriftCount = 0
+                            runtime.consecutiveRateDriftCount = 0
                         }
                         val curSec = (curMs / 1000L).toInt()
                         if (curSec != runtime.lastPolledSec) {

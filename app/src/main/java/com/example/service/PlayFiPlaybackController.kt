@@ -249,6 +249,12 @@ object PlayFiPlaybackController {
     // Single process-wide AudioFocus manager (prevents audio/video self-contention & ticker spam)
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private val MEDIA_ROUTE_AUDIO_ATTRIBUTES: AudioAttributes by lazy {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+    }
 
     @Volatile
     private var hasAudioFocus: Boolean = false
@@ -921,13 +927,44 @@ object PlayFiPlaybackController {
         excludedTypes: Set<Int> = emptySet(),
     ): AudioOutputRoute {
         if (am == null) return AudioOutputRoute.UNKNOWN
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val activeDevices = runCatching {
+                am.getAudioDevicesForAttributes(MEDIA_ROUTE_AUDIO_ATTRIBUTES)
+            }.getOrNull()
+            if (!activeDevices.isNullOrEmpty()) {
+                val activeRoute = classifyOutputDevices(
+                    devices = activeDevices,
+                    excludedDeviceIds = excludedDeviceIds,
+                    excludedTypes = excludedTypes,
+                    ignorePassiveCodecLinesWhenSpeakerPresent = false,
+                )
+                if (activeRoute != AudioOutputRoute.UNKNOWN) {
+                    return activeRoute
+                }
+            }
+        }
         val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
             ?: return AudioOutputRoute.UNKNOWN
         if (outputs.isEmpty()) return AudioOutputRoute.UNKNOWN
+        return classifyOutputDevices(
+            devices = outputs.asList(),
+            excludedDeviceIds = excludedDeviceIds,
+            excludedTypes = excludedTypes,
+            ignorePassiveCodecLinesWhenSpeakerPresent = true,
+        )
+    }
+
+    private fun classifyOutputDevices(
+        devices: List<AudioDeviceInfo>,
+        excludedDeviceIds: Set<Int>,
+        excludedTypes: Set<Int>,
+        ignorePassiveCodecLinesWhenSpeakerPresent: Boolean,
+    ): AudioOutputRoute {
         var hasWiredOrUsb = false
-        var hasOtherExternal = false
+        var hasActiveExternal = false
+        var hasPassiveLineOut = false
         var hasBuiltinSpeaker = false
-        for (device in outputs) {
+        for (device in devices) {
             if (device.id in excludedDeviceIds) continue
             val type = device.type
             if (type in excludedTypes) continue
@@ -939,8 +976,6 @@ object PlayFiPlaybackController {
                     type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                     type == AudioDeviceInfo.TYPE_HDMI ||
                     type == AudioDeviceInfo.TYPE_HDMI_ARC ||
-                    type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
-                    type == AudioDeviceInfo.TYPE_LINE_DIGITAL ||
                     (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) ||
                     (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                         (type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
@@ -948,7 +983,11 @@ object PlayFiPlaybackController {
                             type == AudioDeviceInfo.TYPE_HDMI_EARC)) ||
                     (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         type == AudioDeviceInfo.TYPE_BLE_BROADCAST) -> {
-                    hasOtherExternal = true
+                    hasActiveExternal = true
+                }
+                type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
+                    type == AudioDeviceInfo.TYPE_LINE_DIGITAL -> {
+                    hasPassiveLineOut = true
                 }
                 type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
                     type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
@@ -958,9 +997,11 @@ object PlayFiPlaybackController {
                 }
             }
         }
+        val treatPassiveLineAsExternal = hasPassiveLineOut &&
+            (!ignorePassiveCodecLinesWhenSpeakerPresent || !hasBuiltinSpeaker)
         return when {
             hasWiredOrUsb -> AudioOutputRoute.WIRED_OR_USB
-            hasOtherExternal -> AudioOutputRoute.OTHER_EXTERNAL
+            hasActiveExternal || treatPassiveLineAsExternal -> AudioOutputRoute.OTHER_EXTERNAL
             hasBuiltinSpeaker -> AudioOutputRoute.INBUILT_SPEAKER
             else -> AudioOutputRoute.UNKNOWN
         }

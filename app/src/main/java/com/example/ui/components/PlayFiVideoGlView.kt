@@ -447,13 +447,13 @@ internal class PlayFiVideoGlRenderer(
         for (i in 0 until steps) {
             val ok = runCatching {
                 st.updateTexImage()
-                st.getTransformMatrix(texMatrix)
             }.isSuccess
             if (ok) {
                 updated = true
             }
         }
         if (updated) {
+            runCatching { st.getTransformMatrix(texMatrix) }
             hasReceivedFrame = true
             if (!notifiedFirstFrame) {
                 notifiedFirstFrame = true
