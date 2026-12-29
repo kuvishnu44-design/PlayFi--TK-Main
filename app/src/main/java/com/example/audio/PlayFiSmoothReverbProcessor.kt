@@ -54,6 +54,9 @@ class PlayFiSmoothReverbProcessor(
     private val bpOmega: Float = (CLEAN_REVERB_TWO_PI * CLEAN_REVERB_BANDPASS_HZ) / fs
     private val bpSinW: Float = sin(bpOmega)
     private val bpCosW: Float = cos(bpOmega)
+    // Cascaded 2-pole 1-pole high-pass strictly on reverb send (~110 Hz): removes 32-52 Hz Sub Bass
+    // energy before entering the comb tank while leaving dry audio and mids/highs completely intact.
+    private val sendHpAlpha: Float = (1.0 / (1.0 + (CLEAN_REVERB_TWO_PI * CLEAN_REVERB_SEND_HP_HZ) / sr)).toFloat()
 
     internal data class AlgorithmProfile(
         val id: Int,
@@ -149,6 +152,11 @@ class PlayFiSmoothReverbProcessor(
     private var bpZ1R: Float = 0.0f
     private var bpZ2R: Float = 0.0f
 
+    private var sendHp1Z: Float = 0.0f
+    private var sendHp1Prev: Float = 0.0f
+    private var sendHp2Z: Float = 0.0f
+    private var sendHp2Prev: Float = 0.0f
+
     private var b0: Float = 0.0f
     private var a1: Float = 0.0f
     private var a2: Float = 0.0f
@@ -157,11 +165,13 @@ class PlayFiSmoothReverbProcessor(
     private var targetWet: Float = mapVolumeToWet(ReverbState.DEFAULT_VOLUME_PERCENT)
     private var targetRoom: Float = mapDistanceToRoom(ReverbState.DEFAULT_DISTANCE_PERCENT)
     private var targetQ: Float = mapSpreadToQ(ReverbState.DEFAULT_SPREAD_PERCENT)
+    private var targetSpreadWidth: Float = clamp01(ReverbState.DEFAULT_SPREAD_PERCENT * 0.01f)
 
     private var enabledMix: Float = 0.0f
     private var wet: Float = targetWet
     private var room: Float = targetRoom
     private var q: Float = targetQ
+    private var spreadWidth: Float = targetSpreadWidth
     private var wasActive: Boolean = false
 
     private val monoSampleScratch = FloatArray(2)
@@ -539,6 +549,10 @@ class PlayFiSmoothReverbProcessor(
         bpZ2L = 0.0f
         bpZ1R = 0.0f
         bpZ2R = 0.0f
+        sendHp1Z = 0.0f
+        sendHp1Prev = 0.0f
+        sendHp2Z = 0.0f
+        sendHp2Prev = 0.0f
     }
 
     private fun syncParameters() {
@@ -551,6 +565,7 @@ class PlayFiSmoothReverbProcessor(
         targetWet = mapVolumeToWet(snap.volumePercent)
         targetRoom = mapDistanceToRoom(snap.distancePercent)
         targetQ = mapSpreadToQ(snap.spreadPercent)
+        targetSpreadWidth = clamp01(snap.spreadPercent * 0.01f)
     }
 
     private fun resetInternal() {
@@ -562,6 +577,7 @@ class PlayFiSmoothReverbProcessor(
         wet = targetWet
         room = targetRoom
         q = targetQ
+        spreadWidth = targetSpreadWidth
         setBandPass()
     }
 
@@ -613,25 +629,25 @@ class PlayFiSmoothReverbProcessor(
             wet = targetWet
             room = targetRoom
             q = targetQ
+            spreadWidth = targetSpreadWidth
             setBandPass()
             return
         }
 
-        val wetT = targetWet
-        val roomT = targetRoom
-        val qT = targetQ
-        val mixT = targetEnabledMix
+        val wetT = sanitizeClamp(targetWet, 0.0f, CLEAN_REVERB_MAX_WET)
+        val roomT = sanitizeClamp(targetRoom, 0.0f, CLEAN_REVERB_MAX_ROOM)
+        val qT = sanitizeClamp(targetQ, CLEAN_REVERB_MIN_Q, CLEAN_REVERB_MAX_Q)
+        val spreadT = clamp01(targetSpreadWidth)
+        val mixT = clamp01(targetEnabledMix)
 
         if (!wasActive) {
             wet = wetT
             room = roomT
             q = qT
-            enabledMix = mixT
+            spreadWidth = spreadT
+            enabledMix = 0.0f
             setBandPass()
             wasActive = true
-        } else if (abs(qT - q) > 0.0005f) {
-            q += (qT - q) * min(1.0f, safeFrames.toFloat() / qRampDenom)
-            setBandPass()
         }
 
         processCleanReverbFrames(
@@ -641,6 +657,8 @@ class PlayFiSmoothReverbProcessor(
             channels = channels,
             wetT = wetT,
             roomT = roomT,
+            qT = qT,
+            spreadT = spreadT,
             mixT = mixT,
             applyOutputCeiling = applyOutputCeiling,
         )
@@ -653,14 +671,16 @@ class PlayFiSmoothReverbProcessor(
         channels: Int,
         wetT: Float,
         roomT: Float,
+        qT: Float,
+        spreadT: Float,
         mixT: Float,
         applyOutputCeiling: Boolean,
     ) {
         val damp = CLEAN_REVERB_DAMP
         val oneMinusDamp = 1.0f - damp
-        val coeffB0 = b0
-        val coeffA1 = a1
-        val coeffA2 = a2
+        var coeffB0 = b0
+        var coeffA1 = a1
+        var coeffA2 = a2
         val cBufL = combBufL
         val cBufR = combBufR
         val cPosL = combPosL
@@ -672,105 +692,171 @@ class PlayFiSmoothReverbProcessor(
         val aPosL = apPosL
         val aPosR = apPosR
 
-        var curWet = wet
-        var curRoom = room
-        var curMix = enabledMix
-        var z1L = bpZ1L
-        var z2L = bpZ2L
-        var z1R = bpZ1R
-        var z2R = bpZ2R
+        var curWet = sanitizeClamp(wet, 0.0f, CLEAN_REVERB_MAX_WET)
+        var curRoom = sanitizeClamp(room, 0.0f, CLEAN_REVERB_MAX_ROOM)
+        var curMix = clamp01(enabledMix)
+        var curSpread = clamp01(spreadWidth)
+        var curQ = sanitizeClamp(q, CLEAN_REVERB_MIN_Q, CLEAN_REVERB_MAX_Q)
+        var qSlewing = abs(qT - curQ) > 0.0005f
+        if (!qSlewing && curQ != qT) {
+            curQ = qT
+            q = qT
+            setBandPass()
+            coeffB0 = b0
+            coeffA1 = a1
+            coeffA2 = a2
+        }
+        var z1L = sanitizeFlush(bpZ1L)
+        var z2L = sanitizeFlush(bpZ2L)
+        var z1R = sanitizeFlush(bpZ1R)
+        var z2R = sanitizeFlush(bpZ2R)
+        var hp1Z = sanitizeFlush(sendHp1Z)
+        var hp1Prev = sanitizeFlush(sendHp1Prev)
+        var hp2Z = sanitizeFlush(sendHp2Z)
+        var hp2Prev = sanitizeFlush(sendHp2Prev)
+        val hpAlpha = sendHpAlpha
         val sm = smooth
+        val qDenom = qRampDenom
+        val sinW = bpSinW
+        val cosW = bpCosW
         var idx = sampleOffset
+        var n = 0
 
-        for (n in 0 until frames) {
-            curWet += (wetT - curWet) * sm
-            curRoom += (roomT - curRoom) * sm
-            curMix += (mixT - curMix) * sm
-
-            val rawL = data[idx]
-            val rawR = if (channels == 2) data[idx + 1] else rawL
-            val inL = if (rawL.isFinite()) rawL else 0.0f
-            val inR = if (rawR.isFinite()) rawR else 0.0f
-            val x = (inL + inR) * CLEAN_REVERB_INPUT_SCALE
-
-            var l = 0.0f
-            var r = 0.0f
-            for (i in 0 until CLEAN_COMB_COUNT) {
-                val bufL = cBufL[i]
-                var pL = cPosL[i]
-                val outL = bufL[pL]
-                val sL = flush(outL * oneMinusDamp + cStoreL[i] * damp)
-                cStoreL[i] = sL
-                bufL[pL] = flush(x + sL * curRoom)
-                if (++pL >= bufL.size) pL = 0
-                cPosL[i] = pL
-                l += outL
-
-                val bufR = cBufR[i]
-                var pR = cPosR[i]
-                val outR = bufR[pR]
-                val sR = flush(outR * oneMinusDamp + cStoreR[i] * damp)
-                cStoreR[i] = sR
-                bufR[pR] = flush(x + sR * curRoom)
-                if (++pR >= bufR.size) pR = 0
-                cPosR[i] = pR
-                r += outR
-            }
-
-            for (i in 0 until CLEAN_ALLPASS_COUNT) {
-                val bufL = aBufL[i]
-                var pL = aPosL[i]
-                val bL = bufL[pL]
-                bufL[pL] = flush(l + bL * 0.5f)
-                if (++pL >= bufL.size) pL = 0
-                aPosL[i] = pL
-                l = bL - l
-
-                val bufR = aBufR[i]
-                var pR = aPosR[i]
-                val bR = bufR[pR]
-                bufR[pR] = flush(r + bR * 0.5f)
-                if (++pR >= bufR.size) pR = 0
-                aPosR[i] = pR
-                r = bR - r
-            }
-
-            val yL = coeffB0 * l + z1L
-            z1L = flush(z2L - coeffA1 * yL)
-            z2L = flush(-coeffB0 * l - coeffA2 * yL)
-
-            val yR = coeffB0 * r + z1R
-            z1R = flush(z2R - coeffA1 * yR)
-            z2R = flush(-coeffB0 * r - coeffA2 * yR)
-
-            val wetGain = curWet * curMix
-            val wetL = yL * wetGain
-            val wetR = yR * wetGain
-
-            if (channels == 2) {
-                val outL = inL + wetL
-                val outR = inR + wetR
-                if (applyOutputCeiling) {
-                    data[idx] = limit(outL)
-                    data[idx + 1] = limit(outR)
-                } else {
-                    data[idx] = outL
-                    data[idx + 1] = outR
+        while (n < frames) {
+            val subFrames = if (qSlewing) min(CLEAN_REVERB_Q_SUBBLOCK, frames - n) else frames - n
+            if (qSlewing) {
+                val nextQ = curQ + (qT - curQ) * min(1.0f, subFrames.toFloat() / qDenom)
+                curQ = sanitizeClamp(nextQ, CLEAN_REVERB_MIN_Q, CLEAN_REVERB_MAX_Q)
+                if (abs(qT - curQ) <= 0.0005f) {
+                    curQ = qT
+                    qSlewing = false
                 }
-            } else {
-                val outM = inL + 0.5f * (wetL + wetR)
-                data[idx] = if (applyOutputCeiling) limit(outM) else outM
+                val alpha = sinW / (2.0f * max(curQ, 0.01f))
+                val a0 = 1.0f + alpha
+                coeffB0 = alpha / a0
+                coeffA1 = -2.0f * cosW / a0
+                coeffA2 = (1.0f - alpha) / a0
             }
-            idx += channels
+
+            val subEnd = n + subFrames
+            while (n < subEnd) {
+                curWet += (wetT - curWet) * sm
+                curRoom += (roomT - curRoom) * sm
+                curMix += (mixT - curMix) * sm
+                curSpread += (spreadT - curSpread) * sm
+
+                val rawL = data[idx]
+                val rawR = if (channels == 2) data[idx + 1] else rawL
+                val inL = if (rawL.isFinite()) rawL else 0.0f
+                val inR = if (rawR.isFinite()) rawR else 0.0f
+
+                // Remove sub-bass energy strictly from the reverb send; dry audio stays untouched.
+                val monoSum = inL + inR
+                val hp1 = sanitizeFlush(hpAlpha * (hp1Z + monoSum - hp1Prev))
+                hp1Prev = sanitizeFlush(monoSum)
+                hp1Z = hp1
+                val hp2 = sanitizeFlush(hpAlpha * (hp2Z + hp1 - hp2Prev))
+                hp2Prev = hp1
+                hp2Z = hp2
+                val boundedSend = hp2.coerceIn(-CLEAN_REVERB_SEND_MAX_MONO, CLEAN_REVERB_SEND_MAX_MONO)
+                val x = boundedSend * CLEAN_REVERB_INPUT_SCALE
+
+                var l = 0.0f
+                var r = 0.0f
+                for (i in 0 until CLEAN_COMB_COUNT) {
+                    val bufL = cBufL[i]
+                    var pL = cPosL[i]
+                    val outL = bufL[pL]
+                    val sL = sanitizeFlush(outL * oneMinusDamp + cStoreL[i] * damp)
+                    cStoreL[i] = sL
+                    bufL[pL] = sanitizeFlush(x + sL * curRoom)
+                    if (++pL >= bufL.size) pL = 0
+                    cPosL[i] = pL
+                    l += outL
+
+                    val bufR = cBufR[i]
+                    var pR = cPosR[i]
+                    val outR = bufR[pR]
+                    val sR = sanitizeFlush(outR * oneMinusDamp + cStoreR[i] * damp)
+                    cStoreR[i] = sR
+                    bufR[pR] = sanitizeFlush(x + sR * curRoom)
+                    if (++pR >= bufR.size) pR = 0
+                    cPosR[i] = pR
+                    r += outR
+                }
+
+                for (i in 0 until CLEAN_ALLPASS_COUNT) {
+                    val bufL = aBufL[i]
+                    var pL = aPosL[i]
+                    val bL = bufL[pL]
+                    bufL[pL] = sanitizeFlush(l + bL * 0.5f)
+                    if (++pL >= bufL.size) pL = 0
+                    aPosL[i] = pL
+                    l = sanitizeFlush(bL - l)
+
+                    val bufR = aBufR[i]
+                    var pR = aPosR[i]
+                    val bR = bufR[pR]
+                    bufR[pR] = sanitizeFlush(r + bR * 0.5f)
+                    if (++pR >= bufR.size) pR = 0
+                    aPosR[i] = pR
+                    r = sanitizeFlush(bR - r)
+                }
+
+                val yL = sanitizeFlush(coeffB0 * l + z1L)
+                z1L = sanitizeFlush(z2L - coeffA1 * yL)
+                z2L = sanitizeFlush(-coeffB0 * l - coeffA2 * yL)
+
+                val yR = sanitizeFlush(coeffB0 * r + z1R)
+                z1R = sanitizeFlush(z2R - coeffA1 * yR)
+                z2R = sanitizeFlush(-coeffB0 * r - coeffA2 * yR)
+
+                val wetGain = curWet * curMix
+                // Apply real Mid/Side stereo width control driven by Spread (preserves dry unity & mono compatibility).
+                val wetMid = 0.5f * (yL + yR)
+                val wetSide = 0.5f * (yL - yR)
+                val sideScale = CLEAN_REVERB_MIN_SIDE + CLEAN_REVERB_SIDE_SPAN * curSpread
+                val midScale = CLEAN_REVERB_MIN_MID + CLEAN_REVERB_MID_SPAN * curSpread
+                val shapedL = (wetMid * midScale + wetSide * sideScale) * wetGain
+                val shapedR = (wetMid * midScale - wetSide * sideScale) * wetGain
+                val wetL = softLimitWet(shapedL)
+                val wetR = softLimitWet(shapedR)
+
+                if (channels == 2) {
+                    val outL = inL + wetL
+                    val outR = inR + wetR
+                    if (applyOutputCeiling) {
+                        data[idx] = limit(outL)
+                        data[idx + 1] = limit(outR)
+                    } else {
+                        data[idx] = if (outL.isFinite()) outL else inL
+                        data[idx + 1] = if (outR.isFinite()) outR else inR
+                    }
+                } else {
+                    val outM = inL + 0.5f * (wetL + wetR)
+                    data[idx] = if (applyOutputCeiling) limit(outM) else if (outM.isFinite()) outM else inL
+                }
+                idx += channels
+                n++
+            }
         }
 
         wet = curWet
         room = curRoom
         enabledMix = curMix
+        spreadWidth = curSpread
+        q = curQ
+        b0 = coeffB0
+        a1 = coeffA1
+        a2 = coeffA2
         bpZ1L = z1L
         bpZ2L = z2L
         bpZ1R = z1R
         bpZ2R = z2R
+        sendHp1Z = hp1Z
+        sendHp1Prev = hp1Prev
+        sendHp2Z = hp2Z
+        sendHp2Prev = hp2Prev
     }
 
     fun processStereo(inL: Float, inR: Float, outStereo: FloatArray) {
@@ -861,6 +947,20 @@ class PlayFiSmoothReverbProcessor(
         private const val CLEAN_REVERB_SMOOTH_SEC = 0.03
         private const val CLEAN_REVERB_TWO_PI = 6.2831853f
         private const val CLEAN_REVERB_DENORMAL_EPS = 1e-15f
+        private const val CLEAN_REVERB_SEND_HP_HZ = 145.0f
+        private const val CLEAN_REVERB_SEND_MAX_MONO = 2.0f
+        private const val CLEAN_REVERB_STATE_LIMIT = 12.0f
+        private const val CLEAN_REVERB_MAX_WET = 2.5f
+        private const val CLEAN_REVERB_MAX_ROOM = 0.92f
+        private const val CLEAN_REVERB_MIN_Q = 0.05f
+        private const val CLEAN_REVERB_MAX_Q = 2.0f
+        private const val CLEAN_REVERB_Q_SUBBLOCK = 32
+        private const val CLEAN_REVERB_WET_KNEE = 0.48f
+        private const val CLEAN_REVERB_WET_SPAN = 0.36f
+        private const val CLEAN_REVERB_MIN_SIDE = 0.25f
+        private const val CLEAN_REVERB_SIDE_SPAN = 0.67f
+        private const val CLEAN_REVERB_MIN_MID = 1.00f
+        private const val CLEAN_REVERB_MID_SPAN = 0.05f
 
         internal val K_ALGORITHM_PROFILES = arrayOf(
             AlgorithmProfile(0, "Intimate Studio", 36f, 0.85f, 50f, 76f, 20f, 0.38f, 0.66f, 5.5f, 18.0f),
@@ -876,11 +976,27 @@ class PlayFiSmoothReverbProcessor(
 
         private fun clamp01(v: Float): Float = if (v.isFinite()) v.coerceIn(0.0f, 1.0f) else 0.0f
         private fun limit(v: Float): Float = if (v.isFinite()) v.coerceIn(-1.0f, 1.0f) else 0.0f
-        private fun flush(v: Float): Float = if (abs(v) < CLEAN_REVERB_DENORMAL_EPS) 0.0f else v
+        private fun sanitizeFlush(v: Float): Float {
+            // Fast IEEE check: NaN fails the range comparison, avoiding Float.isFinite bit extraction per tap.
+            if (v >= -CLEAN_REVERB_STATE_LIMIT && v <= CLEAN_REVERB_STATE_LIMIT) {
+                return if (v > -CLEAN_REVERB_DENORMAL_EPS && v < CLEAN_REVERB_DENORMAL_EPS) 0.0f else v
+            }
+            if (!v.isFinite()) return 0.0f
+            return if (v < 0.0f) -CLEAN_REVERB_STATE_LIMIT else CLEAN_REVERB_STATE_LIMIT
+        }
+        // C1-smooth wet-only ceiling: strictly linear for |v| <= 0.48, asymptotically bounded to 0.84.
+        private fun softLimitWet(v: Float): Float {
+            if (v >= -CLEAN_REVERB_WET_KNEE && v <= CLEAN_REVERB_WET_KNEE) return v
+            if (!v.isFinite()) return 0.0f
+            val a = abs(v)
+            val excess = a - CLEAN_REVERB_WET_KNEE
+            val shaped = CLEAN_REVERB_WET_KNEE + CLEAN_REVERB_WET_SPAN * (excess / (CLEAN_REVERB_WET_SPAN + excess))
+            return if (v < 0.0f) -shaped else shaped
+        }
         private fun sanitizeClamp(v: Float, lo: Float, hi: Float): Float = if (v.isFinite()) v.coerceIn(lo, hi) else lo
 
-        internal fun mapVolumeToWet(percent: Float): Float = 1.35f * clamp01(percent * 0.01f)
-        internal fun mapDistanceToRoom(percent: Float): Float = 0.70f + 0.20f * clamp01(percent * 0.01f)
+        internal fun mapVolumeToWet(percent: Float): Float = 1.95f * clamp01(percent * 0.01f)
+        internal fun mapDistanceToRoom(percent: Float): Float = 0.56f + 0.36f * clamp01(percent * 0.01f)
         internal fun mapSpreadToQ(percent: Float): Float = 0.70f - 0.65f * clamp01(percent * 0.01f)
     }
 }

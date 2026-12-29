@@ -76,10 +76,10 @@ class PlayFiDspProcessor(
     private val subBoostLimiter = IsolatedSubBoostLimiter(
         sampleRate = sampleRate,
         lookaheadSamples = lookaheadFrames,
-        holdMs = 70f,
-        releaseMs = 240f,
-        slowAttackMs = 95f,
-        slowReleaseDbPerSec = 7.5f,
+        holdMs = 80f,
+        releaseMs = 320f,
+        slowAttackMs = 110f,
+        slowReleaseDbPerSec = 4.0f,
     )
     private val lowBandLimiter = StereoLookaheadLimiter(
         sampleRate = sampleRate,
@@ -1680,7 +1680,9 @@ class PlayFiDspProcessor(
                 val highDryL = highTotL - highBstL
                 val highDryR = highTotR - highBstR
 
-                val highEqBoostActive = hasHighBandEqBoost && (smoothEqGainLin > 1.045f || max(abs(highBstL), abs(highBstR)) > 1e-4f)
+                // Keep lowBandTotalCeiling strictly config-driven (no per-sample 0.96 <-> 0.78 snapping on
+                // transient high-band energy, which caused overall low-end volume modulation).
+                val highEqBoostActive = hasHighBandEqBoost && smoothEqGainLin > 1.045f
                 val lowBoostCeiling: Float
                 val lowBandTotalCeiling: Float
                 if (highEqBoostActive) {
@@ -1689,7 +1691,7 @@ class PlayFiDspProcessor(
                     val highBMag = max(abs(highBstL), abs(highBstR))
                     val highReserve = min(highBMag, availBoost * 0.85f)
                     lowBoostCeiling = (dryPeak + availBoost - highReserve).coerceIn(0.65f, EQ_HEADROOM_CEILING)
-                    lowBandTotalCeiling = 0.78f
+                    lowBandTotalCeiling = 0.84f
                 } else {
                     lowBoostCeiling = EQ_HEADROOM_CEILING
                     lowBandTotalCeiling = EQ_HEADROOM_CEILING
@@ -2445,7 +2447,7 @@ class PlayFiDspProcessor(
         private const val LOW_SPLIT_HZ = 115.0
         private const val EQ_HEADROOM_CEILING = 0.96f // Full headroom for dry + EQ without master limiter pumping
         private const val EQ_HIGH_BOOST_CEILING = 0.975f // High-band boost ceiling below master limiter
-        private const val SUB_SAFE_CEILING = 0.95f // Clean margin below master limiter so Sub never ducks dry song
+        private const val SUB_SAFE_CEILING = 0.90f // Clean cushion below master limiter so Sub never ducks dry song
         private const val TREBLE_SHELF_HZ = 5500.0
         private const val MASTER_LIMIT_CEILING = 0.98f
     }
