@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.audio.AudioFxConfig
 import com.example.audio.AudioFxDestination
@@ -727,6 +728,7 @@ object PlayFiPlaybackController {
             AudioOutputRoute.UNKNOWN,
             -> AudioOutputRoute.INBUILT_SPEAKER
         }
+        Log.i("PlayFiAudioFx", "handleOutputBecomingNoisy detected=$detected resolved=$resolved")
         setActiveOutputRouteInternal(resolved, forceRouteRecovery = true)
         scheduleRouteSettleRefresh(ROUTE_SETTLE_FOLLOWUP_MS)
     }
@@ -759,6 +761,11 @@ object PlayFiPlaybackController {
     private fun dispatchRouteToLivePlayers(route: AudioOutputRoute, forceRecovery: Boolean) {
         val preferred = preferredOutputDeviceFor(route)
         val connected = route == AudioOutputRoute.WIRED_OR_USB
+        Log.i(
+            "PlayFiAudioFx",
+            "dispatchRouteToLivePlayers route=$route force=$forceRecovery " +
+                "hasAudio=${pcmAudioPlayer != null} hasVideoSink=${externalVideoAudioSink != null} hasFallbackMp=${mediaPlayer != null}",
+        )
         audioEngineInstance?.setHeadphonesConnected(connected)
         pcmAudioPlayer?.onOutputRouteChanged(
             route = route,

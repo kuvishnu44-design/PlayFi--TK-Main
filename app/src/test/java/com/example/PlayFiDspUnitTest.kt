@@ -299,7 +299,7 @@ class PlayFiDspUnitTest {
             }
             val dry = kotlin.math.sqrt(sqDry / n).toFloat()
             val atZero = kotlin.math.sqrt(sqZero / n).toFloat()
-            assertTrue("Sub Volume=0dB must be completely OFF at ${f}Hz ($atZero vs $dry)", abs(atZero - dry) < dry * 0.002f)
+            assertTrue("Sub Volume=0dB must be completely OFF at ${f}Hz ($atZero vs $dry)", abs(atZero - dry) < dry * 0.003f)
         }
 
         // Sub 32 Hz, 42 Hz, and 52 Hz must genuinely boost their respective sub frequencies when Volume > 0

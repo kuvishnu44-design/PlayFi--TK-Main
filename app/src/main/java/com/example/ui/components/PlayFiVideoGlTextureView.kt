@@ -6,6 +6,7 @@ import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.util.Log
 import android.view.Surface
 import android.view.TextureView
 import com.example.model.VideoColorAdjustState
@@ -186,10 +187,12 @@ class PlayFiVideoGlTextureView(
     }
 
     private fun activateDirectFallback(outputTexture: SurfaceTexture) {
+        Log.w(TAG, "Activating direct SurfaceTexture fallback (no GL shader)")
         mainHandler.post {
             if (!isAvailable || surfaceTexture !== outputTexture) return@post
             val surface = runCatching { Surface(outputTexture) }.getOrNull() ?: return@post
             if (!surface.isValid) {
+                Log.w(TAG, "Direct fallback Surface invalid")
                 runCatching { surface.release() }
                 return@post
             }
@@ -328,6 +331,7 @@ class PlayFiVideoGlTextureView(
             var fallbackTriggered = false
             try {
                 if (!initEgl()) {
+                    Log.w(TAG, "initEgl failed; falling back to direct SurfaceTexture")
                     releaseGlAndEgl()
                     fallbackTriggered = true
                     activateDirectFallback(outputTexture)
@@ -335,6 +339,7 @@ class PlayFiVideoGlTextureView(
                 }
                 renderer.onSurfaceCreated(null, null)
                 if (!renderer.isProgramReady()) {
+                    Log.w(TAG, "GL shader program not ready; falling back to direct SurfaceTexture")
                     releaseGlAndEgl()
                     fallbackTriggered = true
                     activateDirectFallback(outputTexture)
@@ -395,13 +400,15 @@ class PlayFiVideoGlTextureView(
                             hasPresentedSurface = true
                         } else {
                             val err = localEgl.eglGetError()
+                            Log.w(TAG, "eglSwapBuffers failed err=0x${err.toString(16)}")
                             if (err == EGL11.EGL_CONTEXT_LOST) {
                                 break
                             }
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                Log.e(TAG, "GlTextureThread failed: ${err.message}", err)
                 if (!fallbackTriggered && !shouldQuit) {
                     releaseGlAndEgl()
                     fallbackTriggered = true
@@ -492,6 +499,7 @@ class PlayFiVideoGlTextureView(
     }
 
     companion object {
+        private const val TAG = "PlayFiVideo"
         internal const val GL_THREAD_JAVA_PRIORITY = Thread.NORM_PRIORITY + 2
         private const val EGL_CONTEXT_CLIENT_VERSION = 0x3098
         private const val EGL_OPENGL_ES2_BIT = 4

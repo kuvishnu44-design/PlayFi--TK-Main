@@ -328,13 +328,14 @@ class PlayFiDspProcessor(
             smoothEqDb[b] = cfg.equalizer.bandsDb.getOrElse(b) { 0f }
                 .coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB)
         }
+        val eqHasNonZero = eqHasAnyNonZero(cfg.equalizer)
         val subVolDbClamped = cfg.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
         val subHasGain = cfg.sub.enabled && subVolDbClamped > 0.01f
         val subActive = cfg.sub.enabled
         smoothSubMix = if (subActive) 1f else 0f
         smoothMonoSubMix = if (subActive && cfg.sub.monoSubEnabled) 1f else 0f
-        smoothSplitMix = if (subActive || cfg.equalizer.enabled) 1f else 0f
-        splitWasActive = subActive || cfg.equalizer.enabled
+        smoothSplitMix = if (subActive || eqHasNonZero) 1f else 0f
+        splitWasActive = subActive || eqHasNonZero
         smoothSubVolDb = subVolDbClamped
         smoothSubVolLin = if (subHasGain) computeSubBaseBoostLin(smoothSubVolDb) else 1f
         subVolLinDelta = 0f
@@ -426,23 +427,52 @@ class PlayFiDspProcessor(
             return
         }
 
-        if (cfg.masterEnabled && cfg.reverb.enabled) {
-            reverbWasActiveInEngine = true
-        }
-        val masterTarget = if (cfg.masterEnabled) 1f else 0f
-        val eqMixTarget = if (cfg.equalizer.enabled) 1f else 0f
-        val eqGainTarget = computeEffectiveEqGainLin(cfg.equalizer)
+        val eqHasNonZero = eqHasAnyNonZero(cfg.equalizer)
         val subVolDbTarget = cfg.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
         // Keep the phase-exact LR20 crossover warm whenever Sub is enabled (even at Volume = 0 dB,
         // where LP + HP has exact 0.000 dB magnitude) so adjusting Volume never comb-filters dry audio.
         val subActiveTarget = if (cfg.sub.enabled) 1f else 0f
+        val trebleHasActive = cfg.treble.enabled && cfg.treble.gainDb > 0.01f
+        val reverbHasActive = cfg.reverb.enabled && cfg.reverb.volumePercent > 0.01f
+        val monoTarget = if (cfg.channel.enabled && cfg.channel.mode == ChannelMode.MONO) 1f else 0f
+        val adjustNonCenter = cfg.adjust.enabled && cfg.adjust.position != AdjustPosition.CENTER
+
+        // Fast bit-clean transparent bypass for Flat / all-neutral configs when smoothers are settled.
+        // Avoids running 20-stage LR20 crossover + 24-stage LR8 split limiter + master limiter on Flat.
+        // Strictly zero-allocation (indexed loop only).
+        if (!eqHasNonZero && !cfg.sub.enabled && !trebleHasActive && !reverbHasActive &&
+            monoTarget < 0.0005f && !adjustNonCenter &&
+            smoothSubMix < 0.0005f && smoothSplitMix < 0.0005f &&
+            smoothTrebleMix < 0.0005f && smoothMonoMix < 0.0005f &&
+            abs(smoothAdjustLeftGain - 1f) < 0.0005f && abs(smoothAdjustRightGain - 1f) < 0.0005f &&
+            abs(smoothEqGainLin - 1f) < 0.0005f && !eqWasActive && !subWasActive &&
+            !trebleWasActive && !splitWasActive && !reverbWasActiveInEngine
+        ) {
+            masterLimiter.reset()
+            highBandDelay.reset()
+            var bi = sampleOffset
+            for (i in 0 until frameCount) {
+                val l = interleavedStereo[bi]
+                val r = interleavedStereo[bi + 1]
+                interleavedStereo[bi] = if (l.isFinite()) l.coerceIn(-1f, 1f) else 0f
+                interleavedStereo[bi + 1] = if (r.isFinite()) r.coerceIn(-1f, 1f) else 0f
+                bi += 2
+            }
+            return
+        }
+
+        if (cfg.masterEnabled && cfg.reverb.enabled) {
+            reverbWasActiveInEngine = true
+        }
+        val masterTarget = if (cfg.masterEnabled) 1f else 0f
+        val eqMixTarget = if (eqHasNonZero) 1f else 0f
+        val eqGainTarget = computeEffectiveEqGainLin(cfg.equalizer)
         val monoSubTarget = if (cfg.sub.enabled && cfg.sub.monoSubEnabled) 1f else 0f
         val sub32DbTarget = cfg.sub.gain32HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
         val sub42DbTarget = cfg.sub.gain42HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
         val sub52DbTarget = cfg.sub.gain52HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
         val trebleActiveTarget = if (cfg.treble.enabled) 1f else 0f
         val trebleDbTarget = cfg.treble.gainDb.coerceIn(TrebleState.MIN_DB, TrebleState.MAX_DB)
-        val monoTarget = if (cfg.channel.enabled && cfg.channel.mode == ChannelMode.MONO) 1f else 0f
         val adjustLeftTarget: Float
         val adjustRightTarget: Float
         if (cfg.adjust.enabled) {
@@ -497,9 +527,9 @@ class PlayFiDspProcessor(
             coeffRampRemaining > 0 || subRampRemaining > 0 ||
             abs(targetSubVolLin - smoothSubVolLin) > subVolLinTol
 
-        // Keep LR8 split-band limiter crossover warm whenever EQ or Sub is enabled so engaging
-        // any EQ/Sub slider from 0 dB never crossfades cold phase-shifted rails against dry audio.
-        val splitTargetConst = if (cfg.sub.enabled || cfg.equalizer.enabled || smoothSubMix > 0.0005f || eqWasActive) 1f else 0f
+        // Engage LR8 split-band limiter crossover only when Sub is enabled or EQ has non-neutral processing
+        // (or while an active branch is smoothly ramping back down), so Flat stays light and bit-clean.
+        val splitTargetConst = if (cfg.sub.enabled || eqHasNonZero || smoothSubMix > 0.0005f || eqWasActive) 1f else 0f
         val splitSettled = abs(splitTargetConst - smoothSplitMix) <= 0.0005f &&
             (smoothSplitMix <= 0.0005f || smoothSplitMix >= 0.9995f)
 
@@ -663,6 +693,17 @@ class PlayFiDspProcessor(
 
         // Flush filter denormals once per block instead of 200+ branches per sample
         flushBlockDenormals()
+    }
+
+    private fun eqHasAnyNonZero(eq: EqualizerState): Boolean {
+        if (!eq.enabled) return false
+        if (abs(eq.gainDb) > 0.01f) return true
+        val bands = eq.bandsDb
+        val n = bands.size
+        for (i in 0 until n) {
+            if (abs(bands[i]) > 0.01f) return true
+        }
+        return false
     }
 
     private fun eqHasActiveRamp(): Boolean {

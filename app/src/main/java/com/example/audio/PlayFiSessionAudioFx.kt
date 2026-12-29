@@ -11,6 +11,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import java.lang.ref.WeakReference
 import kotlin.math.pow
 
@@ -71,6 +72,8 @@ class PlayFiSessionAudioFx {
     private var legacyEqualizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
     private var virtualizer: Virtualizer? = null
+    @Volatile
+    private var loggedFallbackReverbWarning: Boolean = false
 
     fun attach(
         mediaPlayer: MediaPlayer,
@@ -116,6 +119,8 @@ class PlayFiSessionAudioFx {
                     DynamicsProcessing(0, sessionId, dpConfig).apply {
                         enabled = true
                     }
+                }.onFailure { err ->
+                    Log.w(TAG, "DynamicsProcessing init failed (session=$sessionId): ${err.message}", err)
                 }.getOrNull()
             }
 
@@ -123,8 +128,14 @@ class PlayFiSessionAudioFx {
             if (dynamicsProcessing == null) {
                 legacyEqualizer = runCatching {
                     Equalizer(0, sessionId).apply { enabled = true }
+                }.onFailure { err ->
+                    Log.w(TAG, "Legacy Equalizer init failed (session=$sessionId): ${err.message}", err)
                 }.getOrNull()
             }
+            Log.i(
+                TAG,
+                "attach session=$sessionId dp=${dynamicsProcessing != null} legacyEq=${legacyEqualizer != null}",
+            )
 
             // 2. Sub BassBoost
             bassBoost = runCatching {
@@ -374,7 +385,8 @@ class PlayFiSessionAudioFx {
                     dp.setLimiterAllChannelsTo(limiter)
                     lastDpLimiterConfigured = true
                 }
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                Log.e(TAG, "DynamicsProcessing runtime failure; switching to legacy Equalizer: ${err.message}", err)
                 dpFailed = true
             }
             if (!dpFailed) return
@@ -394,9 +406,12 @@ class PlayFiSessionAudioFx {
             lastDpPostTrebleActive = null
             lastDpPostTrebleDb = Float.NaN
             lastDpLimiterConfigured = false
+            lastEqEnabled = null
             if (legacyEqualizer == null && attachedSessionId > 0) {
                 legacyEqualizer = runCatching {
                     Equalizer(0, attachedSessionId).apply { enabled = masterOn }
+                }.onFailure { err ->
+                    Log.w(TAG, "Legacy Equalizer fallback init failed: ${err.message}", err)
                 }.getOrNull()
             }
         }
@@ -444,6 +459,8 @@ class PlayFiSessionAudioFx {
                 val mb = (db * 100f).toInt().coerceIn(minMb, maxMb).toShort()
                 eq.setBandLevel(b.toShort(), mb)
             }
+        }.onFailure { err ->
+            Log.w(TAG, "Legacy Equalizer apply failed: ${err.message}", err)
         }
     }
 
@@ -465,6 +482,10 @@ class PlayFiSessionAudioFx {
         // on the fallback MediaPlayer path. On Android 10-16+ and emulators, global aux reverb causes
         // AudioFlinger track re-routing (audible sticking/cracking) and native/Binder crashes.
         // Primary music and video playback runs full software reverb in PlayFiPcmAudioPlayer.
+        if (masterOn && config.reverb.enabled && config.reverb.volumePercent > 0.01f && !loggedFallbackReverbWarning) {
+            loggedFallbackReverbWarning = true
+            Log.w(TAG, "Reverb requested on fallback MediaPlayer session FX path (software reverb unavailable in fallback)")
+        }
     }
 
     private fun interpolateEqBandDb(bands: List<Float>, targetHz: Float): Float {
@@ -547,6 +568,7 @@ class PlayFiSessionAudioFx {
     }
 
     companion object {
+        private const val TAG = "PlayFiAudioFx"
         private const val MIN_FX_IPC_INTERVAL_MS = 33L
 
         // Upper cutoff frequencies for PlayFi's 10 EQ bands (42 .. 16000 Hz):
