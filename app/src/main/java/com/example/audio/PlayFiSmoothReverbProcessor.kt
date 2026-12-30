@@ -54,9 +54,42 @@ class PlayFiSmoothReverbProcessor(
     private val bpOmega: Float = (CLEAN_REVERB_TWO_PI * CLEAN_REVERB_BANDPASS_HZ) / fs
     private val bpSinW: Float = sin(bpOmega)
     private val bpCosW: Float = cos(bpOmega)
-    // Cascaded 2-pole 1-pole high-pass strictly on reverb send (~110 Hz): removes 32-52 Hz Sub Bass
-    // energy before entering the comb tank while leaving dry audio and mids/highs completely intact.
-    private val sendHpAlpha: Float = (1.0 / (1.0 + (CLEAN_REVERB_TWO_PI * CLEAN_REVERB_SEND_HP_HZ) / sr)).toFloat()
+    // 4th-order Butterworth high-pass strictly on reverb send (160 Hz, -24 dB/oct):
+    // gives ~-46.5 dB rejection at 42 Hz and ~-39.1 dB at 52 Hz while keeping >=250 Hz at 0.0 dB.
+    private val sendHpB01: Float
+    private val sendHpB11: Float
+    private val sendHpB21: Float
+    private val sendHpA11: Float
+    private val sendHpA21: Float
+    private val sendHpB02: Float
+    private val sendHpB12: Float
+    private val sendHpB22: Float
+    private val sendHpA12: Float
+    private val sendHpA22: Float
+
+    init {
+        val w0 = (CLEAN_REVERB_TWO_PI.toDouble() * CLEAN_REVERB_SEND_HP_HZ.toDouble()) / sr
+        val cosW0 = cos(w0)
+        val sinW0 = kotlin.math.sin(w0)
+        // 4th-order Butterworth section Q values: 1 / (2*cos(pi/8)), 1 / (2*cos(3*pi/8))
+        val q1 = 0.5411961001461970
+        val alpha1 = sinW0 / (2.0 * q1)
+        val a01 = 1.0 + alpha1
+        sendHpB01 = (((1.0 + cosW0) * 0.5) / a01).toFloat()
+        sendHpB11 = (-(1.0 + cosW0) / a01).toFloat()
+        sendHpB21 = sendHpB01
+        sendHpA11 = ((-2.0 * cosW0) / a01).toFloat()
+        sendHpA21 = ((1.0 - alpha1) / a01).toFloat()
+
+        val q2 = 1.3065629648763764
+        val alpha2 = sinW0 / (2.0 * q2)
+        val a02 = 1.0 + alpha2
+        sendHpB02 = (((1.0 + cosW0) * 0.5) / a02).toFloat()
+        sendHpB12 = (-(1.0 + cosW0) / a02).toFloat()
+        sendHpB22 = sendHpB02
+        sendHpA12 = ((-2.0 * cosW0) / a02).toFloat()
+        sendHpA22 = ((1.0 - alpha2) / a02).toFloat()
+    }
 
     internal data class AlgorithmProfile(
         val id: Int,
@@ -152,10 +185,10 @@ class PlayFiSmoothReverbProcessor(
     private var bpZ1R: Float = 0.0f
     private var bpZ2R: Float = 0.0f
 
-    private var sendHp1Z: Float = 0.0f
-    private var sendHp1Prev: Float = 0.0f
-    private var sendHp2Z: Float = 0.0f
-    private var sendHp2Prev: Float = 0.0f
+    private var sendHp1Z1: Float = 0.0f
+    private var sendHp1Z2: Float = 0.0f
+    private var sendHp2Z1: Float = 0.0f
+    private var sendHp2Z2: Float = 0.0f
 
     private var b0: Float = 0.0f
     private var a1: Float = 0.0f
@@ -549,10 +582,10 @@ class PlayFiSmoothReverbProcessor(
         bpZ2L = 0.0f
         bpZ1R = 0.0f
         bpZ2R = 0.0f
-        sendHp1Z = 0.0f
-        sendHp1Prev = 0.0f
-        sendHp2Z = 0.0f
-        sendHp2Prev = 0.0f
+        sendHp1Z1 = 0.0f
+        sendHp1Z2 = 0.0f
+        sendHp2Z1 = 0.0f
+        sendHp2Z2 = 0.0f
     }
 
     private fun syncParameters() {
@@ -710,11 +743,20 @@ class PlayFiSmoothReverbProcessor(
         var z2L = sanitizeFlush(bpZ2L)
         var z1R = sanitizeFlush(bpZ1R)
         var z2R = sanitizeFlush(bpZ2R)
-        var hp1Z = sanitizeFlush(sendHp1Z)
-        var hp1Prev = sanitizeFlush(sendHp1Prev)
-        var hp2Z = sanitizeFlush(sendHp2Z)
-        var hp2Prev = sanitizeFlush(sendHp2Prev)
-        val hpAlpha = sendHpAlpha
+        var hp1Z1 = sanitizeFlush(sendHp1Z1)
+        var hp1Z2 = sanitizeFlush(sendHp1Z2)
+        var hp2Z1 = sanitizeFlush(sendHp2Z1)
+        var hp2Z2 = sanitizeFlush(sendHp2Z2)
+        val hpB01 = sendHpB01
+        val hpB11 = sendHpB11
+        val hpB21 = sendHpB21
+        val hpA11 = sendHpA11
+        val hpA21 = sendHpA21
+        val hpB02 = sendHpB02
+        val hpB12 = sendHpB12
+        val hpB22 = sendHpB22
+        val hpA12 = sendHpA12
+        val hpA22 = sendHpA22
         val sm = smooth
         val qDenom = qRampDenom
         val sinW = bpSinW
@@ -750,15 +792,15 @@ class PlayFiSmoothReverbProcessor(
                 val inL = if (rawL.isFinite()) rawL else 0.0f
                 val inR = if (rawR.isFinite()) rawR else 0.0f
 
-                // Remove sub-bass energy strictly from the reverb send; dry audio stays untouched.
+                // 4th-order Butterworth HPF @ 160 Hz strictly on reverb send; dry audio stays untouched.
                 val monoSum = inL + inR
-                val hp1 = sanitizeFlush(hpAlpha * (hp1Z + monoSum - hp1Prev))
-                hp1Prev = sanitizeFlush(monoSum)
-                hp1Z = hp1
-                val hp2 = sanitizeFlush(hpAlpha * (hp2Z + hp1 - hp2Prev))
-                hp2Prev = hp1
-                hp2Z = hp2
-                val boundedSend = hp2.coerceIn(-CLEAN_REVERB_SEND_MAX_MONO, CLEAN_REVERB_SEND_MAX_MONO)
+                val hp1 = sanitizeFlush(hpB01 * monoSum + hp1Z1)
+                hp1Z1 = sanitizeFlush(hpB11 * monoSum - hpA11 * hp1 + hp1Z2)
+                hp1Z2 = sanitizeFlush(hpB21 * monoSum - hpA21 * hp1)
+                val hp2 = sanitizeFlush(hpB02 * hp1 + hp2Z1)
+                hp2Z1 = sanitizeFlush(hpB12 * hp1 - hpA12 * hp2 + hp2Z2)
+                hp2Z2 = sanitizeFlush(hpB22 * hp1 - hpA22 * hp2)
+                val boundedSend = softLimitSend(hp2)
                 val x = boundedSend * CLEAN_REVERB_INPUT_SCALE
 
                 var l = 0.0f
@@ -769,7 +811,7 @@ class PlayFiSmoothReverbProcessor(
                     val outL = bufL[pL]
                     val sL = sanitizeFlush(outL * oneMinusDamp + cStoreL[i] * damp)
                     cStoreL[i] = sL
-                    bufL[pL] = sanitizeFlush(x + sL * curRoom)
+                    bufL[pL] = sanitizeFlush(softLimitTankState(x + sL * curRoom))
                     if (++pL >= bufL.size) pL = 0
                     cPosL[i] = pL
                     l += outL
@@ -779,7 +821,7 @@ class PlayFiSmoothReverbProcessor(
                     val outR = bufR[pR]
                     val sR = sanitizeFlush(outR * oneMinusDamp + cStoreR[i] * damp)
                     cStoreR[i] = sR
-                    bufR[pR] = sanitizeFlush(x + sR * curRoom)
+                    bufR[pR] = sanitizeFlush(softLimitTankState(x + sR * curRoom))
                     if (++pR >= bufR.size) pR = 0
                     cPosR[i] = pR
                     r += outR
@@ -853,10 +895,10 @@ class PlayFiSmoothReverbProcessor(
         bpZ2L = z2L
         bpZ1R = z1R
         bpZ2R = z2R
-        sendHp1Z = hp1Z
-        sendHp1Prev = hp1Prev
-        sendHp2Z = hp2Z
-        sendHp2Prev = hp2Prev
+        sendHp1Z1 = hp1Z1
+        sendHp1Z2 = hp1Z2
+        sendHp2Z1 = hp2Z1
+        sendHp2Z2 = hp2Z2
     }
 
     fun processStereo(inL: Float, inR: Float, outStereo: FloatArray) {
@@ -947,8 +989,11 @@ class PlayFiSmoothReverbProcessor(
         private const val CLEAN_REVERB_SMOOTH_SEC = 0.03
         private const val CLEAN_REVERB_TWO_PI = 6.2831853f
         private const val CLEAN_REVERB_DENORMAL_EPS = 1e-15f
-        private const val CLEAN_REVERB_SEND_HP_HZ = 145.0f
-        private const val CLEAN_REVERB_SEND_MAX_MONO = 2.0f
+        private const val CLEAN_REVERB_SEND_HP_HZ = 160.0f
+        private const val CLEAN_REVERB_SEND_KNEE = 1.2f
+        private const val CLEAN_REVERB_SEND_SPAN = 0.8f
+        private const val CLEAN_REVERB_TANK_KNEE = 6.0f
+        private const val CLEAN_REVERB_TANK_SPAN = 5.5f
         private const val CLEAN_REVERB_STATE_LIMIT = 12.0f
         private const val CLEAN_REVERB_MAX_WET = 2.5f
         private const val CLEAN_REVERB_MAX_ROOM = 0.92f
@@ -991,6 +1036,24 @@ class PlayFiSmoothReverbProcessor(
             val a = abs(v)
             val excess = a - CLEAN_REVERB_WET_KNEE
             val shaped = CLEAN_REVERB_WET_KNEE + CLEAN_REVERB_WET_SPAN * (excess / (CLEAN_REVERB_WET_SPAN + excess))
+            return if (v < 0.0f) -shaped else shaped
+        }
+        // C1-smooth send ceiling: strictly linear for |v| <= 1.2, asymptotically bounded to 2.0.
+        private fun softLimitSend(v: Float): Float {
+            if (v >= -CLEAN_REVERB_SEND_KNEE && v <= CLEAN_REVERB_SEND_KNEE) return v
+            if (!v.isFinite()) return 0.0f
+            val a = abs(v)
+            val excess = a - CLEAN_REVERB_SEND_KNEE
+            val shaped = CLEAN_REVERB_SEND_KNEE + CLEAN_REVERB_SEND_SPAN * (excess / (CLEAN_REVERB_SEND_SPAN + excess))
+            return if (v < 0.0f) -shaped else shaped
+        }
+        // C1-smooth internal comb feedback guard: linear for |v| <= 6.0, asymptotically bounded below ±11.5.
+        private fun softLimitTankState(v: Float): Float {
+            if (v >= -CLEAN_REVERB_TANK_KNEE && v <= CLEAN_REVERB_TANK_KNEE) return v
+            if (!v.isFinite()) return 0.0f
+            val a = abs(v)
+            val excess = a - CLEAN_REVERB_TANK_KNEE
+            val shaped = CLEAN_REVERB_TANK_KNEE + CLEAN_REVERB_TANK_SPAN * (excess / (CLEAN_REVERB_TANK_SPAN + excess))
             return if (v < 0.0f) -shaped else shaped
         }
         private fun sanitizeClamp(v: Float, lo: Float, hi: Float): Float = if (v.isFinite()) v.coerceIn(lo, hi) else lo

@@ -299,8 +299,8 @@ class PlayFiSessionAudioFx {
                 val subVolDb = config.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
                 val subActive = config.sub.enabled && subVolDb > 0.01f
                 val subVolNorm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-                val subBaseDb = subVolNorm.toDouble().pow(0.75).toFloat() * 9.5f
-                val subBandScale = subVolNorm.toDouble().pow(0.55).toFloat()
+                val subBaseDb = subVolNorm.toDouble().pow(0.85).toFloat() * 10.0f
+                val subBandScale = subVolNorm.toDouble().pow(0.45).toFloat()
                 val trebleActive = config.treble.enabled
                 val sub32Db = config.sub.gain32HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
                 val sub42Db = config.sub.gain42HzDb.coerceIn(SubState.MIN_GAIN_DB, SubState.MAX_GAIN_DB)
@@ -422,8 +422,8 @@ class PlayFiSessionAudioFx {
             val subVolDb = config.sub.volumeDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB)
             val subActive = config.sub.enabled && subVolDb > 0.01f
             val subVolNorm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-            val subBaseDb = subVolNorm.toDouble().pow(0.75).toFloat() * 9.5f
-            val subBandScale = subVolNorm.toDouble().pow(0.55).toFloat()
+            val subBaseDb = subVolNorm.toDouble().pow(0.85).toFloat() * 10.0f
+            val subBandScale = subVolNorm.toDouble().pow(0.45).toFloat()
             val active = masterOn && hasActiveFxProcessing(config)
             if (lastEqEnabled != active) {
                 eq.enabled = active

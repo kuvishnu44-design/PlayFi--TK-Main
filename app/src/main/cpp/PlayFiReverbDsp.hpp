@@ -190,7 +190,16 @@ private:
             const float out = buf[pos];
             const float nextStore = out * (1.0f - damp) + store * damp;
             store = (std::fabs(nextStore) < 1e-15f) ? 0.0f : nextStore;
-            const float nextBuf = in + store * fb;
+            float nextBuf = in + store * fb;
+            if (!std::isfinite(nextBuf)) {
+                nextBuf = 0.0f;
+            } else if (nextBuf > 6.0f) {
+                const float ex = nextBuf - 6.0f;
+                nextBuf = 6.0f + 5.5f * (ex / (5.5f + ex));
+            } else if (nextBuf < -6.0f) {
+                const float ex = -nextBuf - 6.0f;
+                nextBuf = -(6.0f + 5.5f * (ex / (5.5f + ex)));
+            }
             buf[pos] = (std::fabs(nextBuf) < 1e-15f) ? 0.0f : nextBuf;
             if (++pos >= buf.size()) {
                 pos = 0;
@@ -270,6 +279,9 @@ private:
     float b0_ = 0.0f;
     float a1_ = 0.0f;
     float a2_ = 0.0f;
+    float sendHpB01_ = 1.0f, sendHpB11_ = 0.0f, sendHpB21_ = 0.0f, sendHpA11_ = 0.0f, sendHpA21_ = 0.0f;
+    float sendHpB02_ = 1.0f, sendHpB12_ = 0.0f, sendHpB22_ = 0.0f, sendHpA12_ = 0.0f, sendHpA22_ = 0.0f;
+    float sendHp1Z1_ = 0.0f, sendHp1Z2_ = 0.0f, sendHp2Z1_ = 0.0f, sendHp2Z2_ = 0.0f;
 
     // Control-thread writer serialization (never touched by audio thread).
     mutable std::atomic_flag writerLock_ = ATOMIC_FLAG_INIT;

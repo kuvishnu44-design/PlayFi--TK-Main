@@ -15,6 +15,11 @@ constexpr float kCleanBandPassHz = 1000.0f;
 constexpr float kCleanSmoothSec = 0.03f;
 constexpr float kCleanDamp = 0.2f;
 constexpr float kCleanInputScale = 0.015f;
+constexpr float kCleanSendHpHz = 160.0f;
+constexpr float kCleanSendKnee = 1.2f;
+constexpr float kCleanSendSpan = 0.8f;
+constexpr float kCleanWetKnee = 0.48f;
+constexpr float kCleanWetSpan = 0.36f;
 
 constexpr std::array<int, ReverbSpec::kCombCount> kCleanCl = {
     1674, 1782, 1915, 2034, 2133, 2236, 2335, 2425
@@ -68,6 +73,24 @@ inline float limit(float v) noexcept {
     return isFiniteFast(v) ? clampf(v, -1.0f, 1.0f) : 0.0f;
 }
 
+inline float softLimitSend(float v) noexcept {
+    if (v >= -kCleanSendKnee && v <= kCleanSendKnee) return v;
+    if (!isFiniteFast(v)) return 0.0f;
+    const float a = std::fabs(v);
+    const float excess = a - kCleanSendKnee;
+    const float shaped = kCleanSendKnee + kCleanSendSpan * (excess / (kCleanSendSpan + excess));
+    return v < 0.0f ? -shaped : shaped;
+}
+
+inline float softLimitWet(float v) noexcept {
+    if (v >= -kCleanWetKnee && v <= kCleanWetKnee) return v;
+    if (!isFiniteFast(v)) return 0.0f;
+    const float a = std::fabs(v);
+    const float excess = a - kCleanWetKnee;
+    const float shaped = kCleanWetKnee + kCleanWetSpan * (excess / (kCleanWetSpan + excess));
+    return v < 0.0f ? -shaped : shaped;
+}
+
 inline std::size_t clampAlgorithmIndex(int algorithmId) noexcept {
     return static_cast<std::size_t>(std::clamp(algorithmId, 0, static_cast<int>(kAlgorithmProfiles.size()) - 1));
 }
@@ -116,6 +139,24 @@ void PlayFiReverbDsp::prepare(double sampleRate) noexcept {
     bpSinW_ = std::sin(w);
     bpCosW_ = std::cos(w);
 
+    const double hpW0 = static_cast<double>(kCleanTwoPi) * static_cast<double>(kCleanSendHpHz) / sampleRate_;
+    const double cosHp = std::cos(hpW0);
+    const double sinHp = std::sin(hpW0);
+    const double a1q = sinHp / (2.0 * 0.5411961001461970);
+    const double a01 = 1.0 + a1q;
+    sendHpB01_ = static_cast<float>(((1.0 + cosHp) * 0.5) / a01);
+    sendHpB11_ = static_cast<float>(-(1.0 + cosHp) / a01);
+    sendHpB21_ = sendHpB01_;
+    sendHpA11_ = static_cast<float>((-2.0 * cosHp) / a01);
+    sendHpA21_ = static_cast<float>((1.0 - a1q) / a01);
+    const double a2q = sinHp / (2.0 * 1.3065629648763764);
+    const double a02 = 1.0 + a2q;
+    sendHpB02_ = static_cast<float>(((1.0 + cosHp) * 0.5) / a02);
+    sendHpB12_ = static_cast<float>(-(1.0 + cosHp) / a02);
+    sendHpB22_ = sendHpB02_;
+    sendHpA12_ = static_cast<float>((-2.0 * cosHp) / a02);
+    sendHpA22_ = static_cast<float>((1.0 - a2q) / a02);
+
     prepared_ = true;
     while (writerLock_.test_and_set(std::memory_order_acquire)) {}
     publishControlSnapshotLocked();
@@ -145,6 +186,10 @@ void PlayFiReverbDsp::resetDelayStates() noexcept {
     for (auto& a : apR_) a.clear();
     bpL_.clear();
     bpR_.clear();
+    sendHp1Z1_ = 0.0f;
+    sendHp1Z2_ = 0.0f;
+    sendHp2Z1_ = 0.0f;
+    sendHp2Z2_ = 0.0f;
 }
 
 void PlayFiReverbDsp::publishControlSnapshotLocked() noexcept {
@@ -542,7 +587,7 @@ void PlayFiReverbDsp::process(float* data, int frames, int channels) noexcept {
         wet_ = wetT;
         room_ = roomT;
         q_ = qT;
-        enabledMix_ = mixT;
+        enabledMix_ = 0.0f;
         setBandPass();
         wasActive_ = true;
     } else if (std::fabs(qT - q_) > 0.0005f) {
@@ -560,7 +605,18 @@ void PlayFiReverbDsp::process(float* data, int frames, int channels) noexcept {
         const float rawR = (channels == 2) ? f[1] : rawL;
         const float inL = isFiniteFast(rawL) ? rawL : 0.0f;
         const float inR = isFiniteFast(rawR) ? rawR : 0.0f;
-        const float x = (inL + inR) * kCleanInputScale;
+        const float monoSum = inL + inR;
+        const float hp1 = sendHpB01_ * monoSum + sendHp1Z1_;
+        sendHp1Z1_ = sendHpB11_ * monoSum - sendHpA11_ * hp1 + sendHp1Z2_;
+        sendHp1Z2_ = sendHpB21_ * monoSum - sendHpA21_ * hp1;
+        const float hp2 = sendHpB02_ * hp1 + sendHp2Z1_;
+        sendHp2Z1_ = sendHpB12_ * hp1 - sendHpA12_ * hp2 + sendHp2Z2_;
+        sendHp2Z2_ = sendHpB22_ * hp1 - sendHpA22_ * hp2;
+        if (std::fabs(sendHp1Z1_) < 1e-15f) sendHp1Z1_ = 0.0f;
+        if (std::fabs(sendHp1Z2_) < 1e-15f) sendHp1Z2_ = 0.0f;
+        if (std::fabs(sendHp2Z1_) < 1e-15f) sendHp2Z1_ = 0.0f;
+        if (std::fabs(sendHp2Z2_) < 1e-15f) sendHp2Z2_ = 0.0f;
+        const float x = softLimitSend(hp2) * kCleanInputScale;
 
         float l = 0.0f;
         float r = 0.0f;
@@ -573,8 +629,8 @@ void PlayFiReverbDsp::process(float* data, int frames, int channels) noexcept {
             r = apR_[i].run(r);
         }
         const float wetGain = wet_ * enabledMix_;
-        l = bpL_.run(l, b0_, a1_, a2_) * wetGain;
-        r = bpR_.run(r, b0_, a1_, a2_) * wetGain;
+        l = softLimitWet(bpL_.run(l, b0_, a1_, a2_) * wetGain);
+        r = softLimitWet(bpR_.run(r, b0_, a1_, a2_) * wetGain);
 
         if (channels == 2) {
             f[0] = limit(inL + l);
