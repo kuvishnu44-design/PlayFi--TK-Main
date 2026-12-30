@@ -369,8 +369,8 @@ object BuiltInPresets {
         reverb = defaultFlatReverb(),
         sub = defaultFlatSub(),
         treble = defaultFlatTreble(),
-        channel = null,
-        adjust = null,
+        channel = defaultFlatChannel(),
+        adjust = AdjustState(enabled = true, position = AdjustPosition.CENTER),
     )
 
     val list: List<AudioFxPreset> = listOf(flatPreset)

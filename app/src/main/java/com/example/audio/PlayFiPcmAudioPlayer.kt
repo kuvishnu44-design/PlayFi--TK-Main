@@ -1896,7 +1896,11 @@ class PlayFiPcmAudioPlayer(
                         targetTrack = track
                         continue
                     }
-                    val curTrack = targetTrack ?: break
+                    val curTrack = targetTrack ?: if (paused || released || errored || completed) {
+                        break
+                    } else {
+                        throw IllegalStateException("AudioTrack unavailable during active write")
+                    }
                     val res = try {
                         curTrack.write(
                             outputPcmScratch,
@@ -2102,6 +2106,11 @@ class PlayFiPcmAudioPlayer(
                                             inputEnvelope.beginFadeIn()
                                             curTrack.setVolume(1f)
                                             curTrack.play()
+                                            if (curTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                                throw IllegalStateException(
+                                                    "AudioTrack recovery failed PLAYSTATE_PLAYING (state=${curTrack.playState})",
+                                                )
+                                            }
                                             applyTrackPlaybackSpeed(curTrack, targetSpeed)
                                             true
                                         }.onFailure { err ->
@@ -2127,24 +2136,45 @@ class PlayFiPcmAudioPlayer(
                                     if (recoveredNow) {
                                         zeroWriteStartNs = 0L
                                         continue
+                                    } else if (!paused && !released && !awaitingSyncedStart) {
+                                        if (deadRetries < 3) {
+                                            deadRetries++
+                                            zeroWriteStartNs = 0L
+                                            Log.w(TAG, "stuck-check rebuilding unplayable AudioTrack (retry=$deadRetries)")
+                                            val rebuilt = rebuildDeadTrack()
+                                                ?: throw IllegalStateException("AudioTrack rebuild failed after stuck-check play() failure")
+                                            lastCachedHeadFrames = 0L
+                                            lastHeadQueryNs = 0L
+                                            headOffsetFrames = 0L
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                                lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                            }
+                                            targetTrack = rebuilt
+                                            continue
+                                        }
+                                        throw IllegalStateException("AudioTrack stuck-check recovery failed after $deadRetries retries")
                                     }
                                 } else if (nowNs - zeroWriteStartNs >= STUCK_HEAD_TIMEOUT_NS) {
                                     val curHead = runCatching {
                                         curTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
                                     }.getOrDefault(zeroWriteRefHead)
                                     zeroWriteStartNs = nowNs
-                                    if (curHead == zeroWriteRefHead && deadRetries < 3) {
-                                        deadRetries++
-                                        Log.w(TAG, "AudioTrack head stalled at $curHead; rebuilding (retry=$deadRetries)")
-                                        val rebuilt = rebuildDeadTrack() ?: break
-                                        lastCachedHeadFrames = 0L
-                                        lastHeadQueryNs = 0L
-                                        headOffsetFrames = 0L
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                            lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                    if (curHead == zeroWriteRefHead) {
+                                        if (deadRetries < 3) {
+                                            deadRetries++
+                                            Log.w(TAG, "AudioTrack head stalled at $curHead; rebuilding (retry=$deadRetries)")
+                                            val rebuilt = rebuildDeadTrack()
+                                                ?: throw IllegalStateException("AudioTrack rebuild failed after head stall at $curHead")
+                                            lastCachedHeadFrames = 0L
+                                            lastHeadQueryNs = 0L
+                                            headOffsetFrames = 0L
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                                lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                            }
+                                            targetTrack = rebuilt
+                                            continue
                                         }
-                                        targetTrack = rebuilt
-                                        continue
+                                        throw IllegalStateException("AudioTrack head permanently stalled at $curHead after $deadRetries retries")
                                     }
                                     zeroWriteRefHead = curHead
                                 }
@@ -2330,17 +2360,39 @@ class PlayFiPcmAudioPlayer(
                                     val ringHasBufferedAudio = ring.availableFramesFor(curGen) > 0
                                     if (!isPlayingState && !paused && !released) {
                                         Log.w(TAG, "underrun recovery restarting stopped track (delta=$delta)")
-                                        runCatching {
+                                        val restartedOk = runCatching {
                                             inputEnvelope.beginFadeIn()
                                             activeTrackForPos.setVolume(1f)
                                             activeTrackForPos.play()
+                                            if (activeTrackForPos.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                                throw IllegalStateException(
+                                                    "underrun recovery failed PLAYSTATE_PLAYING (state=${activeTrackForPos.playState})",
+                                                )
+                                            }
                                             applyTrackPlaybackSpeed(activeTrackForPos, targetSpeed)
                                             synchronized(lock) {
                                                 currentTrackVolume = 1f
                                                 ++volumeRampGeneration
                                             }
+                                            true
                                         }.onFailure { err ->
                                             Log.e(TAG, "underrun recovery play() failed: ${err.message}", err)
+                                        }.getOrDefault(false)
+                                        if (!restartedOk && !paused && !released) {
+                                            if (deadRetries < 3) {
+                                                deadRetries++
+                                                val rebuilt = rebuildDeadTrack()
+                                                    ?: throw IllegalStateException("AudioTrack rebuild failed after underrun play() failure")
+                                                lastCachedHeadFrames = 0L
+                                                lastHeadQueryNs = 0L
+                                                headOffsetFrames = 0L
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                                    lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                                }
+                                                targetTrack = rebuilt
+                                                continue
+                                            }
+                                            throw IllegalStateException("AudioTrack underrun recovery failed after $deadRetries retries")
                                         }
                                     } else if (!videoSyncMode && !paused && !released && !ringHasBufferedAudio &&
                                         underrunMonitor.shouldPauseAndRebuffer(

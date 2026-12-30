@@ -19,9 +19,11 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
+import com.example.audio.AdjustPosition
 import com.example.audio.AudioFxDestination
 import com.example.audio.AudioFxElement
 import com.example.audio.AudioFxRepository
+import com.example.audio.AudioOutputRoute
 import com.example.audio.BuiltInPresets
 import com.example.audio.ChannelMode
 import com.example.audio.PlayFiDspProcessor
@@ -34,7 +36,6 @@ import com.example.ui.screens.AudioFxScreen
 import com.example.ui.theme.PlayFiTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -100,9 +101,11 @@ class FlatPresetTest {
         assertFalse(flat.treble!!.enabled)
         assertEquals(0f, flat.treble.gainDb, 0.001f)
 
-        // 5. Channel Output: preserved (null on preset)
-        assertNull(flat.channel)
-        assertNull(flat.adjust)
+        // 5. Channel Output & Adjust: explicitly neutral (STEREO / CENTER)
+        assertTrue(flat.channel!!.enabled)
+        assertEquals(ChannelMode.STEREO, flat.channel.mode)
+        assertTrue(flat.adjust!!.enabled)
+        assertEquals(AdjustPosition.CENTER, flat.adjust.position)
 
         // Default config across Audio, Video, and Inbuilt Speaker is Flat
         AudioFxDestination.entries.forEach { dest ->
@@ -163,7 +166,8 @@ class FlatPresetTest {
         vm.toggleSubEnabled()
         vm.selectChannelMode(ChannelMode.MONO)
 
-        // Select Flat on each destination -> restores Flat while preserving each destination's Channel Output
+        // Select Flat on each destination -> restores full neutral Flat (including STEREO & CENTER)
+        vm.selectAdjustPosition(AdjustPosition.LEFT)
         vm.selectPreset(BuiltInPresets.flatPreset)
         vm.switchDestination(AudioFxDestination.VIDEO)
         vm.selectPreset(BuiltInPresets.flatPreset)
@@ -186,12 +190,11 @@ class FlatPresetTest {
             assertEquals(0f, cfg.sub.volumeDb, 0.001f)
             assertFalse(cfg.treble.enabled)
             assertEquals(0f, cfg.treble.gainDb, 0.001f)
+            assertTrue(cfg.channel.enabled)
+            assertEquals(ChannelMode.STEREO, cfg.channel.mode)
+            assertTrue(cfg.adjust.enabled)
+            assertEquals(AdjustPosition.CENTER, cfg.adjust.position)
         }
-
-        // Channel Output preserved uniformly across all destinations
-        assertEquals(ChannelMode.MONO, audioCfg.channel.mode)
-        assertEquals(ChannelMode.MONO, videoCfg.channel.mode)
-        assertEquals(ChannelMode.MONO, speakerCfg.channel.mode)
 
         // Restart persistence check — Flat does NOT create custom Save as Default entries
         val restarted = PlayFiViewModel(app)
@@ -202,7 +205,8 @@ class FlatPresetTest {
             assertFalse(repo.hasCustomDefault(dest))
         }
         assertTrue(restarted.uiState.value.customDefaultDestinations.isEmpty())
-        assertEquals(ChannelMode.MONO, repo.loadConfig(AudioFxDestination.AUDIO).channel.mode)
+        assertEquals(ChannelMode.STEREO, repo.loadConfig(AudioFxDestination.AUDIO).channel.mode)
+        assertEquals(AdjustPosition.CENTER, repo.loadConfig(AudioFxDestination.AUDIO).adjust.position)
 
         // Resetting each destination restores its Flat factory default
         AudioFxDestination.entries.forEach { dest ->
@@ -362,5 +366,80 @@ class FlatPresetTest {
             savedDests,
         )
         assertFalse(savedAsDefault)
+    }
+
+    @Test
+    fun flatResetsAllFxAndMutedBalanceAcrossAllFourPlaybackDeviceCombos() {
+        PlayFiPlaybackController.resetForTesting(app, clearPersistedPrefs = true)
+        val vm = PlayFiViewModel(app)
+        val audioItem = SampleMediaCatalog.items.first { it.id == "aud_ocean_breeze" }
+        val videoItem = SampleMediaCatalog.items.first { it.id == "vid_alpine_village" }
+
+        val combos = listOf(
+            audioItem to AudioOutputRoute.INBUILT_SPEAKER,
+            audioItem to AudioOutputRoute.WIRED_OR_USB,
+            videoItem to AudioOutputRoute.INBUILT_SPEAKER,
+            videoItem to AudioOutputRoute.WIRED_OR_USB,
+        )
+
+        for ((item, route) in combos) {
+            PlayFiPlaybackController.setActiveOutputRouteInternal(route)
+            vm.openMedia(item)
+
+            // Dirty every single AudioFX module including MONO and LEFT (which silences right side)
+            vm.toggleMasterAudioFx()
+            vm.updateEqGain(6f)
+            vm.updateEqBand(0, 10f)
+            vm.toggleReverbEnabled()
+            vm.updateReverbVolume(85f)
+            vm.toggleSubEnabled()
+            vm.updateSubVolume(12f)
+            vm.toggleMonoSubEnabled()
+            vm.toggleTrebleEnabled()
+            vm.updateTrebleGain(8f)
+            vm.selectChannelMode(ChannelMode.MONO)
+            vm.selectAdjustPosition(AdjustPosition.LEFT)
+
+            // Select Flat -> must immediately restore completely neutral, unmuted state
+            vm.selectPreset(BuiltInPresets.flatPreset)
+
+            val live = PlayFiPlaybackController.audioFxConfig.value
+            assertTrue("Combo ${item.type}+$route: masterEnabled", live.masterEnabled)
+            assertEquals("Combo ${item.type}+$route: presetId", BuiltInPresets.FLAT_ID, live.selectedPresetId)
+            assertTrue("Combo ${item.type}+$route: eq enabled", live.equalizer.enabled)
+            assertEquals("Combo ${item.type}+$route: eq gain", 0f, live.equalizer.gainDb, 0.001f)
+            assertEquals("Combo ${item.type}+$route: eq bands", List(10) { 0f }, live.equalizer.bandsDb)
+            assertFalse("Combo ${item.type}+$route: reverb off", live.reverb.enabled)
+            assertEquals("Combo ${item.type}+$route: reverb vol", 0f, live.reverb.volumePercent, 0.001f)
+            assertFalse("Combo ${item.type}+$route: sub off", live.sub.enabled)
+            assertFalse("Combo ${item.type}+$route: monoSub off", live.sub.monoSubEnabled)
+            assertEquals("Combo ${item.type}+$route: sub vol", 0f, live.sub.volumeDb, 0.001f)
+            assertFalse("Combo ${item.type}+$route: treble off", live.treble.enabled)
+            assertEquals("Combo ${item.type}+$route: treble gain", 0f, live.treble.gainDb, 0.001f)
+            assertTrue("Combo ${item.type}+$route: channel enabled", live.channel.enabled)
+            assertEquals("Combo ${item.type}+$route: channel stereo", ChannelMode.STEREO, live.channel.mode)
+            assertTrue("Combo ${item.type}+$route: adjust enabled", live.adjust.enabled)
+            assertEquals("Combo ${item.type}+$route: adjust center", AdjustPosition.CENTER, live.adjust.position)
+
+            // Switching route after Flat must keep Flat active
+            val nextRoute = if (route == AudioOutputRoute.INBUILT_SPEAKER) {
+                AudioOutputRoute.WIRED_OR_USB
+            } else {
+                AudioOutputRoute.INBUILT_SPEAKER
+            }
+            PlayFiPlaybackController.setActiveOutputRouteInternal(nextRoute)
+            assertEquals(BuiltInPresets.FLAT_ID, PlayFiPlaybackController.audioFxConfig.value.selectedPresetId)
+        }
+
+        // Verify updateCustomPreset syncs all destinations uniformly
+        vm.updateEqBand(3, 7f)
+        vm.saveCustomPreset("Unified Custom")
+        val presetId = vm.uiState.value.customPresets.single { it.name == "Unified Custom" }.id
+        vm.updateEqBand(3, 11f)
+        vm.updateCustomPreset(presetId)
+        AudioFxDestination.entries.forEach { dest ->
+            assertEquals(11f, vm.uiState.value.destinationConfigs[dest]?.equalizer?.bandsDb?.get(3) ?: 0f, 0.001f)
+        }
+        PlayFiPlaybackController.resetForTesting(app, clearPersistedPrefs = true)
     }
 }

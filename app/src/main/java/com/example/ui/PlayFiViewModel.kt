@@ -1023,20 +1023,24 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val activeDest = state.activeAudioFxDestination
         val baseCfg = state.displayedAudioFxConfig
-        val nextCfg = baseCfg.copy(
-            masterEnabled = true,
-            selectedPresetId = preset.id,
-            equalizer = baseCfg.equalizer.copy(
-                enabled = true,
-                gainDb = preset.gainDb.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB),
-                bandsDb = preset.bandsDb.map { it.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB) },
-            ),
-            reverb = preset.reverb ?: baseCfg.reverb,
-            sub = preset.sub ?: baseCfg.sub,
-            treble = preset.treble ?: baseCfg.treble,
-            channel = preset.channel ?: baseCfg.channel,
-            adjust = preset.adjust ?: baseCfg.adjust,
-        )
+        val nextCfg = if (preset.id == BuiltInPresets.FLAT_ID) {
+            BuiltInPresets.defaultConfigFor(activeDest)
+        } else {
+            baseCfg.copy(
+                masterEnabled = true,
+                selectedPresetId = preset.id,
+                equalizer = baseCfg.equalizer.copy(
+                    enabled = true,
+                    gainDb = preset.gainDb.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB),
+                    bandsDb = preset.bandsDb.map { it.coerceIn(EqualizerState.MIN_DB, EqualizerState.MAX_DB) },
+                ),
+                reverb = preset.reverb ?: baseCfg.reverb,
+                sub = preset.sub ?: baseCfg.sub,
+                treble = preset.treble ?: baseCfg.treble,
+                channel = preset.channel ?: baseCfg.channel,
+                adjust = preset.adjust ?: baseCfg.adjust,
+            )
+        }
         val updatedMap = AudioFxDestination.entries.associateWith { nextCfg }
         updatedMap.forEach { (dest, cfg) ->
             commitConfigForDestination(
@@ -1212,13 +1216,16 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
     // Save & load independent configurations per destination
     fun switchDestination(destination: AudioFxDestination) {
         flushPendingAudioFxSave()
-        val loadedConfig = _uiState.value.destinationConfigs[destination]
-            ?: audioFxRepository.loadConfig(destination)
+        // Keep the unified live AudioFX config when switching destination views so
+        // stale per-destination entries can never re-introduce restrictions or silence.
+        val unifiedConfig = _uiState.value.displayedAudioFxConfig
+        val unifiedMap = AudioFxDestination.entries.associateWith { unifiedConfig }
         audioFxRepository.saveActiveDestination(destination)
-        PlayFiPlaybackController.applyAudioFxConfig(destination, loadedConfig)
+        PlayFiPlaybackController.applyAudioFxConfig(destination, unifiedConfig)
         _uiState.update { state ->
             state.copy(
                 activeAudioFxDestination = destination,
+                destinationConfigs = unifiedMap,
                 statusMessage = "Loaded AudioFX: ${destination.label}",
             )
         }
@@ -1445,11 +1452,15 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
                 state.displayedAudioFxConfig.copy(selectedPresetId = presetId),
                 updatedList,
             )
-            commitConfigForDestination(effectiveDest, updatedConfig, saveAsDefault = false)
+            val unifiedMap = AudioFxDestination.entries.associateWith { updatedConfig }
+            unifiedMap.forEach { (dest, cfg) ->
+                commitConfigForDestination(dest, cfg, saveAsDefault = false)
+                PlayFiPlaybackController.updateDestinationConfig(dest, cfg)
+            }
             applyEffectiveConfigToController(state, effectiveDest, updatedConfig)
             state.copy(
                 customPresets = updatedList,
-                destinationConfigs = state.destinationConfigs + (effectiveDest to updatedConfig),
+                destinationConfigs = unifiedMap,
                 isAudioFxSaveDialogVisible = false,
                 statusMessage = "Updated preset \"${target.name}\"",
             )

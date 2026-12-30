@@ -699,6 +699,9 @@ private fun SharedRealVideoEngine(
                     if (preferred != null) runCatching { player.setPreferredDevice(null) }
                 }
             }
+            // Unmute immediately before attaching platform FX so an OEM DynamicsProcessing
+            // failure or delay can never leave fallback video audio stuck at (0f, 0f).
+            runCatching { player.setVolume(1f, 1f) }
             runtime.videoSessionFx.attach(
                 mediaPlayer = player,
                 initialConfig = PlayFiPlaybackController.audioFxConfig.value,
@@ -1032,6 +1035,7 @@ private fun SharedRealVideoEngine(
                         PlayFiPlaybackController.updateVideoDurationFromPlayer((durMs / 1000L).toInt())
                     }
                     if (runtime.usingFallbackSessionFx) {
+                        runCatching { player.setVolume(1f, 1f) }
                         runtime.videoSessionFx.attach(
                             mediaPlayer = player,
                             initialConfig = PlayFiPlaybackController.audioFxConfig.value,
