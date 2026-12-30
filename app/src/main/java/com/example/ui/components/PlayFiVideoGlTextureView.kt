@@ -402,7 +402,11 @@ class PlayFiVideoGlTextureView(
                             val err = localEgl.eglGetError()
                             Log.w(TAG, "eglSwapBuffers failed err=0x${err.toString(16)}")
                             if (err == EGL11.EGL_CONTEXT_LOST) {
-                                break
+                                Log.w(TAG, "EGL_CONTEXT_LOST during eglSwapBuffers; switching to direct SurfaceTexture fallback")
+                                releaseGlAndEgl()
+                                fallbackTriggered = true
+                                activateDirectFallback(outputTexture)
+                                return
                             }
                         }
                     }

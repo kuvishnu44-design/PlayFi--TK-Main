@@ -518,6 +518,63 @@ class PlayFiPcmAudioPlayer(
     var underrunRecoveryCount: Int = 0
         private set
 
+    @Volatile
+    private var framesDecodedTotal: Long = 0L
+
+    @Volatile
+    private var framesWrittenTotal: Long = 0L
+
+    @Volatile
+    private var lastRawHeadQueried: Long = -1L
+
+    @Volatile
+    private var lastHeadAdvanceNs: Long = 0L
+
+    @Volatile
+    private var lastHeadQueryOk: Boolean = true
+
+    @Volatile
+    private var lastTrackPlayState: Int = AudioTrack.PLAYSTATE_STOPPED
+
+    @Volatile
+    private var routedDeviceTypeObserved: Int = -1
+
+    @Volatile
+    private var zeroWriteTotalStartNs: Long = 0L
+
+    @Volatile
+    private var consecutiveWriteErrorTotal: Int = 0
+
+    @Volatile
+    private var globalHeadStallRebuilds: Int = 0
+
+    @Volatile
+    private var routeVerifyPending: Boolean = false
+
+    @Volatile
+    private var routeVerifyRefHalFrames: Long = 0L
+
+    @Volatile
+    private var routeVerifyDeadlineNs: Long = 0L
+
+    @Volatile
+    private var lastInputBlockRms: Float = 0f
+
+    @Volatile
+    private var lastOutputBlockRms: Float = 0f
+
+    @Volatile
+    private var dspSilenceCollapseStartNs: Long = 0L
+
+    @Volatile
+    private var playingUnpausedSinceNs: Long = 0L
+
+    @Volatile
+    private var outputStalledFatal: Boolean = false
+
+    @Volatile
+    private var outputHealthReason: String = "init"
+
     private val underrunMonitor = PlayFiUnderrunMonitor()
 
     private var workerThread: Thread? = null
@@ -554,6 +611,56 @@ class PlayFiPcmAudioPlayer(
 
     val currentAudiblePositionMs: Long
         get() = currentPosMsInternal.coerceAtLeast(0L)
+
+    fun evaluateOutputHealth(nowNs: Long = System.nanoTime(), isVideoPlaying: Boolean = !paused): AudioOutputHealthStatus {
+        if (released) return AudioOutputHealthStatus.HEALTHY
+        if (errored || outputStalledFatal) return AudioOutputHealthStatus.ERRORED
+        if (paused || awaitingSyncedStart || !isVideoPlaying) return AudioOutputHealthStatus.HEALTHY
+        val activeStartNs = playingUnpausedSinceNs
+        val activeMs = if (activeStartNs > 0L) ((nowNs - activeStartNs) / 1_000_000L).coerceAtLeast(0L) else 0L
+        val headStallMs = if (trackStartedFlag && framesWrittenSinceFlush > 0L && lastHeadAdvanceNs > 0L) {
+            ((nowNs - lastHeadAdvanceNs) / 1_000_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val zeroWriteStallMs = if (zeroWriteTotalStartNs > 0L) {
+            ((nowNs - zeroWriteTotalStartNs) / 1_000_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val dspCollapseMs = if (dspSilenceCollapseStartNs > 0L) {
+            ((nowNs - dspSilenceCollapseStartNs) / 1_000_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return PlayFiAudioOutputHealth.evaluate(
+            isErrored = errored || outputStalledFatal,
+            isPaused = paused,
+            awaitingSyncedStart = awaitingSyncedStart,
+            trackStarted = trackStartedFlag,
+            framesWrittenSinceFlush = framesWrittenSinceFlush,
+            activePlayingMs = activeMs,
+            headStallMs = headStallMs,
+            zeroWriteStallMs = zeroWriteStallMs,
+            consecutiveWriteErrors = consecutiveWriteErrorTotal,
+            dspSilenceCollapseMs = dspCollapseMs,
+            isAtEndOfStream = completed,
+        )
+    }
+
+    fun isOutputHealthyForSync(nowNs: Long = System.nanoTime()): Boolean {
+        val status = evaluateOutputHealth(nowNs = nowNs, isVideoPlaying = !paused)
+        return status == AudioOutputHealthStatus.HEALTHY || status == AudioOutputHealthStatus.STARTING
+    }
+
+    fun diagnosticStatus(): String =
+        "prepared=$isPreparedInternal started=$trackStartedFlag paused=$paused syncWait=$awaitingSyncedStart " +
+            "errored=$errored fatal=$outputStalledFatal reason=$outputHealthReason " +
+            "playState=$lastTrackPlayState vol=$currentTrackVolume decoded=$framesDecodedTotal " +
+            "written=$framesWrittenTotal writtenFlush=$framesWrittenSinceFlush headOk=$lastHeadQueryOk " +
+            "rawHead=$lastRawHeadQueried routedType=$routedDeviceTypeObserved " +
+            "inRms=${"%.4f".format(lastInputBlockRms)} outRms=${"%.4f".format(lastOutputBlockRms)} " +
+            "route=$preferredOutputRoute routeRecoveries=$routeRecoveryCount headRebuilds=$globalHeadStallRebuilds"
 
     fun start() {
         synchronized(lock) {
@@ -744,18 +851,19 @@ class PlayFiPcmAudioPlayer(
             paused = true
             pendingTrackResume = false
             awaitingSyncedStart = true
+            playingUnpausedSinceNs = 0L
+            zeroWriteTotalStartNs = 0L
+            dspSilenceCollapseStartNs = 0L
             ++volumeRampGeneration
             currentTrackVolume = 0f
             track = audioTrackRef
             trackStartedFlag = false
             lock.notifyAll()
         }
+        // Only mute on the caller thread; never call AudioTrack.pause()/flush() synchronously
+        // on the Main thread where PlayFi-PCM-DSP may be inside write()/play(). The worker owns flush().
         if (track != null) {
-            runCatching {
-                track.setVolume(0f)
-                track.pause()
-                track.flush()
-            }
+            runCatching { track.setVolume(0f) }
         }
     }
 
@@ -837,8 +945,6 @@ class PlayFiPcmAudioPlayer(
      */
     fun resumeSynced(seekGen: Long) {
         val track: AudioTrack?
-        val fadeGen: Long
-        val startPrebuffered: Boolean
         val alreadyStarted: Boolean
         val startVol: Float
         synchronized(lock) {
@@ -849,67 +955,22 @@ class PlayFiPcmAudioPlayer(
             if (!matchesLatched && !matchesPending) return
             awaitingSyncedStart = false
             paused = false
+            val nowNs = System.nanoTime()
+            playingUnpausedSinceNs = nowNs
+            lastHeadAdvanceNs = nowNs
+            zeroWriteTotalStartNs = 0L
+            dspSilenceCollapseStartNs = 0L
             track = audioTrackRef
             val readyPrebufferedNow =
                 matchesLatched && track != null && !trackStartedFlag && prefillReadyForCallbackGen == seekGen
-            pendingTrackResume = !readyPrebufferedNow && trackStartedFlag
+            pendingTrackResume = readyPrebufferedNow || trackStartedFlag
             alreadyStarted = trackStartedFlag
             startVol = if (alreadyStarted) currentTrackVolume.coerceIn(0f, 1f) else 0f
-            fadeGen = ++volumeRampGeneration
-            startPrebuffered = readyPrebufferedNow
+            ++volumeRampGeneration
             lock.notifyAll()
         }
         ringBufferRef?.wakeConsumer()
-        if (track != null && startPrebuffered) {
-            val ok = runCatching {
-                if (track.state != AudioTrack.STATE_INITIALIZED) {
-                    throw IllegalStateException("AudioTrack not initialized (state=${track.state})")
-                }
-                // Keep hardware AudioTrack gain at unity (1f) so cancelled volume ramps can never
-                // leave audio muted; the PCM inputEnvelope supplies the click-free fade-in.
-                track.setVolume(1f)
-                track.play()
-                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    throw IllegalStateException("AudioTrack failed PLAYSTATE_PLAYING (state=${track.playState})")
-                }
-                pendingSpeedUpdate = true
-                true
-            }.onFailure { err ->
-                Log.e(TAG, "resumeSynced play() failed (gen=$seekGen): ${err.message}", err)
-            }.getOrDefault(false)
-            if (ok) {
-                var rollbackPause = false
-                val accepted = synchronized(lock) {
-                    if (released || errored || paused || awaitingSyncedStart ||
-                        outputExecSeq != requestedSeekSeq || activeCallbackSeekGen != seekGen ||
-                        audioTrackRef !== track
-                    ) {
-                        rollbackPause = true
-                        false
-                    } else {
-                        currentTrackVolume = 1f
-                        trackStartedFlag = true
-                        ++volumeRampGeneration
-                        true
-                    }
-                }
-                if (rollbackPause) {
-                    runCatching { track.pause() }
-                } else if (accepted) {
-                    Log.i(TAG, "resumeSynced started AudioTrack gen=$seekGen pos=$currentPosMsInternal video=$videoSyncMode")
-                    notifyPlaybackStarted(currentPosMsInternal)
-                }
-            } else {
-                synchronized(lock) {
-                    if (!released && !errored && audioTrackRef === track) {
-                        needsTrackRebuild = true
-                        trackStartedFlag = false
-                        currentTrackVolume = 0f
-                        lock.notifyAll()
-                    }
-                }
-            }
-        } else if (track != null && alreadyStarted && startVol < 0.99f) {
+        if (track != null && alreadyStarted && startVol < 0.99f) {
             synchronized(lock) {
                 if (!paused && !released && !awaitingSyncedStart && audioTrackRef === track) {
                     currentTrackVolume = 1f
@@ -977,6 +1038,11 @@ class PlayFiPcmAudioPlayer(
             if (!paused && !awaitingSyncedStart) return
             awaitingSyncedStart = false
             paused = false
+            val nowNs = System.nanoTime()
+            playingUnpausedSinceNs = nowNs
+            lastHeadAdvanceNs = nowNs
+            zeroWriteTotalStartNs = 0L
+            dspSilenceCollapseStartNs = 0L
             // Delegate AudioFlinger Binder IPC (playState / play()) to the waking URGENT_AUDIO
             // output worker so Main/MediaSession callers never block under multitasking load.
             if ((trackStartedFlag || prefillReadyForCallbackGen >= 0L) && outputExecSeq == requestedSeekSeq) {
@@ -986,6 +1052,59 @@ class PlayFiPcmAudioPlayer(
             lock.notifyAll()
         }
         ringBufferRef?.wakeConsumer()
+    }
+
+    /**
+     * Immediately zeroes output gain, marks released, interrupts threads, and releases AudioTrack
+     * off the Main thread so switching to fallback MediaPlayer audio never overlaps duplicate sound.
+     */
+    fun silenceAndReleaseForFallback() {
+        val track: AudioTrack?
+        val toJoin: Thread?
+        val decoderToJoin: Thread?
+        val ring: PlayFiStereoPcmRingBuffer?
+        synchronized(lock) {
+            if (released) return
+            released = true
+            paused = true
+            targetGain = 0f
+            pendingTrackResume = false
+            awaitingSyncedStart = false
+            volumeRampGeneration++
+            track = audioTrackRef
+            trackStartedFlag = false
+            currentTrackVolume = 0f
+            toJoin = workerThread
+            decoderToJoin = decoderThreadRef
+            ring = ringBufferRef
+            workerThread = null
+            lock.notifyAll()
+        }
+        ring?.wakeAll()
+        if (decoderToJoin != null && decoderToJoin !== Thread.currentThread()) {
+            runCatching { decoderToJoin.interrupt() }
+        }
+        if (toJoin != null && toJoin !== Thread.currentThread()) {
+            runCatching { toJoin.interrupt() }
+        }
+        if (track != null) {
+            // Immediate volume zero prevents duplicate audio overlap with unmuted fallback MediaPlayer.
+            runCatching { track.setVolume(0f) }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                teardownExecutor.execute {
+                    runCatching {
+                        track.setVolume(0f)
+                        track.pause()
+                        track.flush()
+                    }
+                }
+            } else {
+                runCatching {
+                    track.pause()
+                    track.flush()
+                }
+            }
+        }
     }
 
     fun release() {
@@ -1413,9 +1532,14 @@ class PlayFiPcmAudioPlayer(
                     Log.e(TAG, "checkAndHandlePendingResume failed: ${err.message}", err)
                 }.getOrDefault(false)
                 if (ok) {
+                    val nowNs = System.nanoTime()
                     synchronized(lock) {
                         currentTrackVolume = 1f
                         trackStartedFlag = true
+                        if (playingUnpausedSinceNs == 0L) playingUnpausedSinceNs = nowNs
+                        lastHeadAdvanceNs = nowNs
+                        zeroWriteTotalStartNs = 0L
+                        consecutiveWriteErrorTotal = 0
                         ++volumeRampGeneration
                     }
                     notifyPlaybackStarted(currentPosMsInternal)
@@ -1472,10 +1596,22 @@ class PlayFiPcmAudioPlayer(
 
                 // Force AudioTrack onto the active route (built-in speaker on unplug, null/auto on wired/USB connect).
                 applyPreferredDeviceToTrack(activeTrack)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    routedDeviceTypeObserved = runCatching { activeTrack.routedDevice?.type ?: -1 }.getOrDefault(-1)
+                }
 
                 if (paused || awaitingSyncedStart || !trackStartedFlag) return
 
+                // Arm post-route HAL head advancement verification so a dead post-unplug speaker mix
+                // (reporting PLAYSTATE_PLAYING while frozen) triggers a clean AudioTrack rebuild.
+                if (!routeVerifyPending) {
+                    routeVerifyPending = true
+                    routeVerifyRefHalFrames = lastCachedHeadFrames
+                    routeVerifyDeadlineNs = nowNs + ROUTE_HEAD_VERIFY_TIMEOUT_NS
+                }
+
                 val playState = runCatching { activeTrack.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
+                lastTrackPlayState = playState
                 if (playState != AudioTrack.PLAYSTATE_PLAYING) {
                     Log.w(TAG, "routeRecovery restarting non-playing track (playState=$playState route=$preferredOutputRoute)")
                     val canRestart = synchronized(lock) {
@@ -1574,6 +1710,11 @@ class PlayFiPcmAudioPlayer(
                     lastCachedHeadFrames = 0L
                     lastHeadQueryNs = 0L
                     headOffsetFrames = 0L
+                    lastRawHeadQueried = -1L
+                    lastHeadAdvanceNs = System.nanoTime()
+                    zeroWriteTotalStartNs = 0L
+                    dspSilenceCollapseStartNs = 0L
+                    routeVerifyPending = false
                     driftCompensationRatio = 1.0f
                     pendingDriftUpdate = true
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1829,15 +1970,21 @@ class PlayFiPcmAudioPlayer(
                     maybeApplyPendingPlaybackParams(paramTrack)
                 }
 
-                // 8. Apply per-frame transport fade-in envelope strictly on Consumer thread
+                // 8. Apply per-frame transport fade-in envelope strictly on Consumer thread & measure input RMS
                 var idx = 0
                 val totalFloats = chunkFrames * 2
+                var inEnergySum = 0.0
                 while (idx < totalFloats) {
                     val envGain = inputEnvelope.nextGain()
-                    outputFloatScratch[idx] *= envGain
-                    outputFloatScratch[idx + 1] *= envGain
+                    val inL = outputFloatScratch[idx] * envGain
+                    val inR = outputFloatScratch[idx + 1] * envGain
+                    outputFloatScratch[idx] = inL
+                    outputFloatScratch[idx + 1] = inR
+                    inEnergySum += (inL * inL + inR * inR).toDouble()
                     idx += 2
                 }
+                val inRms = kotlin.math.sqrt(inEnergySum / totalFloats.coerceAtLeast(1)).toFloat()
+                lastInputBlockRms = inRms
 
                 // 9. Apply complete PlayFi DSP chain (EQ, Reverb, Sub Bass, Treble, Channel, Adjust)
                 val dsp = processor
@@ -1858,6 +2005,7 @@ class PlayFiPcmAudioPlayer(
                 }
                 val duckAlpha = cachedDuckAlpha
                 val gTarget = targetGain
+                var outEnergySum = 0.0
                 for (f in 0 until chunkFrames) {
                     smoothGain += (gTarget - smoothGain) * duckAlpha
                     val base = f * 2
@@ -1865,8 +2013,23 @@ class PlayFiPcmAudioPlayer(
                     val rawR = outputFloatScratch[base + 1] * smoothGain
                     val lOut = if (rawL.isFinite()) rawL.coerceIn(-1f, 1f) else 0f
                     val rOut = if (rawR.isFinite()) rawR.coerceIn(-1f, 1f) else 0f
+                    outEnergySum += (lOut * lOut + rOut * rOut).toDouble()
                     outputPcmScratch[base] = (lOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
                     outputPcmScratch[base + 1] = (rOut * 32767f).toInt().coerceIn(-32767, 32767).toShort()
+                }
+                val outRms = kotlin.math.sqrt(outEnergySum / totalFloats.coerceAtLeast(1)).toFloat()
+                lastOutputBlockRms = outRms
+                if (trackStartedFlag && !paused && !awaitingSyncedStart && gTarget > 0.05f && inRms > 0.005f && outRms < 1e-5f) {
+                    val nowNs = System.nanoTime()
+                    if (dspSilenceCollapseStartNs == 0L) {
+                        dspSilenceCollapseStartNs = nowNs
+                    } else if (nowNs - dspSilenceCollapseStartNs >= DSP_SILENCE_COLLAPSE_TIMEOUT_NS) {
+                        outputHealthReason = "dsp_collapsed_to_silence"
+                        outputStalledFatal = true
+                        throw IllegalStateException("DSP output collapsed to silence (inRms=$inRms outRms=$outRms)")
+                    }
+                } else {
+                    dspSilenceCollapseStartNs = 0L
                 }
 
                 // 11. Feed AudioTrack cleanly without blocking Decoder or spamming HAL Binder IPC
@@ -1954,6 +2117,7 @@ class PlayFiPcmAudioPlayer(
                             break
                         }
                         writeErrors++
+                        consecutiveWriteErrorTotal++
                         try {
                             Thread.sleep(5L)
                         } catch (_: InterruptedException) {
@@ -1975,12 +2139,18 @@ class PlayFiPcmAudioPlayer(
                             continue
                         }
                         if (writeErrors >= 10) {
+                            outputHealthReason = "write_error_$res"
+                            outputStalledFatal = true
                             throw IllegalStateException("AudioTrack write failed repeatedly (code=$res)")
                         }
                         continue
                     }
                     writeErrors = 0
+                    consecutiveWriteErrorTotal = 0
                     if (res == 0) {
+                        if (zeroWriteTotalStartNs == 0L && !paused && !awaitingSyncedStart) {
+                            zeroWriteTotalStartNs = System.nanoTime()
+                        }
                         if (pendingRouteRecovery) {
                             checkAndHandlePendingRouteRecovery(track)
                             targetTrack = track
@@ -2033,6 +2203,7 @@ class PlayFiPcmAudioPlayer(
                                     }.getOrDefault(false)
                                     if (playOk) {
                                         var rollbackPause = false
+                                        val startNowNs = System.nanoTime()
                                         startedNow = synchronized(lock) {
                                             if (paused || released || awaitingSyncedStart || track !== curTrack) {
                                                 rollbackPause = true
@@ -2040,6 +2211,8 @@ class PlayFiPcmAudioPlayer(
                                             } else {
                                                 currentTrackVolume = 1f
                                                 trackStartedFlag = true
+                                                if (playingUnpausedSinceNs == 0L) playingUnpausedSinceNs = startNowNs
+                                                lastHeadAdvanceNs = startNowNs
                                                 ++volumeRampGeneration
                                                 true
                                             }
@@ -2068,6 +2241,8 @@ class PlayFiPcmAudioPlayer(
                                         targetTrack = rebuilt
                                         continue
                                     }
+                                    outputHealthReason = "zero_write_play_failed"
+                                    outputStalledFatal = true
                                     throw IllegalStateException("AudioTrack failed to start playback after $deadRetries retries")
                                 }
                             }
@@ -2079,6 +2254,7 @@ class PlayFiPcmAudioPlayer(
                             } else if (nowNs - zeroWriteStartNs >= STUCK_CHECK_INTERVAL_NS) {
                                 val state = runCatching { curTrack.state }.getOrDefault(AudioTrack.STATE_UNINITIALIZED)
                                 val playState = runCatching { curTrack.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
+                                lastTrackPlayState = playState
                                 if (state != AudioTrack.STATE_INITIALIZED) {
                                     if (deadRetries < 3) {
                                         deadRetries++
@@ -2095,6 +2271,8 @@ class PlayFiPcmAudioPlayer(
                                         targetTrack = rebuilt
                                         continue
                                     }
+                                    outputHealthReason = "track_uninitialized"
+                                    outputStalledFatal = true
                                     throw IllegalStateException("AudioTrack uninitialized after $deadRetries retries")
                                 } else if (playState != AudioTrack.PLAYSTATE_PLAYING) {
                                     val canRecover = synchronized(lock) {
@@ -2152,6 +2330,8 @@ class PlayFiPcmAudioPlayer(
                                             targetTrack = rebuilt
                                             continue
                                         }
+                                        outputHealthReason = "stuck_check_play_failed"
+                                        outputStalledFatal = true
                                         throw IllegalStateException("AudioTrack stuck-check recovery failed after $deadRetries retries")
                                     }
                                 } else if (nowNs - zeroWriteStartNs >= STUCK_HEAD_TIMEOUT_NS) {
@@ -2174,6 +2354,8 @@ class PlayFiPcmAudioPlayer(
                                             targetTrack = rebuilt
                                             continue
                                         }
+                                        outputHealthReason = "head_stalled_at_$curHead"
+                                        outputStalledFatal = true
                                         throw IllegalStateException("AudioTrack head permanently stalled at $curHead after $deadRetries retries")
                                     }
                                     zeroWriteRefHead = curHead
@@ -2191,8 +2373,11 @@ class PlayFiPcmAudioPlayer(
                         }
                     } else {
                         zeroWriteStartNs = 0L
+                        zeroWriteTotalStartNs = 0L
                         written += res
-                        framesWrittenSinceFlush += (res / 2).toLong()
+                        val addedFrames = (res / 2).toLong()
+                        framesWrittenSinceFlush += addedFrames
+                        framesWrittenTotal += addedFrames
                     }
                     if (!trackStartedFlag && !released) {
                         prefillBytes += res * 2
@@ -2232,6 +2417,7 @@ class PlayFiPcmAudioPlayer(
                                     }.getOrDefault(false)
                                     if (playOk) {
                                         var rollbackPause = false
+                                        val startNowNs = System.nanoTime()
                                         startedNow = synchronized(lock) {
                                             if (paused || released || awaitingSyncedStart || track !== curTrack) {
                                                 rollbackPause = true
@@ -2239,6 +2425,8 @@ class PlayFiPcmAudioPlayer(
                                             } else {
                                                 currentTrackVolume = 1f
                                                 trackStartedFlag = true
+                                                if (playingUnpausedSinceNs == 0L) playingUnpausedSinceNs = startNowNs
+                                                lastHeadAdvanceNs = startNowNs
                                                 ++volumeRampGeneration
                                                 true
                                             }
@@ -2281,6 +2469,10 @@ class PlayFiPcmAudioPlayer(
                     ) {
                         lastTrackHealthCheckNs = nowNs
                         val state = runCatching { activeTrackForPos.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
+                        lastTrackPlayState = state
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            routedDeviceTypeObserved = runCatching { activeTrackForPos.routedDevice?.type ?: -1 }.getOrDefault(-1)
+                        }
                         if (state != AudioTrack.PLAYSTATE_PLAYING) {
                             synchronized(lock) {
                                 if (!paused && !awaitingSyncedStart && !released && track === activeTrackForPos) {
@@ -2314,16 +2506,71 @@ class PlayFiPcmAudioPlayer(
                     val headIntervalNs = if (videoSyncMode) HEAD_QUERY_INTERVAL_NS else HEAD_QUERY_INTERVAL_AUDIO_NS
                     if (nowNs - lastHeadQueryNs >= headIntervalNs) {
                         lastHeadQueryNs = nowNs
-                        val rawHead = runCatching {
-                            activeTrackForPos.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                        }.getOrDefault(framesWrittenSinceFlush + headOffsetFrames)
-                        if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
-                            headOffsetFrames = rawHead
-                        } else if (rawHead < headOffsetFrames) {
-                            headOffsetFrames = 0L
+                        var headQuerySucceeded = false
+                        val rawHead = try {
+                            val h = activeTrackForPos.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                            headQuerySucceeded = true
+                            h
+                        } catch (_: RuntimeException) {
+                            lastRawHeadQueried.coerceAtLeast(0L)
+                        }
+                        lastHeadQueryOk = headQuerySucceeded
+                        if (headQuerySucceeded) {
+                            if (rawHead > framesWrittenSinceFlush + headOffsetFrames && headOffsetFrames == 0L) {
+                                headOffsetFrames = rawHead
+                            } else if (rawHead < headOffsetFrames) {
+                                headOffsetFrames = 0L
+                            }
                         }
                         val halConsumedFrames = (rawHead - headOffsetFrames).coerceAtLeast(0L)
-                        val sinkPresentedFrames = if (videoSyncMode &&
+                        if (headQuerySucceeded && (lastRawHeadQueried < 0L || rawHead != lastRawHeadQueried)) {
+                            lastRawHeadQueried = rawHead
+                            lastHeadAdvanceNs = nowNs
+                            globalHeadStallRebuilds = 0
+                            if (routeVerifyPending && halConsumedFrames > routeVerifyRefHalFrames) {
+                                routeVerifyPending = false
+                            }
+                        } else if (!paused && !awaitingSyncedStart && !released && framesWrittenSinceFlush > 0L) {
+                            val routeTimedOut = routeVerifyPending && nowNs >= routeVerifyDeadlineNs &&
+                                halConsumedFrames <= routeVerifyRefHalFrames
+                            val globalHeadStalled = lastHeadAdvanceNs > 0L &&
+                                (nowNs - lastHeadAdvanceNs) >= GLOBAL_HEAD_STALL_REBUILD_NS
+                            if (routeTimedOut || globalHeadStalled) {
+                                routeVerifyPending = false
+                                if (globalHeadStallRebuilds < MAX_GLOBAL_HEAD_REBUILDS) {
+                                    globalHeadStallRebuilds++
+                                    Log.w(
+                                        TAG,
+                                        "HAL playbackHead stalled (routeTimedOut=$routeTimedOut rawHead=$rawHead " +
+                                            "written=$framesWrittenSinceFlush route=$preferredOutputRoute); rebuilding " +
+                                            "($globalHeadStallRebuilds/$MAX_GLOBAL_HEAD_REBUILDS)",
+                                    )
+                                    val rebuilt = rebuildDeadTrack()
+                                    if (rebuilt != null) {
+                                        track = rebuilt
+                                        audioTrackRef = rebuilt
+                                        lastCachedHeadFrames = 0L
+                                        lastHeadQueryNs = 0L
+                                        headOffsetFrames = 0L
+                                        lastRawHeadQueried = -1L
+                                        lastHeadAdvanceNs = nowNs
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                            lastUnderrunCount = runCatching { rebuilt.underrunCount }.getOrDefault(0)
+                                        }
+                                        continue
+                                    }
+                                } else {
+                                    outputHealthReason = if (routeTimedOut) {
+                                        "post_route_head_stalled"
+                                    } else {
+                                        "global_head_stalled"
+                                    }
+                                    outputStalledFatal = true
+                                    throw IllegalStateException("AudioTrack HAL playbackHead permanently stalled ($outputHealthReason)")
+                                }
+                            }
+                        }
+                        val sinkPresentedFrames = if (videoSyncMode && headQuerySucceeded &&
                             runCatching { activeTrackForPos.getTimestamp(audioTimestamp) }.getOrDefault(false)
                         ) {
                             val tsAgeNs = nowNs - audioTimestamp.nanoTime
@@ -2876,6 +3123,7 @@ class PlayFiPcmAudioPlayer(
                                             }
                                         } else {
                                             pushedOffset += pushed
+                                            framesDecodedTotal += pushed.toLong()
                                         }
                                     }
                                 } else {
@@ -2956,6 +3204,10 @@ class PlayFiPcmAudioPlayer(
         private const val UNDERRUN_QUERY_INTERVAL_NS = 250_000_000L
         private const val STUCK_CHECK_INTERVAL_NS = 1_500_000_000L
         private const val STUCK_HEAD_TIMEOUT_NS = 3_500_000_000L
+        private const val GLOBAL_HEAD_STALL_REBUILD_NS = 2_000_000_000L
+        private const val ROUTE_HEAD_VERIFY_TIMEOUT_NS = 900_000_000L
+        private const val DSP_SILENCE_COLLAPSE_TIMEOUT_NS = 1_500_000_000L
+        private const val MAX_GLOBAL_HEAD_REBUILDS = 2
         private const val ROUTE_RECHECK_DELAY_NS = 320_000_000L
         private const val PLAYBACK_PARAMS_MIN_INTERVAL_NS = 450_000_000L
         private const val DRIFT_UPDATE_MIN_DELTA = 0.005f
@@ -3304,5 +3556,65 @@ class PlayFiUnderrunMonitor(
         recoveryCount = 0
         adaptiveExtraPrefillMs = 0L
         lastUnderrunTimestampMs = -1L
+    }
+}
+
+enum class AudioOutputHealthStatus {
+    STARTING,
+    HEALTHY,
+    STARTUP_TIMEOUT,
+    HEAD_STALLED,
+    WRITE_STALLED,
+    DSP_COLLAPSED_TO_SILENCE,
+    ERRORED,
+}
+
+/**
+ * Pure, testable health classifier for decoupled PCM AudioTrack playback.
+ * Never treats `PLAYSTATE_PLAYING` or `trackStartedFlag` alone as proof of audible output:
+ * detects dead routing (stalled HAL playbackHeadPosition), write stalls/errors, startup
+ * timeouts, and DSP silence collapse while never false-triggering on legitimately silent video.
+ */
+object PlayFiAudioOutputHealth {
+    const val STARTUP_TIMEOUT_MS = 4_000L
+    const val HEAD_STALL_FALLBACK_MS = 2_600L
+    const val WRITE_STALL_FALLBACK_MS = 2_500L
+    const val WRITE_ERROR_FALLBACK_COUNT = 6
+    const val DSP_SILENCE_COLLAPSE_FALLBACK_MS = 1_500L
+
+    fun evaluate(
+        isErrored: Boolean,
+        isPaused: Boolean,
+        awaitingSyncedStart: Boolean,
+        trackStarted: Boolean,
+        framesWrittenSinceFlush: Long,
+        activePlayingMs: Long,
+        headStallMs: Long,
+        zeroWriteStallMs: Long,
+        consecutiveWriteErrors: Int,
+        dspSilenceCollapseMs: Long,
+        isAtEndOfStream: Boolean,
+    ): AudioOutputHealthStatus {
+        if (isErrored) return AudioOutputHealthStatus.ERRORED
+        if (isPaused || awaitingSyncedStart || isAtEndOfStream) return AudioOutputHealthStatus.HEALTHY
+        if (!trackStarted) {
+            return if (activePlayingMs >= STARTUP_TIMEOUT_MS) {
+                AudioOutputHealthStatus.STARTUP_TIMEOUT
+            } else {
+                AudioOutputHealthStatus.STARTING
+            }
+        }
+        if (dspSilenceCollapseMs >= DSP_SILENCE_COLLAPSE_FALLBACK_MS) {
+            return AudioOutputHealthStatus.DSP_COLLAPSED_TO_SILENCE
+        }
+        if (consecutiveWriteErrors >= WRITE_ERROR_FALLBACK_COUNT ||
+            zeroWriteStallMs >= WRITE_STALL_FALLBACK_MS
+        ) {
+            return AudioOutputHealthStatus.WRITE_STALLED
+        }
+        if (framesWrittenSinceFlush > 0L && headStallMs >= HEAD_STALL_FALLBACK_MS) {
+            return AudioOutputHealthStatus.HEAD_STALLED
+        }
+        return AudioOutputHealthStatus.HEALTHY
     }
 }
