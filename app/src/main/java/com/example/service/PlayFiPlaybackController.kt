@@ -73,6 +73,7 @@ data class PlaybackSnapshot(
     val currentItem: MediaItem? = null,
     val isPlaying: Boolean = false,
     val isSessionStopped: Boolean = true,
+    val stoppedAtBoundary: Boolean = false,
     val pauseReason: PauseReason = PauseReason.STOPPED,
     val positionSeconds: Int = 0,
     val positionMs: Long = 0L,
@@ -97,6 +98,14 @@ data class PlaybackSnapshot(
 
     val isAudioBackgroundPlayback: Boolean
         get() = activeVideoOverlayId == null
+
+    /**
+     * True while the session should keep its service, MediaSession, and notification alive.
+     * Natural playlist-boundary stops remain alive so PlayFi is never closed automatically
+     * and the user can press Play to replay from 00:00.
+     */
+    val hasLiveSession: Boolean
+        get() = !isSessionStopped || stoppedAtBoundary
 }
 
 /**
@@ -1266,6 +1275,7 @@ object PlayFiPlaybackController {
                         activeDurationMs = maxDurMs,
                         isPlaying = canStartNow,
                         isSessionStopped = false,
+                        stoppedAtBoundary = false,
                         pauseReason = holdReason,
                         isDucked = false,
                     )
@@ -1319,6 +1329,7 @@ object PlayFiPlaybackController {
                         playbackAnchorSeq = s.playbackAnchorSeq + 1L,
                         isPlaying = canStartNow,
                         isSessionStopped = false,
+                        stoppedAtBoundary = false,
                         pauseReason = holdReason,
                         isDucked = false,
                     )
@@ -1371,6 +1382,7 @@ object PlayFiPlaybackController {
             s.copy(
                 isPlaying = false,
                 isSessionStopped = fromUserStop,
+                stoppedAtBoundary = false,
                 pauseReason = if (fromUserStop) PauseReason.STOPPED else reason,
                 isDucked = if (fromUserStop) false else s.isDucked,
             )
@@ -1447,8 +1459,8 @@ object PlayFiPlaybackController {
         synchronized(playbackLock) {
             val s = _state.value
             val activeItem = s.activeMediaItem ?: return
-            val maxDurMs = activeItem.durationSeconds.coerceAtLeast(0).toLong() * 1000L
-            val resumePosMs = if (maxDurMs > 0L && s.positionMs >= maxDurMs) {
+            val maxDurMs = effectiveDurationMsLocked(s, activeItem)
+            val resumePosMs = if (s.stoppedAtBoundary || (maxDurMs > 0L && s.positionMs >= maxDurMs)) {
                 0L
             } else {
                 s.positionMs.coerceAtLeast(0L)
@@ -1466,6 +1478,7 @@ object PlayFiPlaybackController {
                         positionMs = resumePosMs,
                         isPlaying = false,
                         isSessionStopped = false,
+                        stoppedAtBoundary = false,
                         pauseReason = PauseReason.AUDIO_FOCUS_TRANSIENT,
                     )
                 }
@@ -1482,6 +1495,7 @@ object PlayFiPlaybackController {
                         positionMs = resumePosMs,
                         isPlaying = false,
                         isSessionStopped = false,
+                        stoppedAtBoundary = false,
                         pauseReason = PauseReason.AUDIO_FOCUS_PERMANENT,
                     )
                 }
@@ -1509,6 +1523,7 @@ object PlayFiPlaybackController {
                     cycleStartId = if (restartingAfterStop || it.cycleStartId.isBlank()) activeItem.id else it.cycleStartId,
                     isPlaying = true,
                     isSessionStopped = false,
+                    stoppedAtBoundary = false,
                     pauseReason = PauseReason.NONE,
                     isDucked = false,
                 )
@@ -1719,6 +1734,7 @@ object PlayFiPlaybackController {
                     seekRequestSeq = s.seekRequestSeq + 1L,
                     isPlaying = false,
                     isSessionStopped = s.currentAudioId.isBlank(),
+                    stoppedAtBoundary = false,
                     pauseReason = if (s.currentAudioId.isNotBlank()) PauseReason.USER_PAUSE else PauseReason.STOPPED,
                 )
             }
@@ -2194,11 +2210,7 @@ object PlayFiPlaybackController {
                 }
             },
             onCompletion = {
-                synchronized(playbackLock) {
-                    if (pcmAudioPlayer === pcmPlayer) {
-                        handleAudioTrackCompleted()
-                    }
-                }
+                handleAudioTrackCompleted(expectedPcmPlayer = pcmPlayer)
             },
             onError = {
                 synchronized(playbackLock) {
@@ -2333,11 +2345,7 @@ object PlayFiPlaybackController {
                     }
                 }
                 setOnCompletionListener { player ->
-                    synchronized(playbackLock) {
-                        if (mediaPlayer === player) {
-                            handleAudioTrackCompleted()
-                        }
-                    }
+                    handleAudioTrackCompleted(expectedMediaPlayer = player)
                 }
                 setOnErrorListener { player, _, _ ->
                     synchronized(playbackLock) {
@@ -2426,9 +2434,14 @@ object PlayFiPlaybackController {
         }
     }
 
-    internal fun handleAudioTrackCompleted() {
+    internal fun handleAudioTrackCompleted(
+        expectedPcmPlayer: PlayFiPcmAudioPlayer? = null,
+        expectedMediaPlayer: MediaPlayer? = null,
+    ) {
         var shouldNotifyService = false
         synchronized(playbackLock) {
+            if (expectedPcmPlayer != null && pcmAudioPlayer !== expectedPcmPlayer) return
+            if (expectedMediaPlayer != null && mediaPlayer !== expectedMediaPlayer) return
             val s = _state.value
             if (s.activeVideoOverlayId != null) return
             val active = s.activeMediaItem
@@ -2518,6 +2531,7 @@ object PlayFiPlaybackController {
             it.copy(
                 isPlaying = false,
                 isSessionStopped = true,
+                stoppedAtBoundary = true,
                 pauseReason = PauseReason.STOPPED,
                 isDucked = false,
                 positionSeconds = durSec,

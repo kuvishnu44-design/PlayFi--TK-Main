@@ -728,4 +728,81 @@ class BackgroundPlaybackServiceTest {
         assertEquals(PlayFiPlaybackService::class.java.name, startedIntent.component?.className)
         assertEquals(PlayFiPlaybackService.ACTION_SYNC, startedIntent.action)
     }
+
+    @Test
+    fun playlistBoundaryKeepsServiceNotificationAndSessionAliveUntilExplicitStop() {
+        val songs = SampleMediaCatalog.items.filter { it.type == MediaType.AUDIO }.take(2)
+        val queue = songs.map { it.id }
+        PlayFiPlaybackController.ensureInitialized(app, songs)
+        PlayFiPlaybackController.playMedia(
+            item = songs[0],
+            startPositionSeconds = 0,
+            queueIdsOverride = queue,
+            requestService = false,
+        )
+
+        val controller = Robolectric.buildService(
+            PlayFiPlaybackService::class.java,
+            Intent(app, PlayFiPlaybackService::class.java).setAction(PlayFiPlaybackService.ACTION_SYNC),
+        ).create().startCommand(0, 1)
+        val service = controller.get()
+        val shadowService = shadowOf(service)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        // Complete song 1 -> advances to song 2
+        PlayFiPlaybackController.handleAudioTrackCompleted()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(songs[1].id, PlayFiPlaybackController.state.value.currentAudioId)
+        assertTrue(PlayFiPlaybackController.state.value.isPlaying)
+
+        // Complete song 2 -> playlist boundary (must NOT stopSelf or cancel notification or destroy MediaSession)
+        PlayFiPlaybackController.handleAudioTrackCompleted()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        val atBoundary = PlayFiPlaybackController.state.value
+        assertFalse(atBoundary.isPlaying)
+        assertTrue(atBoundary.isSessionStopped)
+        assertTrue(atBoundary.stoppedAtBoundary)
+        assertTrue(atBoundary.hasLiveSession)
+        assertEquals(PauseReason.STOPPED, atBoundary.pauseReason)
+        assertFalse("Service must not call stopSelf() on playlist completion", shadowService.isStoppedBySelf)
+        assertTrue("MediaSession must remain active at playlist boundary", service.isMediaSessionValidAndActiveForTesting())
+        assertEquals(
+            android.media.session.PlaybackState.STATE_STOPPED,
+            service.getMediaSessionPlaybackStateForTesting()?.state,
+        )
+        val boundaryNotification = shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID)
+        assertNotNull("Notification must remain visible at playlist boundary", boundaryNotification)
+        assertEquals(0, boundaryNotification.flags and android.app.Notification.FLAG_ONGOING_EVENT)
+
+        // Pressing Play after boundary replays cleanly from 00:00 and clears stoppedAtBoundary
+        service.onStartCommand(
+            Intent(app, PlayFiPlaybackService::class.java).setAction(PlayFiPlaybackService.ACTION_PLAY),
+            0,
+            2,
+        )
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        val restarted = PlayFiPlaybackController.state.value
+        assertTrue(restarted.isPlaying)
+        assertFalse(restarted.isSessionStopped)
+        assertFalse(restarted.stoppedAtBoundary)
+        assertEquals(0L, restarted.positionMs)
+
+        // Explicit user Stop must clear stoppedAtBoundary, cancel notification, release session, and call stopSelf()
+        service.onStartCommand(
+            Intent(app, PlayFiPlaybackService::class.java).setAction(PlayFiPlaybackService.ACTION_STOP),
+            0,
+            3,
+        )
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        val stopped = PlayFiPlaybackController.state.value
+        assertTrue(stopped.isSessionStopped)
+        assertFalse(stopped.stoppedAtBoundary)
+        assertFalse(stopped.hasLiveSession)
+        assertTrue("Explicit ACTION_STOP must call stopSelf()", shadowService.isStoppedBySelf)
+        assertFalse(service.isMediaSessionValidAndActiveForTesting())
+        assertNull(shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID))
+
+        controller.destroy()
+    }
 }

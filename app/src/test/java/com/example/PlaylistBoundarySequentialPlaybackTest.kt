@@ -121,10 +121,12 @@ class PlaylistBoundarySequentialPlaybackTest {
         assertFalse(vm.uiState.value.isPlaying)
         assertEquals("song_50", vm.uiState.value.currentAudioId)
         assertEquals(PlaybackState.STATE_STOPPED, service.getMediaSessionPlaybackStateForTesting()?.state)
-        assertFalse(service.isMediaSessionValidAndActiveForTesting())
+        assertTrue(service.isMediaSessionValidAndActiveForTesting())
         val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        assertNull(shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID))
-        assertTrue(shadowService.isStoppedBySelf)
+        val boundaryNotif = shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID)
+        assertNotNull(boundaryNotif)
+        assertEquals(0, boundaryNotif.flags and android.app.Notification.FLAG_ONGOING_EVENT)
+        assertFalse(shadowService.isStoppedBySelf)
 
         // Player does not automatically restart after boundary stop (even on focus gain or another completion signal)
         PlayFiPlaybackController.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
@@ -199,10 +201,12 @@ class PlaylistBoundarySequentialPlaybackTest {
         assertFalse(vm.uiState.value.isPlaying)
         assertEquals("song_1", vm.uiState.value.currentAudioId)
         assertEquals(PlaybackState.STATE_STOPPED, service.getMediaSessionPlaybackStateForTesting()?.state)
-        assertFalse(service.isMediaSessionValidAndActiveForTesting())
+        assertTrue(service.isMediaSessionValidAndActiveForTesting())
         val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        assertNull(shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID))
-        assertTrue(shadowService.isStoppedBySelf)
+        val boundaryNotif = shadowOf(nm).getNotification(PlayFiPlaybackService.NOTIFICATION_ID)
+        assertNotNull(boundaryNotif)
+        assertEquals(0, boundaryNotif.flags and android.app.Notification.FLAG_ONGOING_EVENT)
+        assertFalse(shadowService.isStoppedBySelf)
 
         // Player does not automatically restart after boundary stop
         PlayFiPlaybackController.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)

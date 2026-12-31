@@ -503,7 +503,7 @@ private fun PlayFiRoot(
     ) { granted ->
         if (granted) {
             val snap = PlayFiPlaybackController.state.value
-            if (!snap.isSessionStopped && snap.activeMediaItem != null && snap.isAudioBackgroundPlayback) {
+            if (snap.hasLiveSession && snap.activeMediaItem != null && snap.isAudioBackgroundPlayback) {
                 if (snap.isPlaying) {
                     PlayFiPlaybackController.ensureServiceStarted(PlayFiPlaybackService.ACTION_SYNC)
                 } else {

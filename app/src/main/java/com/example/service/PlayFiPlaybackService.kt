@@ -155,7 +155,7 @@ class PlayFiPlaybackService : Service() {
         }
 
         val current = PlayFiPlaybackController.state.value
-        if (current.isSessionStopped || current.activeMediaItem == null) {
+        if (!current.hasLiveSession || current.activeMediaItem == null) {
             // Still promote briefly if started via startForegroundService on Android 8+ to satisfy contract
             if (startedAsFgsCandidate && !isForegroundActive) {
                 runCatching { buildNotification(current) }.getOrNull()?.let { promoteToForeground(it) }
@@ -187,11 +187,11 @@ class PlayFiPlaybackService : Service() {
             lastRenderedKey = null
             lastRenderedContentKey = null
             syncSessionAndNotification(current, forceForeground = true)
-        } else if (!current.isSessionStopped && current.activeMediaItem != null && current.isAudioBackgroundPlayback) {
+        } else if (current.hasLiveSession && current.activeMediaItem != null && current.isAudioBackgroundPlayback) {
             lastRenderedKey = null
             lastRenderedContentKey = null
             syncSessionAndNotification(current, forceForeground = false)
-        } else if (current.isSessionStopped) {
+        } else if (!current.hasLiveSession) {
             handleExplicitStop()
         }
         super.onTaskRemoved(rootIntent)
@@ -206,7 +206,7 @@ class PlayFiPlaybackService : Service() {
         if (isCurrentActiveInstance) {
             PlayFiPlaybackController.isServiceRunning = false
             PlayFiMediaSessionHost.setActionHandler(null)
-            if (PlayFiPlaybackController.state.value.isSessionStopped) {
+            if (!PlayFiPlaybackController.state.value.hasLiveSession) {
                 PlayFiMediaSessionHost.markStoppedAndRelease(PlayFiPlaybackController.state.value.positionMs)
             }
         }
@@ -238,7 +238,7 @@ class PlayFiPlaybackService : Service() {
                 ACTION_PLAY -> {
                     PlayFiPlaybackController.resumePlayback(notifyService = false, userInitiated = true)
                     val current = PlayFiPlaybackController.state.value
-                    if (!current.isSessionStopped) {
+                    if (current.hasLiveSession) {
                         syncSessionAndNotification(
                             current,
                             forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
@@ -251,14 +251,14 @@ class PlayFiPlaybackService : Service() {
                         reason = PauseReason.USER_PAUSE,
                     )
                     val current = PlayFiPlaybackController.state.value
-                    if (!current.isSessionStopped) {
+                    if (current.hasLiveSession) {
                         syncSessionAndNotification(current, forceForeground = false)
                     }
                 }
                 ACTION_NEXT -> {
                     PlayFiPlaybackController.nextTrack(notifyService = false)
                     val current = PlayFiPlaybackController.state.value
-                    if (!current.isSessionStopped) {
+                    if (current.hasLiveSession) {
                         syncSessionAndNotification(
                             current,
                             forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
@@ -268,7 +268,7 @@ class PlayFiPlaybackService : Service() {
                 ACTION_PREVIOUS -> {
                     PlayFiPlaybackController.previousTrack(notifyService = false)
                     val current = PlayFiPlaybackController.state.value
-                    if (!current.isSessionStopped) {
+                    if (current.hasLiveSession) {
                         syncSessionAndNotification(
                             current,
                             forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
@@ -279,7 +279,7 @@ class PlayFiPlaybackService : Service() {
                     if (seekPosMs >= 0L) {
                         PlayFiPlaybackController.seekToMs(seekPosMs)
                         val current = PlayFiPlaybackController.state.value
-                        if (!current.isSessionStopped) {
+                        if (current.hasLiveSession) {
                             syncSessionAndNotification(
                                 current,
                                 forceForeground = current.isPlaying || current.pauseReason == PauseReason.AUDIO_FOCUS_TRANSIENT,
@@ -303,7 +303,7 @@ class PlayFiPlaybackService : Service() {
         stateObserverJob = serviceScope.launch {
             PlayFiPlaybackController.state.collectLatest { snapshot ->
                 if (isServiceDestroyed) return@collectLatest
-                if (snapshot.isSessionStopped) {
+                if (!snapshot.hasLiveSession) {
                     if (isForegroundActive || lastRenderedKey != null) {
                         handleExplicitStop()
                     }
@@ -357,7 +357,7 @@ class PlayFiPlaybackService : Service() {
 
         // Ensure MediaSession stays active whenever a session exists (including paused after focus loss)
         try {
-            if (!session.isActive && !snapshot.isSessionStopped) {
+            if (!session.isActive && snapshot.hasLiveSession) {
                 session.isActive = true
             }
         } catch (_: Throwable) {
@@ -565,7 +565,7 @@ class PlayFiPlaybackService : Service() {
     private fun handleExplicitStop() {
         isForegroundActive = false
         val current = PlayFiPlaybackController.state.value
-        if (!current.isSessionStopped || current.pauseReason != PauseReason.STOPPED) {
+        if (!current.isSessionStopped || current.pauseReason != PauseReason.STOPPED || current.stoppedAtBoundary) {
             PlayFiPlaybackController.pausePlayback(fromUserStop = true, reason = PauseReason.STOPPED)
         }
         val stoppedSnapshot = PlayFiPlaybackController.state.value
@@ -725,7 +725,7 @@ class PlayFiPlaybackService : Service() {
                 if (isServiceDestroyed || inFlightArtworkKey != key) return@launch
                 inFlightArtworkKey = ""
                 val latest = PlayFiPlaybackController.state.value
-                if (latest.isSessionStopped || latest.activeMediaItem?.id != itemId) return@launch
+                if (!latest.hasLiveSession || latest.activeMediaItem?.id != itemId) return@launch
                 if (decodedRaw != null && !decodedRaw.isRecycled) {
                     missingStorageArtworkUris.remove(key)
                     lastArtworkKey = key
@@ -1057,7 +1057,7 @@ class PlayFiPlaybackService : Service() {
         internal fun cancelNotificationAndStopSession(context: Context) {
             val appCtx = context.applicationContext
             val current = PlayFiPlaybackController.state.value
-            if (!current.isSessionStopped || current.pauseReason != PauseReason.STOPPED) {
+            if (!current.isSessionStopped || current.pauseReason != PauseReason.STOPPED || current.stoppedAtBoundary) {
                 PlayFiPlaybackController.pausePlayback(fromUserStop = true, reason = PauseReason.STOPPED)
             }
             PlayFiPlaybackController.persistSession(synchronous = true, flushToDisk = true)
@@ -1076,7 +1076,7 @@ class PlayFiPlaybackService : Service() {
         internal fun postOrSyncPausedNotification(context: Context) {
             val appCtx = context.applicationContext
             val current = PlayFiPlaybackController.state.value
-            if (current.isSessionStopped || current.activeMediaItem == null) {
+            if (!current.hasLiveSession || current.activeMediaItem == null) {
                 cancelNotificationAndStopSession(appCtx)
                 return
             }
@@ -1131,7 +1131,7 @@ class PlayFiPlaybackService : Service() {
                     }
                 }
                 val latest = PlayFiPlaybackController.state.value
-                if (latest.isSessionStopped || latest.activeMediaItem == null) {
+                if (!latest.hasLiveSession || latest.activeMediaItem == null) {
                     cancelNotificationAndStopSession(appCtx)
                 } else {
                     postDirectNotificationAndSessionUpdate(appCtx, latest)

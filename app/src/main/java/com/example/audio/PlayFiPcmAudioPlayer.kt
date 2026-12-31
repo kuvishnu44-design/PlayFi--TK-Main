@@ -1191,7 +1191,7 @@ class PlayFiPcmAudioPlayer(
         return if (videoSyncMode) {
             ((safeSr.toLong() * VIDEO_LOOKAHEAD_RING_MS) / 1_000L).toInt().coerceIn(24_576, 96_000)
         } else {
-            ((safeSr.toLong() * AUDIO_LOOKAHEAD_RING_MS) / 1_000L).toInt().coerceIn(65_536, 288_000)
+            ((safeSr.toLong() * AUDIO_LOOKAHEAD_RING_MS) / 1_000L).toInt().coerceIn(65_536, 384_000)
         }
     }
 
@@ -1285,7 +1285,16 @@ class PlayFiPcmAudioPlayer(
                     max(minBuf * 8, sr * 6)
                 }
 
-                val fallbackBuf = max(minBuf * 4, sr * 2).coerceAtMost(targetBuf)
+                val midBuf = if (videoSyncMode) {
+                    targetBuf
+                } else {
+                    max(minBuf * 6, sr * 5).coerceAtMost(targetBuf)
+                }
+                val fallbackBuf = if (videoSyncMode) {
+                    max(minBuf * 4, sr * 2).coerceAtMost(targetBuf)
+                } else {
+                    max(minBuf * 4, sr * 3).coerceAtMost(midBuf)
+                }
                 val audioAttrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -1305,7 +1314,12 @@ class PlayFiPcmAudioPlayer(
 
                 var chosenBuf = targetBuf
                 var newTrack = tryCreate(chosenBuf)
-                if (newTrack.state != AudioTrack.STATE_INITIALIZED && fallbackBuf < targetBuf) {
+                if (newTrack.state != AudioTrack.STATE_INITIALIZED && midBuf < chosenBuf) {
+                    runCatching { newTrack.release() }
+                    chosenBuf = midBuf
+                    newTrack = tryCreate(chosenBuf)
+                }
+                if (newTrack.state != AudioTrack.STATE_INITIALIZED && fallbackBuf < chosenBuf) {
                     runCatching { newTrack.release() }
                     chosenBuf = fallbackBuf
                     newTrack = tryCreate(chosenBuf)
@@ -1379,6 +1393,7 @@ class PlayFiPcmAudioPlayer(
                         old?.release()
                     }
                     val (rebuilt, targetBuf) = buildAudioTrack(sampleRate)
+                    applyPreferredDeviceToTrack(rebuilt)
                     track = rebuilt
                     audioTrackRef = rebuilt
                     trackBufferBytes = targetBuf
@@ -1387,6 +1402,11 @@ class PlayFiPcmAudioPlayer(
                     framesWrittenSinceFlush = 0L
                     basePtsMsAtFlush = currentPosMsInternal
                     hasCapturedFirstPtsAfterFlush = false
+                    lastRawHeadQueried = -1L
+                    lastHeadAdvanceNs = System.nanoTime()
+                    zeroWriteTotalStartNs = 0L
+                    routeVerifyPending = false
+                    dspSilenceCollapseStartNs = 0L
                     inputEnvelope.resetSilent()
                     runCatching {
                         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -2365,7 +2385,7 @@ class PlayFiPcmAudioPlayer(
                         synchronized(lock) {
                             if (!paused && !released && outputExecSeq == requestedSeekSeq) {
                                 try {
-                                    lock.wait(if (videoSyncMode) 4L else 10L)
+                                    lock.wait(if (videoSyncMode) 4L else 12L)
                                 } catch (_: InterruptedException) {
                                     break
                                 }
@@ -2642,6 +2662,7 @@ class PlayFiPcmAudioPlayer(
                                             throw IllegalStateException("AudioTrack underrun recovery failed after $deadRetries retries")
                                         }
                                     } else if (!videoSyncMode && !paused && !released && !ringHasBufferedAudio &&
+                                        queuedFrames <= (minSafeFrames / 2L) &&
                                         underrunMonitor.shouldPauseAndRebuffer(
                                             nowMs = nowNs / 1_000_000L,
                                             delta = delta,
@@ -3190,30 +3211,30 @@ class PlayFiPcmAudioPlayer(
         private const val TAG = "PlayFiAudio"
         // 1024 frames (~21.3 ms at 48 kHz) halves scheduler wakeups & Binder overhead on Android 9+ low-end CPUs
         private const val DSP_BLOCK_FRAMES = 1024
-        private const val AUDIO_LOOKAHEAD_RING_MS = 2_500L
+        private const val AUDIO_LOOKAHEAD_RING_MS = 3_500L
         private const val VIDEO_LOOKAHEAD_RING_MS = 900L
         private const val IDLE_WAIT_US = 6_000L
         private const val INPUT_FADE_IN_MS = 18f
         private const val START_FADE_IN_MS = 24
         private const val PAUSE_FADE_OUT_MS = 14
-        private const val AUDIO_PREFILL_MS = 450L
+        private const val AUDIO_PREFILL_MS = 520L
         private const val VIDEO_PREFILL_MS = 100L
         private const val REBUFFER_MIN_SAFE_MS = 160L
         private const val HEAD_QUERY_INTERVAL_NS = 50_000_000L
         private const val HEAD_QUERY_INTERVAL_AUDIO_NS = 120_000_000L
         private const val UNDERRUN_QUERY_INTERVAL_NS = 250_000_000L
         private const val STUCK_CHECK_INTERVAL_NS = 1_500_000_000L
-        private const val STUCK_HEAD_TIMEOUT_NS = 3_500_000_000L
-        private const val GLOBAL_HEAD_STALL_REBUILD_NS = 2_000_000_000L
-        private const val ROUTE_HEAD_VERIFY_TIMEOUT_NS = 900_000_000L
+        private const val STUCK_HEAD_TIMEOUT_NS = 5_000_000_000L
+        private const val GLOBAL_HEAD_STALL_REBUILD_NS = 4_500_000_000L
+        private const val ROUTE_HEAD_VERIFY_TIMEOUT_NS = 1_800_000_000L
         private const val DSP_SILENCE_COLLAPSE_TIMEOUT_NS = 1_500_000_000L
-        private const val MAX_GLOBAL_HEAD_REBUILDS = 2
+        private const val MAX_GLOBAL_HEAD_REBUILDS = 3
         private const val ROUTE_RECHECK_DELAY_NS = 320_000_000L
         private const val PLAYBACK_PARAMS_MIN_INTERVAL_NS = 450_000_000L
         private const val DRIFT_UPDATE_MIN_DELTA = 0.005f
         private const val MAX_TRIM_SECONDS = 15L
-        private const val EOS_STALL_LIMIT = 350
-        private const val CODEC_STALL_LIMIT = 850
+        private const val EOS_STALL_LIMIT = 450
+        private const val CODEC_STALL_LIMIT = 1_500
         private const val ENCODING_PCM_24BIT_PACKED_COMPAT = 21
         private const val ENCODING_PCM_32BIT_COMPAT = 22
         private const val INV_INT16 = 1f / 32768f

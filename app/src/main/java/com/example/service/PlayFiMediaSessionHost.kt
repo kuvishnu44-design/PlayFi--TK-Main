@@ -69,7 +69,7 @@ internal object PlayFiMediaSessionHost {
             val existing = mediaSession
             if (existing != null) {
                 try {
-                    if (!existing.isActive && !PlayFiPlaybackController.state.value.isSessionStopped) {
+                    if (!existing.isActive && PlayFiPlaybackController.state.value.hasLiveSession) {
                         existing.isActive = true
                     }
                     existing.setSessionActivity(buildContentPendingIntent(ctx))
@@ -232,7 +232,7 @@ internal object PlayFiMediaSessionHost {
             PlayFiPlaybackService.ACTION_PLAY -> {
                 PlayFiPlaybackController.resumePlayback(notifyService = false, userInitiated = true)
                 val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped && current.activeMediaItem != null) {
+                if (current.hasLiveSession && current.activeMediaItem != null) {
                     PlayFiPlaybackService.dispatchOrFallbackAction(
                         context = ctx,
                         action = PlayFiPlaybackService.ACTION_SYNC,
@@ -243,7 +243,7 @@ internal object PlayFiMediaSessionHost {
             PlayFiPlaybackService.ACTION_NEXT -> {
                 PlayFiPlaybackController.nextTrack(notifyService = false)
                 val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped && current.activeMediaItem != null) {
+                if (current.hasLiveSession && current.activeMediaItem != null) {
                     PlayFiPlaybackService.dispatchOrFallbackAction(
                         context = ctx,
                         action = PlayFiPlaybackService.ACTION_SYNC,
@@ -254,7 +254,7 @@ internal object PlayFiMediaSessionHost {
             PlayFiPlaybackService.ACTION_PREVIOUS -> {
                 PlayFiPlaybackController.previousTrack(notifyService = false)
                 val current = PlayFiPlaybackController.state.value
-                if (!current.isSessionStopped && current.activeMediaItem != null) {
+                if (current.hasLiveSession && current.activeMediaItem != null) {
                     PlayFiPlaybackService.dispatchOrFallbackAction(
                         context = ctx,
                         action = PlayFiPlaybackService.ACTION_SYNC,
