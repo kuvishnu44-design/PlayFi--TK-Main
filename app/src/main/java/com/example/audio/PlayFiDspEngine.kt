@@ -895,22 +895,66 @@ class PlayFiDspProcessor(
             if (subActiveBoost) {
                 subBoostWasActive = true
                 subBoostInBus = true
-                System.arraycopy(workAL, pos, subBoostLBuf, pos, step)
-                System.arraycopy(workAR, pos, subBoostRBuf, pos, step)
-                sub32Bell.processBellBlockRamped(subBoostLBuf, subBoostRBuf, pos, step)
-                sub42Bell.processBellBlockRamped(subBoostLBuf, subBoostRBuf, pos, step)
-                sub52Bell.processBellBlockRamped(subBoostLBuf, subBoostRBuf, pos, step)
+                val end = pos + step
+                val tmpL = dspWorkCL
+                val tmpR = dspWorkCR
+                val need32 = appliedSub32Db > 0.01f || sub32Bell.isRamping()
+                val need42 = appliedSub42Db > 0.01f || sub42Bell.isRamping()
+                val need52 = appliedSub52Db > 0.01f || sub52Bell.isRamping()
+                // Parallel additive deltas: base volume boost + independent 32/42/52 Hz bell deltas
+                // (prevents series multiplicative skirt stacking of +34..+40 dB).
                 var volLin = smoothSubVolLin
                 val dVol = subVolLinDelta
-                val end = pos + step
                 for (i in pos until end) {
                     if (subRampRemaining > 0) volLin += dVol
-                    val v = volLin.toDouble()
-                    subBoostLBuf[i] = subBoostLBuf[i] * v - workAL[i]
-                    subBoostRBuf[i] = subBoostRBuf[i] * v - workAR[i]
+                    val vMinus1 = volLin.toDouble() - 1.0
+                    subBoostLBuf[i] = workAL[i] * vMinus1
+                    subBoostRBuf[i] = workAR[i] * vMinus1
+                }
+                val volEnd = volLin.toDouble()
+                val volStart = smoothSubVolLin.toDouble()
+                val volStepD = if (subRampRemaining > 0) dVol.toDouble() else 0.0
+                if (need32) {
+                    System.arraycopy(workAL, pos, tmpL, pos, step)
+                    System.arraycopy(workAR, pos, tmpR, pos, step)
+                    sub32Bell.processBellBlockRamped(tmpL, tmpR, pos, step)
+                    var v = volStart
+                    for (i in pos until end) {
+                        v += volStepD
+                        subBoostLBuf[i] += (tmpL[i] - workAL[i]) * v
+                        subBoostRBuf[i] += (tmpR[i] - workAR[i]) * v
+                    }
+                } else if (sub32Bell.isNearlySilent()) {
+                    sub32Bell.reset()
+                }
+                if (need42) {
+                    System.arraycopy(workAL, pos, tmpL, pos, step)
+                    System.arraycopy(workAR, pos, tmpR, pos, step)
+                    sub42Bell.processBellBlockRamped(tmpL, tmpR, pos, step)
+                    var v = volStart
+                    for (i in pos until end) {
+                        v += volStepD
+                        subBoostLBuf[i] += (tmpL[i] - workAL[i]) * v
+                        subBoostRBuf[i] += (tmpR[i] - workAR[i]) * v
+                    }
+                } else if (sub42Bell.isNearlySilent()) {
+                    sub42Bell.reset()
+                }
+                if (need52) {
+                    System.arraycopy(workAL, pos, tmpL, pos, step)
+                    System.arraycopy(workAR, pos, tmpR, pos, step)
+                    sub52Bell.processBellBlockRamped(tmpL, tmpR, pos, step)
+                    var v = volStart
+                    for (i in pos until end) {
+                        v += volStepD
+                        subBoostLBuf[i] += (tmpL[i] - workAL[i]) * v
+                        subBoostRBuf[i] += (tmpR[i] - workAR[i]) * v
+                    }
+                } else if (sub52Bell.isNearlySilent()) {
+                    sub52Bell.reset()
                 }
                 if (subRampRemaining > 0) {
-                    smoothSubVolLin = volLin
+                    smoothSubVolLin = volEnd.toFloat()
                 }
             } else {
                 if (subBoostWasActive &&
@@ -1195,31 +1239,69 @@ class PlayFiDspProcessor(
                 if (subActiveBoost) {
                     subBoostWasActive = true
                     subBoostInBus = true
-                    System.arraycopy(workAL, pos, subBoostLBuf, pos, step)
-                    System.arraycopy(workAR, pos, subBoostRBuf, pos, step)
-                    sub32Bell.processBellBlockRamped(subBoostLBuf, subBoostRBuf, pos, step)
-                    sub42Bell.processBellBlockRamped(subBoostLBuf, subBoostRBuf, pos, step)
-                    sub52Bell.processBellBlockRamped(subBoostLBuf, subBoostRBuf, pos, step)
+                    val tmpL = dspWorkCL
+                    val tmpR = dspWorkCR
+                    val need32 = appliedSub32Db > 0.01f || sub32Bell.isRamping()
+                    val need42 = appliedSub42Db > 0.01f || sub42Bell.isRamping()
+                    val need52 = appliedSub52Db > 0.01f || sub52Bell.isRamping()
                     var volLin = smoothSubVolLin
                     val dVol = subVolLinDelta
+                    val volStart = smoothSubVolLin.toDouble()
+                    val volStepD = if (rampActive) dVol.toDouble() else 0.0
                     for (i in pos until end) {
                         if (rampActive) volLin += dVol
+                        val vMinus1 = volLin.toDouble() - 1.0
+                        subBoostLBuf[i] = workAL[i] * vMinus1
+                        subBoostRBuf[i] = workAR[i] * vMinus1
+                    }
+                    if (need32) {
+                        System.arraycopy(workAL, pos, tmpL, pos, step)
+                        System.arraycopy(workAR, pos, tmpR, pos, step)
+                        sub32Bell.processBellBlockRamped(tmpL, tmpR, pos, step)
+                        var v = volStart
+                        for (i in pos until end) {
+                            v += volStepD
+                            subBoostLBuf[i] += (tmpL[i] - workAL[i]) * v
+                            subBoostRBuf[i] += (tmpR[i] - workAR[i]) * v
+                        }
+                    } else if (sub32Bell.isNearlySilent()) {
+                        sub32Bell.reset()
+                    }
+                    if (need42) {
+                        System.arraycopy(workAL, pos, tmpL, pos, step)
+                        System.arraycopy(workAR, pos, tmpR, pos, step)
+                        sub42Bell.processBellBlockRamped(tmpL, tmpR, pos, step)
+                        var v = volStart
+                        for (i in pos until end) {
+                            v += volStepD
+                            subBoostLBuf[i] += (tmpL[i] - workAL[i]) * v
+                            subBoostRBuf[i] += (tmpR[i] - workAR[i]) * v
+                        }
+                    } else if (sub42Bell.isNearlySilent()) {
+                        sub42Bell.reset()
+                    }
+                    if (need52) {
+                        System.arraycopy(workAL, pos, tmpL, pos, step)
+                        System.arraycopy(workAR, pos, tmpR, pos, step)
+                        sub52Bell.processBellBlockRamped(tmpL, tmpR, pos, step)
+                        var v = volStart
+                        for (i in pos until end) {
+                            v += volStepD
+                            subBoostLBuf[i] += (tmpL[i] - workAL[i]) * v
+                            subBoostRBuf[i] += (tmpR[i] - workAR[i]) * v
+                        }
+                    } else if (sub52Bell.isNearlySilent()) {
+                        sub52Bell.reset()
+                    }
+                    for (i in pos until end) {
                         val sm = subMixScratch[i]
-                        if (sm > 0.0005f) {
-                            val v = volLin.toDouble()
-                            val deltaL = subBoostLBuf[i] * v - workAL[i]
-                            val deltaR = subBoostRBuf[i] * v - workAR[i]
-                            if (sm > 0.9995f) {
-                                subBoostLBuf[i] = deltaL
-                                subBoostRBuf[i] = deltaR
-                            } else {
-                                val sMix = sm.toDouble()
-                                subBoostLBuf[i] = deltaL * sMix
-                                subBoostRBuf[i] = deltaR * sMix
-                            }
-                        } else {
+                        if (sm <= 0.0005f) {
                             subBoostLBuf[i] = 0.0
                             subBoostRBuf[i] = 0.0
+                        } else if (sm <= 0.9995f) {
+                            val sMix = sm.toDouble()
+                            subBoostLBuf[i] *= sMix
+                            subBoostRBuf[i] *= sMix
                         }
                     }
                     if (rampActive) {
@@ -2040,15 +2122,46 @@ class PlayFiDspProcessor(
                 subBoostInBus = true
                 val subBoostLBuf = dspSubBoostL
                 val subBoostRBuf = dspSubBoostR
-                System.arraycopy(workAL, 0, subBoostLBuf, 0, frameCount)
-                System.arraycopy(workAR, 0, subBoostRBuf, 0, frameCount)
-                sub32Bell.processBellBlock(subBoostLBuf, subBoostRBuf, frameCount)
-                sub42Bell.processBellBlock(subBoostLBuf, subBoostRBuf, frameCount)
-                sub52Bell.processBellBlock(subBoostLBuf, subBoostRBuf, frameCount)
+                val tmpL = dspWorkCL
+                val tmpR = dspWorkCR
                 val volLin = smoothSubVolLin.toDouble()
+                val vMinus1 = volLin - 1.0
                 for (i in 0 until frameCount) {
-                    subBoostLBuf[i] = subBoostLBuf[i] * volLin - workAL[i]
-                    subBoostRBuf[i] = subBoostRBuf[i] * volLin - workAR[i]
+                    subBoostLBuf[i] = workAL[i] * vMinus1
+                    subBoostRBuf[i] = workAR[i] * vMinus1
+                }
+                if (appliedSub32Db > 0.01f) {
+                    System.arraycopy(workAL, 0, tmpL, 0, frameCount)
+                    System.arraycopy(workAR, 0, tmpR, 0, frameCount)
+                    sub32Bell.processBellBlock(tmpL, tmpR, frameCount)
+                    for (i in 0 until frameCount) {
+                        subBoostLBuf[i] += (tmpL[i] - workAL[i]) * volLin
+                        subBoostRBuf[i] += (tmpR[i] - workAR[i]) * volLin
+                    }
+                } else if (sub32Bell.isNearlySilent()) {
+                    sub32Bell.reset()
+                }
+                if (appliedSub42Db > 0.01f) {
+                    System.arraycopy(workAL, 0, tmpL, 0, frameCount)
+                    System.arraycopy(workAR, 0, tmpR, 0, frameCount)
+                    sub42Bell.processBellBlock(tmpL, tmpR, frameCount)
+                    for (i in 0 until frameCount) {
+                        subBoostLBuf[i] += (tmpL[i] - workAL[i]) * volLin
+                        subBoostRBuf[i] += (tmpR[i] - workAR[i]) * volLin
+                    }
+                } else if (sub42Bell.isNearlySilent()) {
+                    sub42Bell.reset()
+                }
+                if (appliedSub52Db > 0.01f) {
+                    System.arraycopy(workAL, 0, tmpL, 0, frameCount)
+                    System.arraycopy(workAR, 0, tmpR, 0, frameCount)
+                    sub52Bell.processBellBlock(tmpL, tmpR, frameCount)
+                    for (i in 0 until frameCount) {
+                        subBoostLBuf[i] += (tmpL[i] - workAL[i]) * volLin
+                        subBoostRBuf[i] += (tmpR[i] - workAR[i]) * volLin
+                    }
+                } else if (sub52Bell.isNearlySilent()) {
+                    sub52Bell.reset()
                 }
             } else if (subBoostWasActive) {
                 sub32Bell.reset()
@@ -2447,7 +2560,7 @@ class PlayFiDspProcessor(
         private const val LOW_SPLIT_HZ = 115.0
         private const val EQ_HEADROOM_CEILING = 0.96f // Full headroom for dry + EQ without master limiter pumping
         private const val EQ_HIGH_BOOST_CEILING = 0.975f // High-band boost ceiling below master limiter
-        private const val SUB_SAFE_CEILING = 0.92f // Clean cushion for Reverb wet tails below 0.98 master limiter
+        private const val SUB_SAFE_CEILING = 0.94f // Clean cushion for Reverb wet tails below 0.98 master limiter
         private const val TREBLE_SHELF_HZ = 5500.0
         private const val MASTER_LIMIT_CEILING = 0.98f
     }

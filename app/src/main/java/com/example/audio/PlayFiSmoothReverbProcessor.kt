@@ -54,6 +54,12 @@ class PlayFiSmoothReverbProcessor(
     private val bpOmega: Float = (CLEAN_REVERB_TWO_PI * CLEAN_REVERB_BANDPASS_HZ) / fs
     private val bpSinW: Float = sin(bpOmega)
     private val bpCosW: Float = cos(bpOmega)
+    private val wetEnvHoldSamples: Int = (sr * 0.045).toInt().coerceAtLeast(1)
+    private val wetEnvAttackCoef: Float = (1.0 - exp(-1.0 / (0.0012 * sr))).toFloat()
+    private val wetEnvReleaseCoef: Float = (1.0 - exp(-1.0 / (0.220 * sr))).toFloat()
+    private val sendEnvHoldSamples: Int = (sr * 0.040).toInt().coerceAtLeast(1)
+    private val sendEnvAttackCoef: Float = (1.0 - exp(-1.0 / (0.0012 * sr))).toFloat()
+    private val sendEnvReleaseCoef: Float = (1.0 - exp(-1.0 / (0.200 * sr))).toFloat()
     // 4th-order Butterworth high-pass strictly on reverb send (160 Hz, -24 dB/oct):
     // gives ~-46.5 dB rejection at 42 Hz and ~-39.1 dB at 52 Hz while keeping >=250 Hz at 0.0 dB.
     private val sendHpB01: Float
@@ -189,6 +195,10 @@ class PlayFiSmoothReverbProcessor(
     private var sendHp1Z2: Float = 0.0f
     private var sendHp2Z1: Float = 0.0f
     private var sendHp2Z2: Float = 0.0f
+    private var sendEnvGain: Float = 1.0f
+    private var sendEnvHold: Int = 0
+    private var wetEnvGain: Float = 1.0f
+    private var wetEnvHold: Int = 0
 
     private var b0: Float = 0.0f
     private var a1: Float = 0.0f
@@ -586,6 +596,10 @@ class PlayFiSmoothReverbProcessor(
         sendHp1Z2 = 0.0f
         sendHp2Z1 = 0.0f
         sendHp2Z2 = 0.0f
+        sendEnvGain = 1.0f
+        sendEnvHold = 0
+        wetEnvGain = 1.0f
+        wetEnvHold = 0
     }
 
     private fun syncParameters() {
@@ -800,7 +814,23 @@ class PlayFiSmoothReverbProcessor(
                 val hp2 = sanitizeFlush(hpB02 * hp1 + hp2Z1)
                 hp2Z1 = sanitizeFlush(hpB12 * hp1 - hpA12 * hp2 + hp2Z2)
                 hp2Z2 = sanitizeFlush(hpB22 * hp1 - hpA22 * hp2)
-                val boundedSend = softLimitSend(hp2)
+                val sendPeak = abs(hp2)
+                val reqSendGain = if (sendPeak > CLEAN_REVERB_SEND_KNEE && sendPeak.isFinite()) {
+                    val excess = sendPeak - CLEAN_REVERB_SEND_KNEE
+                    (CLEAN_REVERB_SEND_KNEE + CLEAN_REVERB_SEND_SPAN * (excess / (CLEAN_REVERB_SEND_SPAN + excess))) / sendPeak
+                } else {
+                    1.0f
+                }
+                if (reqSendGain < sendEnvGain) {
+                    sendEnvGain += (reqSendGain - sendEnvGain) * sendEnvAttackCoef
+                    sendEnvHold = sendEnvHoldSamples
+                } else if (sendEnvHold > 0) {
+                    sendEnvHold--
+                } else {
+                    sendEnvGain += (reqSendGain - sendEnvGain) * sendEnvReleaseCoef
+                    if (sendEnvGain > 0.9999f) sendEnvGain = 1.0f
+                }
+                val boundedSend = softLimitSend(hp2 * sendEnvGain)
                 val x = boundedSend * CLEAN_REVERB_INPUT_SCALE
 
                 var l = 0.0f
@@ -861,8 +891,24 @@ class PlayFiSmoothReverbProcessor(
                 val midScale = CLEAN_REVERB_MIN_MID + CLEAN_REVERB_MID_SPAN * curSpread
                 val shapedL = (wetMid * midScale + wetSide * sideScale) * wetGain
                 val shapedR = (wetMid * midScale - wetSide * sideScale) * wetGain
-                val wetL = softLimitWet(shapedL)
-                val wetR = softLimitWet(shapedR)
+                val wetPeak = max(abs(shapedL), abs(shapedR))
+                val reqWetGain = if (wetPeak > CLEAN_REVERB_WET_KNEE && wetPeak.isFinite()) {
+                    val excess = wetPeak - CLEAN_REVERB_WET_KNEE
+                    (CLEAN_REVERB_WET_KNEE + CLEAN_REVERB_WET_SPAN * (excess / (CLEAN_REVERB_WET_SPAN + excess))) / wetPeak
+                } else {
+                    1.0f
+                }
+                if (reqWetGain < wetEnvGain) {
+                    wetEnvGain += (reqWetGain - wetEnvGain) * wetEnvAttackCoef
+                    wetEnvHold = wetEnvHoldSamples
+                } else if (wetEnvHold > 0) {
+                    wetEnvHold--
+                } else {
+                    wetEnvGain += (reqWetGain - wetEnvGain) * wetEnvReleaseCoef
+                    if (wetEnvGain > 0.9999f) wetEnvGain = 1.0f
+                }
+                val wetL = softLimitWet(shapedL * wetEnvGain)
+                val wetR = softLimitWet(shapedR * wetEnvGain)
 
                 if (channels == 2) {
                     val outL = inL + wetL
@@ -1002,6 +1048,10 @@ class PlayFiSmoothReverbProcessor(
         private const val CLEAN_REVERB_Q_SUBBLOCK = 32
         private const val CLEAN_REVERB_WET_KNEE = 0.48f
         private const val CLEAN_REVERB_WET_SPAN = 0.36f
+        private const val CLEAN_REVERB_WET_SAFETY_KNEE = 0.84f
+        private const val CLEAN_REVERB_WET_SAFETY_SPAN = 0.14f
+        private const val CLEAN_REVERB_SEND_SAFETY_KNEE = 2.0f
+        private const val CLEAN_REVERB_SEND_SAFETY_SPAN = 0.8f
         private const val CLEAN_REVERB_MIN_SIDE = 0.25f
         private const val CLEAN_REVERB_SIDE_SPAN = 0.67f
         private const val CLEAN_REVERB_MIN_MID = 1.00f
@@ -1029,22 +1079,23 @@ class PlayFiSmoothReverbProcessor(
             if (!v.isFinite()) return 0.0f
             return if (v < 0.0f) -CLEAN_REVERB_STATE_LIMIT else CLEAN_REVERB_STATE_LIMIT
         }
-        // C1-smooth wet-only ceiling: strictly linear for |v| <= 0.48, asymptotically bounded to 0.84.
+        // Emergency C1-smooth wet safety guardrail: completely linear across normal operating range (<= 0.84),
+        // preventing unexpected 1-sample transients from exceeding ±0.98 without introducing harmonic buzz.
         private fun softLimitWet(v: Float): Float {
-            if (v >= -CLEAN_REVERB_WET_KNEE && v <= CLEAN_REVERB_WET_KNEE) return v
+            if (v >= -CLEAN_REVERB_WET_SAFETY_KNEE && v <= CLEAN_REVERB_WET_SAFETY_KNEE) return v
             if (!v.isFinite()) return 0.0f
             val a = abs(v)
-            val excess = a - CLEAN_REVERB_WET_KNEE
-            val shaped = CLEAN_REVERB_WET_KNEE + CLEAN_REVERB_WET_SPAN * (excess / (CLEAN_REVERB_WET_SPAN + excess))
+            val excess = a - CLEAN_REVERB_WET_SAFETY_KNEE
+            val shaped = CLEAN_REVERB_WET_SAFETY_KNEE + CLEAN_REVERB_WET_SAFETY_SPAN * (excess / (CLEAN_REVERB_WET_SAFETY_SPAN + excess))
             return if (v < 0.0f) -shaped else shaped
         }
-        // C1-smooth send ceiling: strictly linear for |v| <= 1.2, asymptotically bounded to 2.0.
+        // Emergency C1-smooth send safety guardrail: strictly linear for |v| <= 2.0, asymptotically bounded to 2.8.
         private fun softLimitSend(v: Float): Float {
-            if (v >= -CLEAN_REVERB_SEND_KNEE && v <= CLEAN_REVERB_SEND_KNEE) return v
+            if (v >= -CLEAN_REVERB_SEND_SAFETY_KNEE && v <= CLEAN_REVERB_SEND_SAFETY_KNEE) return v
             if (!v.isFinite()) return 0.0f
             val a = abs(v)
-            val excess = a - CLEAN_REVERB_SEND_KNEE
-            val shaped = CLEAN_REVERB_SEND_KNEE + CLEAN_REVERB_SEND_SPAN * (excess / (CLEAN_REVERB_SEND_SPAN + excess))
+            val excess = a - CLEAN_REVERB_SEND_SAFETY_KNEE
+            val shaped = CLEAN_REVERB_SEND_SAFETY_KNEE + CLEAN_REVERB_SEND_SAFETY_SPAN * (excess / (CLEAN_REVERB_SEND_SAFETY_SPAN + excess))
             return if (v < 0.0f) -shaped else shaped
         }
         // C1-smooth internal comb feedback guard: linear for |v| <= 6.0, asymptotically bounded below ±11.5.
