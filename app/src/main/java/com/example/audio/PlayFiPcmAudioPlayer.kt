@@ -1832,7 +1832,7 @@ class PlayFiPcmAudioPlayer(
                 if (ringEmpty && isEosForGen) {
                     val activeTrack = track
                     if (!trackStartedFlag && !released && !paused && !awaitingSyncedStart && activeTrack != null &&
-                        (prefillBytes > 0 || framesWrittenSinceFlush > 0L)
+                        (prefillBytes > 0 || framesWrittenSinceFlush > 0L || videoSyncMode)
                     ) {
                         val startedOk = synchronized(lock) {
                             if (paused || released || awaitingSyncedStart || outputExecSeq != requestedSeekSeq) false else {
@@ -1870,7 +1870,7 @@ class PlayFiPcmAudioPlayer(
                             while (!released && outputExecSeq == requestedSeekSeq && ring.isEndOfStream(curGen)) {
                                 if ((pendingTrackResume && !paused) ||
                                     (!trackStartedFlag && !paused && !awaitingSyncedStart &&
-                                        activeTrack != null && (prefillBytes > 0 || framesWrittenSinceFlush > 0L))
+                                        activeTrack != null && (prefillBytes > 0 || framesWrittenSinceFlush > 0L || videoSyncMode))
                                 ) {
                                     break
                                 }
@@ -2414,7 +2414,6 @@ class PlayFiPcmAudioPlayer(
                         if (prefillBytes >= prefillThreshold) {
                             if (awaitingSyncedStart) {
                                 notifySeekPrefillReadyIfNeeded()
-                                if (paused) break
                             } else if (!paused) {
                                 val canStart = synchronized(lock) {
                                     !paused && !released && !awaitingSyncedStart && track === curTrack

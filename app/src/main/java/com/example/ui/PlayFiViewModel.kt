@@ -58,6 +58,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 class PlayFiViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -1247,6 +1248,26 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun isEffectivelyFlatConfig(cfg: AudioFxConfig): Boolean =
+        cfg.masterEnabled &&
+            cfg.equalizer.enabled &&
+            abs(cfg.equalizer.gainDb) <= 0.01f &&
+            cfg.equalizer.bandsDb.all { abs(it) <= 0.01f } &&
+            !cfg.reverb.enabled &&
+            abs(cfg.reverb.volumePercent) <= 0.01f &&
+            !cfg.sub.enabled &&
+            abs(cfg.sub.volumeDb) <= 0.01f &&
+            abs(cfg.sub.gain32HzDb) <= 0.01f &&
+            abs(cfg.sub.gain42HzDb) <= 0.01f &&
+            abs(cfg.sub.gain52HzDb) <= 0.01f &&
+            !cfg.sub.monoSubEnabled &&
+            !cfg.treble.enabled &&
+            abs(cfg.treble.gainDb) <= 0.01f &&
+            cfg.channel.enabled &&
+            cfg.channel.mode == ChannelMode.STEREO &&
+            cfg.adjust.enabled &&
+            cfg.adjust.position == AdjustPosition.CENTER
+
     fun saveAudioFxPreset(
         rawName: String,
         destinations: Set<AudioFxDestination>,
@@ -1266,7 +1287,17 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
 
         var updatedPresets = currentState.customPresets
         var configToSave = currentState.displayedAudioFxConfig
-        if (name.isNotEmpty()) {
+        var displayNameForMessage = name
+        if (name.equals(BuiltInPresets.FLAT_NAME, ignoreCase = true)) {
+            if (!isEffectivelyFlatConfig(configToSave) && configToSave.selectedPresetId != BuiltInPresets.FLAT_ID) {
+                _uiState.update {
+                    it.copy(statusMessage = "Preset \"$name\" already exists")
+                }
+                return
+            }
+            configToSave = BuiltInPresets.defaultConfigFor(effectiveDest)
+            displayNameForMessage = BuiltInPresets.FLAT_NAME
+        } else if (name.isNotEmpty()) {
             val curCfg = currentState.displayedAudioFxConfig
             val eq = curCfg.equalizer
             val existingByName = updatedPresets.firstOrNull { it.name.equals(name, ignoreCase = true) }
@@ -1311,6 +1342,8 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
             }
             audioFxRepository.saveCustomPresets(updatedPresets)
             configToSave = configToSave.copy(selectedPresetId = id)
+        } else if (isEffectivelyFlatConfig(configToSave)) {
+            configToSave = BuiltInPresets.defaultConfigFor(effectiveDest)
         }
 
         val configByDest = AudioFxDestination.entries.associateWith { configToSave }
@@ -1321,9 +1354,9 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         PlayFiPlaybackController.applyAudioFxConfig(currentState.activeAudioFxDestination, configToSave)
 
         val message = when {
-            saveAsDefault && name.isNotEmpty() -> "Saved \"$name\" as default"
+            saveAsDefault && displayNameForMessage.isNotEmpty() -> "Saved \"$displayNameForMessage\" as default"
             saveAsDefault -> "Saved AudioFX as default"
-            name.isNotEmpty() -> "Saved \"$name\" for all playback"
+            displayNameForMessage.isNotEmpty() -> "Saved \"$displayNameForMessage\" for all playback"
             else -> "Saved AudioFX for all playback"
         }
 
@@ -1364,6 +1397,30 @@ class PlayFiViewModel(application: Application) : AndroidViewModel(application) 
         if (name.isEmpty()) return
         flushPendingAudioFxSave()
         val curCfg = _uiState.value.displayedAudioFxConfig
+        if (name.equals(BuiltInPresets.FLAT_NAME, ignoreCase = true)) {
+            if (!isEffectivelyFlatConfig(curCfg) && curCfg.selectedPresetId != BuiltInPresets.FLAT_ID) {
+                _uiState.update {
+                    it.copy(statusMessage = "Preset \"$name\" already exists")
+                }
+                return
+            }
+            _uiState.update { state ->
+                val dest = state.activeAudioFxDestination
+                val flatConfig = BuiltInPresets.defaultConfigFor(dest)
+                val unifiedMap = AudioFxDestination.entries.associateWith { flatConfig }
+                unifiedMap.forEach { (d, cfg) ->
+                    commitConfigForDestination(d, cfg, saveAsDefault = false)
+                    PlayFiPlaybackController.updateDestinationConfig(d, cfg)
+                }
+                applyEffectiveConfigToController(state, dest, flatConfig)
+                state.copy(
+                    destinationConfigs = unifiedMap,
+                    isAudioFxSaveDialogVisible = false,
+                    statusMessage = "Saved \"${BuiltInPresets.FLAT_NAME}\" for all playback",
+                )
+            }
+            return
+        }
         val eq = curCfg.equalizer
         _uiState.update { state ->
             val existingByName = state.customPresets.firstOrNull { it.name.equals(name, ignoreCase = true) }

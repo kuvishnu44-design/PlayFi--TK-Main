@@ -221,6 +221,10 @@ class PlayFiVideoGlTextureView(
     }
 
     private fun stopGlAndFallback() {
+        val surfaceToNotify = renderer.detachFromWindowBegin()
+        if (surfaceToNotify != null) {
+            renderer.notifySurfaceDestroyed(surfaceToNotify)
+        }
         val thread = renderThread
         renderThread = null
         if (thread != null) {

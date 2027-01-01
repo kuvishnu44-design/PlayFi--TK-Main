@@ -825,7 +825,7 @@ class PlayFiSmoothReverbProcessor(
                     sendEnvGain += (reqSendGain - sendEnvGain) * sendEnvAttackCoef
                     sendEnvHold = sendEnvHoldSamples
                 } else if (sendEnvHold > 0) {
-                    sendEnvHold--
+                    sendEnvHold = sendEnvHold - 1
                 } else {
                     sendEnvGain += (reqSendGain - sendEnvGain) * sendEnvReleaseCoef
                     if (sendEnvGain > 0.9999f) sendEnvGain = 1.0f
@@ -902,7 +902,7 @@ class PlayFiSmoothReverbProcessor(
                     wetEnvGain += (reqWetGain - wetEnvGain) * wetEnvAttackCoef
                     wetEnvHold = wetEnvHoldSamples
                 } else if (wetEnvHold > 0) {
-                    wetEnvHold--
+                    wetEnvHold = wetEnvHold - 1
                 } else {
                     wetEnvGain += (reqWetGain - wetEnvGain) * wetEnvReleaseCoef
                     if (wetEnvGain > 0.9999f) wetEnvGain = 1.0f

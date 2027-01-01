@@ -265,6 +265,13 @@ private class SharedVideoPlaybackRuntime(
     var lastSubtitleTextCached: String? = null
 
     var lastScrubPreviewSeekWallMs: Long = 0L
+
+    @Volatile
+    var pendingPreviewSeekMs: Long = -1L
+
+    @Volatile
+    var lastPreviewSeekAtMs: Long = 0L
+
     val seekCoordinator = PlayFiSeekCoordinator()
     val videoSessionFx = PlayFiSessionAudioFx()
 
@@ -278,6 +285,17 @@ private class SharedVideoPlaybackRuntime(
     var videoWidthPx by mutableIntStateOf(0)
     var videoHeightPx by mutableIntStateOf(0)
 }
+
+internal fun shouldIgnoreStalePreviewSeekComplete(
+    previewMs: Long,
+    previewAgeMs: Long,
+    targetMs: Long,
+    actualMs: Long,
+): Boolean =
+    previewMs >= 0L &&
+        previewAgeMs in 0L..1_000L &&
+        abs(previewMs - targetMs) > 2_000L &&
+        abs(actualMs - previewMs) * 2L < abs(actualMs - targetMs)
 
 /**
  * Computes a valid Android Picture-in-Picture aspect ratio clamped to [1:2.39, 2.39:1].
@@ -797,6 +815,8 @@ private fun SharedRealVideoEngine(
         captureLiveVideoPosition(old, oldVideoId, persist = true)
         runtime.seekCoordinator.reset()
         runtime.inFlightVideoSeekGen = 0L
+        runtime.pendingPreviewSeekMs = -1L
+        runtime.lastPreviewSeekAtMs = 0L
         runtime.isPlayerPrepared = false
         runtime.observedPrepared = false
         stageState.isPrepared = false
@@ -846,6 +866,25 @@ private fun SharedRealVideoEngine(
                 Lifecycle.Event.ON_RESUME -> {
                     runtime.textureViewRef?.onResume()
                     runtime.textureViewRef?.requestRender()
+                    val mp = runtime.mediaPlayer
+                    val ctrlSnap = PlayFiPlaybackController.state.value
+                    if (mp != null &&
+                        runtime.isPlayerPrepared &&
+                        latestIsPlaying &&
+                        !stageState.isUserSeeking &&
+                        !runtime.seekCoordinator.isSeeking &&
+                        ctrlSnap.seekRequestSeq == runtime.handledSeekSeq
+                    ) {
+                        if (!runtime.usingFallbackSessionFx) {
+                            runtime.videoAudioPlayer?.resume()
+                        }
+                        runCatching {
+                            if (!mp.isPlaying) {
+                                applyMediaPlayerPlaybackSpeed(mp, latestPlaybackSpeed, shouldBePlaying = true)
+                                if (!mp.isPlaying) mp.start()
+                            }
+                        }
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
@@ -861,7 +900,8 @@ private fun SharedRealVideoEngine(
                 Lifecycle.Event.ON_STOP -> {
                     val inSystemPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                         hostActivity?.isInPictureInPictureMode == true
-                    val keepAliveForPip = latestIsInPip || inSystemPip
+                    val changingConfigs = hostActivity?.isChangingConfigurations == true
+                    val keepAliveForPip = latestIsInPip || inSystemPip || changingConfigs
                     if (!latestIsAudioFxOpen && !keepAliveForPip) {
                         captureLiveVideoPosition(runtime.mediaPlayer, runtime.mediaPlayerVideoId, persist = true)
                         runtime.videoAudioPlayer?.pause()
@@ -991,9 +1031,13 @@ private fun SharedRealVideoEngine(
             }
             runtime.externalAudioSink?.let { PlayFiPlaybackController.unregisterExternalVideoAudioSink(it) }
             runtime.externalAudioSink = sink
-            if (PlayFiPlaybackController.activeOutputRoute.value == AudioOutputRoute.UNKNOWN) {
-                pcmVideoAudio.setHeadphonesConnected(PlayFiPlaybackController.headphonesConnected.value)
+            val activeRoute = PlayFiPlaybackController.activeOutputRoute.value
+            val initialHeadphones = if (activeRoute != AudioOutputRoute.UNKNOWN) {
+                activeRoute == AudioOutputRoute.WIRED_OR_USB
+            } else {
+                PlayFiPlaybackController.headphonesConnected.value
             }
+            pcmVideoAudio.setHeadphonesConnected(initialHeadphones)
             PlayFiPlaybackController.registerExternalVideoAudioSink(sink)
             pcmVideoAudio.start()
 
@@ -1034,10 +1078,26 @@ private fun SharedRealVideoEngine(
                 }
                 mp.setOnSeekCompleteListener { player ->
                     if (runtime.mediaPlayer !== player) return@setOnSeekCompleteListener
-                    if (stageState.isUserSeeking) return@setOnSeekCompleteListener
+                    if (stageState.isUserSeeking) {
+                        runtime.pendingPreviewSeekMs = -1L
+                        return@setOnSeekCompleteListener
+                    }
                     val actualMs = runCatching { player.currentPosition.toLong() }
                         .getOrDefault(runtime.seekCoordinator.targetPositionMs)
                         .coerceAtLeast(0L)
+                    if (runtime.seekCoordinator.isSeeking) {
+                        val previewMs = runtime.pendingPreviewSeekMs
+                        runtime.pendingPreviewSeekMs = -1L
+                        if (shouldIgnoreStalePreviewSeekComplete(
+                                previewMs = previewMs,
+                                previewAgeMs = SystemClock.elapsedRealtime() - runtime.lastPreviewSeekAtMs,
+                                targetMs = runtime.seekCoordinator.targetPositionMs,
+                                actualMs = actualMs,
+                            )
+                        ) {
+                            return@setOnSeekCompleteListener
+                        }
+                    }
                     val decision = runtime.seekCoordinator.onVideoSeekComplete(
                         gen = runtime.inFlightVideoSeekGen,
                         actualVideoMs = actualMs,
@@ -1378,6 +1438,9 @@ private fun SharedRealVideoEngine(
         val audioPlayer = runtime.videoAudioPlayer
         runCatching {
             if (isPlaying && !stageState.isUserSeeking) {
+                if (PlayFiPlaybackController.state.value.seekRequestSeq != runtime.handledSeekSeq) {
+                    return@LaunchedEffect
+                }
                 if (runtime.seekCoordinator.isSeeking && (SystemClock.elapsedRealtime() - runtime.seekStartedAtElapsedMs) < 1_200L) {
                     return@LaunchedEffect
                 }
@@ -1440,7 +1503,10 @@ private fun SharedRealVideoEngine(
                 }
                 if (!stageState.isUserSeeking || runtime.mediaPlayer !== mp) return@collect
                 val previewMs = (sec.coerceAtLeast(0).toLong() * 1000L).coerceIn(0L, latestDurationMs)
-                runtime.lastScrubPreviewSeekWallMs = SystemClock.elapsedRealtime()
+                val previewWallMs = SystemClock.elapsedRealtime()
+                runtime.lastScrubPreviewSeekWallMs = previewWallMs
+                runtime.pendingPreviewSeekMs = previewMs
+                runtime.lastPreviewSeekAtMs = previewWallMs
                 runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         mp.seekTo(previewMs, MediaPlayer.SEEK_PREVIOUS_SYNC)
