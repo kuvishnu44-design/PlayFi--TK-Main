@@ -3,6 +3,7 @@ package com.example.model
 import android.content.Context
 import android.media.MediaPlayer
 import android.net.Uri
+import androidx.media3.common.PlaybackException
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -286,6 +287,111 @@ object VideoPlaybackErrorClassifier {
             extra == MEDIA_ERROR_SYSTEM ||
             what == MediaPlayer.MEDIA_ERROR_UNKNOWN ||
             what == MediaPlayer.MEDIA_ERROR_IO
+    }
+
+    fun fromExoPlaybackException(
+        error: PlaybackException,
+        uriString: String? = null,
+        probe: VideoErrorProbeResult? = null,
+    ): VideoPlaybackError {
+        val isNetwork = isNetworkUri(uriString)
+        val unsupportedFormatLabel = resolveUnsupportedContainerLabel(
+            uriString = uriString,
+            displayName = probe?.displayName,
+            mimeType = probe?.mimeType,
+        )
+
+        if (probe?.isPermissionDenied == true) {
+            return permissionDeniedError()
+        }
+        if (probe?.isFileMissing == true) {
+            return unavailableFileError(isNetwork = isNetwork)
+        }
+        if (probe?.isEmptyFile == true) {
+            return emptyFileError()
+        }
+
+        val hint = buildString {
+            error.message?.let { append(it.lowercase(Locale.US)).append(' ') }
+            var c: Throwable? = error.cause
+            var depth = 0
+            while (c != null && depth < 4) {
+                c.message?.let { append(it.lowercase(Locale.US)).append(' ') }
+                c = c.cause
+                depth++
+            }
+        }
+
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> permissionDeniedError()
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> unavailableFileError(isNetwork = isNetwork)
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,
+            -> networkError()
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_TIMEOUT,
+            -> timedOutError(isNetwork = isNetwork)
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+            -> {
+                when {
+                    hint.contains("permission") || hint.contains("eacces") || hint.contains("eperm") -> permissionDeniedError()
+                    hint.contains("no such file") || hint.contains("enoent") || hint.contains("not found") -> unavailableFileError(isNetwork = isNetwork)
+                    isNetwork -> networkError()
+                    else -> unreadableFileError()
+                }
+            }
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            -> corruptedFileError()
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+            -> {
+                if (unsupportedFormatLabel != null) {
+                    unsupportedFormatError(unsupportedFormatLabel)
+                } else {
+                    unsupportedFormatError(null)
+                }
+            }
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            -> {
+                if (unsupportedFormatLabel != null) {
+                    unsupportedFormatError(unsupportedFormatLabel)
+                } else {
+                    unsupportedCodecError()
+                }
+            }
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
+            -> decoderFailureError()
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED,
+            -> decoderFailureError()
+            else -> {
+                error.cause?.let { cause ->
+                    return fromThrowable(cause, uriString = uriString, probe = probe)
+                }
+                if (unsupportedFormatLabel != null) {
+                    unsupportedFormatError(unsupportedFormatLabel)
+                } else {
+                    unknownError()
+                }
+            }
+        }
+    }
+
+    fun shouldProbeExoException(error: PlaybackException): Boolean {
+        return error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_UNSPECIFIED
     }
 
     fun shouldProbeThrowable(throwable: Throwable): Boolean {

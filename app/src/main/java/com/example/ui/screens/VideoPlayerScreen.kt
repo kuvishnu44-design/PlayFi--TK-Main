@@ -6,7 +6,6 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
@@ -118,8 +117,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import com.example.audio.PlayFiPcmAudioPlayer
-import com.example.audio.PlayFiVideoAudioSync
 import com.example.ui.components.SharedVideoPlaybackEngine
 import com.example.ui.components.VideoStageDisplayMode
 import com.example.ui.components.VideoStageUiState
