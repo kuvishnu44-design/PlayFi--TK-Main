@@ -358,6 +358,7 @@ class PlayFiPcmAudioPlayer(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Object()
+    private val trackTeardownLock = Any()
 
     @Volatile
     private var currentConfig: AudioFxConfig = initialConfig
@@ -1138,18 +1139,26 @@ class PlayFiPcmAudioPlayer(
             // Never stall the UI/RenderThread on AudioFlinger Binder IPC (setVolume/pause/flush)
             if (track != null) {
                 teardownExecutor.execute {
-                    runCatching {
+                    synchronized(trackTeardownLock) {
+                        runCatching {
+                            if (track.state == AudioTrack.STATE_INITIALIZED) {
+                                track.setVolume(0f)
+                                track.pause()
+                                track.flush()
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            synchronized(trackTeardownLock) {
+                runCatching {
+                    if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
                         track.setVolume(0f)
                         track.pause()
                         track.flush()
                     }
                 }
-            }
-        } else {
-            runCatching {
-                track?.setVolume(0f)
-                track?.pause()
-                track?.flush()
             }
             if (toJoin != null && toJoin !== Thread.currentThread()) {
                 try {
@@ -1165,7 +1174,11 @@ class PlayFiPcmAudioPlayer(
         val pos = positionMs.coerceAtLeast(0L)
         mainHandler.post {
             if (!released && !paused) {
-                onPlaybackStarted(pos)
+                try {
+                    onPlaybackStarted(pos)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "onPlaybackStarted callback failed", t)
+                }
             }
         }
     }
@@ -1369,7 +1382,7 @@ class PlayFiPcmAudioPlayer(
                 lastAppliedDspConfig = initCfg
                 val previousDsp = processor
                 processor = dsp
-                previousDsp?.release()
+                runCatching { previousDsp?.release() }
                 inputEnvelope = TransportFadeEnvelope(sr.toFloat(), INPUT_FADE_IN_MS, PAUSE_FADE_OUT_MS.toFloat())
 
                 val (newTrack, targetBuf) = buildAudioTrack(sr)
@@ -2726,7 +2739,13 @@ class PlayFiPcmAudioPlayer(
             Log.e(TAG, "runAudioPipeline failed (video=$videoSyncMode uri=$uriString): ${t.message}", t)
             if (!released) {
                 mainHandler.post {
-                    if (!released) onError(t)
+                    if (!released) {
+                        try {
+                            onError(t)
+                        } catch (cbErr: Throwable) {
+                            Log.e(TAG, "onError callback failed", cbErr)
+                        }
+                    }
                 }
             }
         } finally {
@@ -2741,11 +2760,13 @@ class PlayFiPcmAudioPlayer(
             audioTrackRef = null
             trackStartedFlag = false
             currentTrackVolume = 0f
-            runCatching {
-                track?.setVolume(0f)
-                track?.pause()
-                track?.flush()
-                track?.release()
+            synchronized(trackTeardownLock) {
+                runCatching {
+                    track?.setVolume(0f)
+                    track?.pause()
+                    track?.flush()
+                    track?.release()
+                }
             }
             runCatching {
                 codec?.stop()
@@ -2754,13 +2775,20 @@ class PlayFiPcmAudioPlayer(
             runCatching {
                 extractor?.release()
             }
-            runCatching {
-                processor?.release()
-            }
+            val dspToRelease = processor
             processor = null
-            if (completedNormally && !released) {
+            runCatching {
+                dspToRelease?.release()
+            }
+            if (completedNormally && !errored && !released) {
                 mainHandler.post {
-                    if (!released) onCompletion()
+                    if (!released) {
+                        try {
+                            onCompletion()
+                        } catch (cbErr: Throwable) {
+                            Log.e(TAG, "onCompletion callback failed", cbErr)
+                        }
+                    }
                 }
             }
         }

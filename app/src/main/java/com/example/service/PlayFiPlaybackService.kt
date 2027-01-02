@@ -827,11 +827,13 @@ class PlayFiPlaybackService : Service() {
             com.example.ui.components.MediaThumbnailCache.trimMemory(level)
         } catch (_: Throwable) {
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && !isForegroundActive) {
-            cachedArtwork = null
-            themedFallbackArtwork = null
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
             missingStorageArtworkUris.clear()
-            lastArtworkKey = ""
+            if (!isForegroundActive) {
+                cachedArtwork = null
+                themedFallbackArtwork = null
+                lastArtworkKey = ""
+            }
         }
     }
 
@@ -841,10 +843,10 @@ class PlayFiPlaybackService : Service() {
             com.example.ui.components.MediaThumbnailCache.clear()
         } catch (_: Throwable) {
         }
+        missingStorageArtworkUris.clear()
         if (!isForegroundActive) {
             cachedArtwork = null
             themedFallbackArtwork = null
-            missingStorageArtworkUris.clear()
             lastArtworkKey = ""
         }
     }

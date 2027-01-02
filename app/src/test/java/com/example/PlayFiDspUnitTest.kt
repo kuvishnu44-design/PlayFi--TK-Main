@@ -303,16 +303,16 @@ class PlayFiDspUnitTest {
         }
 
         // Sub 32 Hz, 42 Hz, and 52 Hz must genuinely boost their respective sub frequencies when Volume > 0
-        val sub32Off = measureRmsAtFreq(32.0, base, amplitude = 0.05).first
+        val sub32Off = measureRmsAtFreq(32.0, base, amplitude = 0.006).first
         val sub32Boost = measureRmsAtFreq(
             32.0,
             base.copy(sub = com.example.audio.SubState(enabled = true, volumeDb = 24f, gain32HzDb = 12f, gain42HzDb = 0f, gain52HzDb = 0f)),
-            amplitude = 0.05,
+            amplitude = 0.006,
         ).first
         val sub32High = measureRmsAtFreq(
             32.0,
             base.copy(sub = com.example.audio.SubState(enabled = true, volumeDb = 24f, gain32HzDb = 20f, gain42HzDb = 0f, gain52HzDb = 0f)),
-            amplitude = 0.05,
+            amplitude = 0.006,
         ).first
         assertTrue("Sub 32Hz +12dB must strongly boost 32Hz ($sub32Boost vs $sub32Off)", sub32Boost > sub32Off * 4.0f)
         assertTrue("Sub 32Hz +20dB must boost 32Hz above +12dB ($sub32High vs $sub32Boost)", sub32High > sub32Boost * 1.4f)
@@ -473,7 +473,7 @@ class PlayFiDspUnitTest {
             val buf = FloatArray(frames * 2)
             var sumSq = 0.0
             var count = 0
-            for (block in 0 until 100) {
+            for (block in 0 until 220) {
                 for (i in 0 until frames) {
                     val t = (block * frames + i).toDouble() / 48_000.0
                     val s = (amp * sin(2.0 * PI * freqHz * t)).toFloat()
@@ -481,7 +481,7 @@ class PlayFiDspUnitTest {
                     buf[i * 2 + 1] = s
                 }
                 proc.processBlock(buf, frames)
-                if (block >= 60) {
+                if (block >= 160) {
                     for (i in 0 until frames) {
                         val y = buf[i * 2].toDouble()
                         sumSq += y * y

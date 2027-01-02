@@ -283,6 +283,14 @@ internal class PlayFiVideoGlRenderer(
     private var idUTextureLoc = -1
 
     private val texMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val deleteTexScratch = IntArray(1)
+    private var lastLayoutVideoW = -1
+    private var lastLayoutVideoH = -1
+    private var lastLayoutViewW = -1
+    private var lastLayoutViewH = -1
+    private var lastLayoutMode: VideoSizeMode? = null
+    private var cachedScaleX = 1f
+    private var cachedScaleY = 1f
 
     private val vertexBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(QUAD_VERTICES.size * 4)
@@ -352,6 +360,7 @@ internal class PlayFiVideoGlRenderer(
         hasReceivedFrame = false
         notifiedFirstFrame = false
         pendingFrames.set(0)
+        lastLayoutViewW = -1
         Matrix.setIdentityM(texMatrix, 0)
 
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -445,11 +454,12 @@ internal class PlayFiVideoGlRenderer(
         var updated = false
         val steps = count.coerceAtMost(8)
         for (i in 0 until steps) {
-            val ok = runCatching {
+            try {
                 st.updateTexImage()
-            }.isSuccess
-            if (ok) {
                 updated = true
+            } catch (err: Throwable) {
+                android.util.Log.w("PlayFiVideo", "updateTexImage failed: ${err.message}")
+                break
             }
         }
         val remaining = count - steps
@@ -458,7 +468,11 @@ internal class PlayFiVideoGlRenderer(
             requestRenderCallback()
         }
         if (updated) {
-            runCatching { st.getTransformMatrix(texMatrix) }
+            try {
+                st.getTransformMatrix(texMatrix)
+            } catch (err: Throwable) {
+                android.util.Log.w("PlayFiVideo", "getTransformMatrix failed: ${err.message}")
+            }
             hasReceivedFrame = true
             if (!notifiedFirstFrame) {
                 notifiedFirstFrame = true
@@ -485,13 +499,27 @@ internal class PlayFiVideoGlRenderer(
         val curVideoW = params.videoWidth
         val curVideoH = params.videoHeight
 
-        val scaleLayout = computeVideoScaleLayout(
-            videoWidth = curVideoW,
-            videoHeight = curVideoH,
-            containerWidth = viewWidth.toFloat(),
-            containerHeight = viewHeight.toFloat(),
-            mode = currentMode,
-        )
+        if (curVideoW != lastLayoutVideoW ||
+            curVideoH != lastLayoutVideoH ||
+            viewWidth != lastLayoutViewW ||
+            viewHeight != lastLayoutViewH ||
+            currentMode != lastLayoutMode
+        ) {
+            val scaleLayout = computeVideoScaleLayout(
+                videoWidth = curVideoW,
+                videoHeight = curVideoH,
+                containerWidth = viewWidth.toFloat(),
+                containerHeight = viewHeight.toFloat(),
+                mode = currentMode,
+            )
+            cachedScaleX = scaleLayout.scaleX
+            cachedScaleY = scaleLayout.scaleY
+            lastLayoutVideoW = curVideoW
+            lastLayoutVideoH = curVideoH
+            lastLayoutViewW = viewWidth
+            lastLayoutViewH = viewHeight
+            lastLayoutMode = currentMode
+        }
 
         val useIdentityFastPath = currentUniforms.isIdentity && identityProgramId != 0
         if (useIdentityFastPath) {
@@ -500,7 +528,7 @@ internal class PlayFiVideoGlRenderer(
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
             GLES20.glUniform1i(idUTextureLoc, 0)
             GLES20.glUniformMatrix4fv(idUTexMatrixLoc, 1, false, texMatrix, 0)
-            GLES20.glUniform2f(idUScaleLoc, scaleLayout.scaleX, scaleLayout.scaleY)
+            GLES20.glUniform2f(idUScaleLoc, cachedScaleX, cachedScaleY)
 
             vertexBuffer.position(0)
             GLES20.glEnableVertexAttribArray(idAPositionLoc)
@@ -523,7 +551,7 @@ internal class PlayFiVideoGlRenderer(
             GLES20.glUniform1i(uTextureLoc, 0)
 
             GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
-            GLES20.glUniform2f(uScaleLoc, scaleLayout.scaleX, scaleLayout.scaleY)
+            GLES20.glUniform2f(uScaleLoc, cachedScaleX, cachedScaleY)
             GLES20.glUniform1f(uBrightnessLoc, currentUniforms.brightness)
             GLES20.glUniform1f(uContrastLoc, currentUniforms.contrast)
             GLES20.glUniform1f(uSaturationLoc, currentUniforms.saturation)
@@ -606,8 +634,8 @@ internal class PlayFiVideoGlRenderer(
         runCatching { oldSt?.release() }
 
         if (oesTextureId != 0) {
-            val tex = intArrayOf(oesTextureId)
-            runCatching { GLES20.glDeleteTextures(1, tex, 0) }
+            deleteTexScratch[0] = oesTextureId
+            runCatching { GLES20.glDeleteTextures(1, deleteTexScratch, 0) }
             oesTextureId = 0
         }
         if (programId != 0) {

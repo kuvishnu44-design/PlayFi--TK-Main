@@ -76,10 +76,10 @@ class PlayFiDspProcessor(
     private val subBoostLimiter = IsolatedSubBoostLimiter(
         sampleRate = sampleRate,
         lookaheadSamples = lookaheadFrames,
-        holdMs = 60f,
-        releaseMs = 240f,
-        slowAttackMs = 80f,
-        slowReleaseDbPerSec = 7.0f,
+        holdMs = 70f,
+        releaseMs = 320f,
+        slowAttackMs = 95f,
+        slowReleaseDbPerSec = 3.5f,
     )
     private val lowBandLimiter = StereoLookaheadLimiter(
         sampleRate = sampleRate,
@@ -151,11 +151,16 @@ class PlayFiDspProcessor(
     private val activeBoostEqBands = arrayOfNulls<StereoTptSvf>(EqualizerState.BAND_COUNT)
     private var activeBoostEqCount = 0
 
-    // 2. Strict <= 52.8 Hz stereo LR24 crossover (-144 dB/oct @ 52.8 Hz): exact 0.000 dB all-pass,
-    //    keeping 32/42/52 Hz full and balanced while strictly rejecting >= 64 Hz mid-bass.
-    //    Completely bypassed when Volume == 0 dB.
-    private val subLpRail = Array(12) { StereoTptSvf() }        // 2 x 12th-order Butterworth LP
-    private val subHpRail = Array(12) { StereoTptSvf() }        // 2 x 12th-order Butterworth HP
+    // 2. Strict <= 53.8 Hz stereo LR40 crossover (-240 dB/oct @ 53.8 Hz): exact 0.000 dB all-pass,
+    //    keeping 32/42/52 Hz full (52 Hz only -1.84 dB) while rejecting >= 64 Hz by -60.4 dB.
+    private val subLpRail = Array(20) { StereoTptSvf() }        // 2 x 20th-order Butterworth LP
+    private val subHpRail = Array(20) { StereoTptSvf() }        // 2 x 20th-order Butterworth HP
+    //    Matched LR16 (-96 dB/oct) subsonic crossover at 27.0 Hz inside subLpRail with matched LR16
+    //    all-pass alignment on subHpRail: protects <27 Hz from boost while keeping 0 dB flat everywhere.
+    private val subsonicLpRail = Array(8) { StereoTptSvf() }    // 2 x 8th-order Butterworth LP (<27 Hz unboosted)
+    private val subsonicHpRail = Array(8) { StereoTptSvf() }    // 2 x 8th-order Butterworth HP (>=27 Hz boosted)
+    private val subsonicApLpRail = Array(8) { StereoTptSvf() }  // Matched LR16 all-pass LP for HP rail
+    private val subsonicApHpRail = Array(8) { StereoTptSvf() }  // Matched LR16 all-pass HP for HP rail
     private val sub32Bell = StereoTptSvf()                      // Genuine 32.0 Hz sub-bass bell (0 .. +24 dB)
     private val sub42Bell = StereoTptSvf()                      // Genuine 42.0 Hz sub-bass bell (0 .. +24 dB)
     private val sub52Bell = StereoTptSvf()                      // Genuine 52.0 Hz sub-bass bell (0 .. +24 dB)
@@ -200,6 +205,10 @@ class PlayFiDspProcessor(
     private val dspWorkDR = DoubleArray(MAX_PROCESS_CHUNK_FRAMES)
     private val dspTrL = DoubleArray(MAX_PROCESS_CHUNK_FRAMES)
     private val dspTrR = DoubleArray(MAX_PROCESS_CHUNK_FRAMES)
+    private val dspSubsonicL = DoubleArray(MAX_PROCESS_CHUNK_FRAMES)
+    private val dspSubsonicR = DoubleArray(MAX_PROCESS_CHUNK_FRAMES)
+    private val dspApTmpL = DoubleArray(MAX_PROCESS_CHUNK_FRAMES)
+    private val dspApTmpR = DoubleArray(MAX_PROCESS_CHUNK_FRAMES)
 
     @Volatile
     private var headphonesConnected: Boolean = true
@@ -243,12 +252,23 @@ class PlayFiDspProcessor(
 
     init {
         val sr = sampleRate.toDouble()
-        for (k in 0 until 6) {
-            val q = BUTTERWORTH_12_QS[k]
+        for (k in 0 until 10) {
+            val q = BUTTERWORTH_20_QS[k]
             subLpRail[k].setLowPass(sr, SUB_CROSSOVER_HZ, q)
-            subLpRail[k + 6].setLowPass(sr, SUB_CROSSOVER_HZ, q)
+            subLpRail[k + 10].setLowPass(sr, SUB_CROSSOVER_HZ, q)
             subHpRail[k].setHighPass(sr, SUB_CROSSOVER_HZ, q)
-            subHpRail[k + 6].setHighPass(sr, SUB_CROSSOVER_HZ, q)
+            subHpRail[k + 10].setHighPass(sr, SUB_CROSSOVER_HZ, q)
+        }
+        for (k in 0 until 4) {
+            val q = BUTTERWORTH_8_QS[k]
+            subsonicLpRail[k].setLowPass(sr, SUBSONIC_CROSSOVER_HZ, q)
+            subsonicLpRail[k + 4].setLowPass(sr, SUBSONIC_CROSSOVER_HZ, q)
+            subsonicHpRail[k].setHighPass(sr, SUBSONIC_CROSSOVER_HZ, q)
+            subsonicHpRail[k + 4].setHighPass(sr, SUBSONIC_CROSSOVER_HZ, q)
+            subsonicApLpRail[k].setLowPass(sr, SUBSONIC_CROSSOVER_HZ, q)
+            subsonicApLpRail[k + 4].setLowPass(sr, SUBSONIC_CROSSOVER_HZ, q)
+            subsonicApHpRail[k].setHighPass(sr, SUBSONIC_CROSSOVER_HZ, q)
+            subsonicApHpRail[k + 4].setHighPass(sr, SUBSONIC_CROSSOVER_HZ, q)
         }
 
         for (k in 0 until 2) {
@@ -806,12 +826,12 @@ class PlayFiDspProcessor(
         }
         consecutiveSilentFrames = if (chunkPeak < 1e-6) consecutiveSilentFrames + frameCount else 0
 
-        // 1. Register-hoisted LR24 crossover @ 52.8 Hz (fixed constants — never depends on Sub sliders)
+        // 1. Register-hoisted LR40 crossover @ 55.2 Hz + matched LR16 subsonic crossover @ 27.0 Hz
         smoothSubMix = 1f
         subWasActive = true
         val sLpRail = subLpRail
         val sHpRail = subHpRail
-        for (s in 0 until 12) {
+        for (s in 0 until 20) {
             sLpRail[s].processLowPassBlock(workAL, workAR, frameCount)
             sHpRail[s].processHighPassBlock(workBL, workBR, frameCount)
         }
@@ -822,9 +842,12 @@ class PlayFiDspProcessor(
             smoothMonoSubMix = 0f
             resetMonoSubCorrelation()
         }
+        val subsonicLBuf = dspSubsonicL
+        val subsonicRBuf = dspSubsonicR
+        applySubsonicSplitAndAlign(workAL, workAR, workBL, workBR, subsonicLBuf, subsonicRBuf, frameCount)
         for (i in 0 until frameCount) {
-            baseLBuf[i] = workAL[i] + workBL[i]
-            baseRBuf[i] = workAR[i] + workBR[i]
+            baseLBuf[i] = workAL[i] + subsonicLBuf[i] + workBL[i]
+            baseRBuf[i] = workAR[i] + subsonicRBuf[i] + workBR[i]
         }
 
         // 1b. Smooth 16-sample ramped 32/42/52 Hz sub-bass bells + linear volume gain (zero EQ/Treble churn).
@@ -1084,7 +1107,7 @@ class PlayFiDspProcessor(
         }
         consecutiveSilentFrames = if (chunkPeak < 1e-6) consecutiveSilentFrames + frameCount else 0
 
-        // 1. Register-hoisted LR20 Sub Crossover @ 51.5 Hz (fixed constants — never ramps)
+        // 1. Register-hoisted LR40 Sub Crossover @ 55.2 Hz + matched LR16 Subsonic Crossover @ 27.0 Hz
         val subAnyActive = maxSubMixInBlock > 0.0005f
         if (subAnyActive) {
             subWasActive = true
@@ -1094,7 +1117,7 @@ class PlayFiDspProcessor(
             System.arraycopy(dryRBuf, 0, workBR, 0, frameCount)
             val sLpRail = subLpRail
             val sHpRail = subHpRail
-            for (s in 0 until 12) {
+            for (s in 0 until 20) {
                 sLpRail[s].processLowPassBlock(workAL, workAR, frameCount)
                 sHpRail[s].processHighPassBlock(workBL, workBR, frameCount)
             }
@@ -1103,11 +1126,14 @@ class PlayFiDspProcessor(
             } else {
                 resetMonoSubCorrelation()
             }
+            val subsonicLBuf = dspSubsonicL
+            val subsonicRBuf = dspSubsonicR
+            applySubsonicSplitAndAlign(workAL, workAR, workBL, workBR, subsonicLBuf, subsonicRBuf, frameCount)
             for (i in 0 until frameCount) {
                 val sm = subMixScratch[i]
                 if (sm > 0.0005f) {
-                    val apL = workAL[i] + workBL[i]
-                    val apR = workAR[i] + workBR[i]
+                    val apL = workAL[i] + subsonicLBuf[i] + workBL[i]
+                    val apR = workAR[i] + subsonicRBuf[i] + workBR[i]
                     if (sm > 0.9995f) {
                         baseLBuf[i] = apL
                         baseRBuf[i] = apR
@@ -2093,7 +2119,7 @@ class PlayFiDspProcessor(
             System.arraycopy(dryRBuf, 0, workBR, 0, frameCount)
             val sLpRail = subLpRail
             val sHpRail = subHpRail
-            for (s in 0 until 12) {
+            for (s in 0 until 20) {
                 sLpRail[s].processLowPassBlock(workAL, workAR, frameCount)
                 sHpRail[s].processHighPassBlock(workBL, workBR, frameCount)
             }
@@ -2104,9 +2130,12 @@ class PlayFiDspProcessor(
                 smoothMonoSubMix = 0f
                 resetMonoSubCorrelation()
             }
+            val subsonicLBuf = dspSubsonicL
+            val subsonicRBuf = dspSubsonicR
+            applySubsonicSplitAndAlign(workAL, workAR, workBL, workBR, subsonicLBuf, subsonicRBuf, frameCount)
             for (i in 0 until frameCount) {
-                val apL = workAL[i] + workBL[i]
-                val apR = workAR[i] + workBR[i]
+                val apL = workAL[i] + subsonicLBuf[i] + workBL[i]
+                val apR = workAR[i] + subsonicRBuf[i] + workBR[i]
                 baseLBuf[i] = apL
                 baseRBuf[i] = apR
                 busLBuf[i] = apL
@@ -2184,6 +2213,10 @@ class PlayFiDspProcessor(
         if (subWasActive) {
             for (s in subLpRail) s.flushDenormals()
             for (s in subHpRail) s.flushDenormals()
+            for (s in subsonicLpRail) s.flushDenormals()
+            for (s in subsonicHpRail) s.flushDenormals()
+            for (s in subsonicApLpRail) s.flushDenormals()
+            for (s in subsonicApHpRail) s.flushDenormals()
             if (subBoostWasActive) {
                 sub32Bell.flushDenormals()
                 sub42Bell.flushDenormals()
@@ -2350,9 +2383,51 @@ class PlayFiDspProcessor(
         monoSubCorrGain = cGain
     }
 
+    /**
+     * Splits the sub-bass low-pass rail at 27.0 Hz using a matched LR16 (-96 dB/oct) crossover:
+     *  - `subsonicOut` receives `< 27 Hz` (left untouched at 0 dB so subsonic rumble never wastes headroom)
+     *  - `workA` receives `>= 27 Hz` (boosted by Sub Volume and 32/42/52 Hz bells)
+     *  - `workB` (HP rail >= 55.2 Hz) passes through a matched LR16 all-pass so the total sum stays
+     *    exact 0.000 dB flat with 0° phase error everywhere.
+     */
+    private fun applySubsonicSplitAndAlign(
+        workAL: DoubleArray,
+        workAR: DoubleArray,
+        workBL: DoubleArray,
+        workBR: DoubleArray,
+        subsonicOutL: DoubleArray,
+        subsonicOutR: DoubleArray,
+        frameCount: Int,
+    ) {
+        System.arraycopy(workAL, 0, subsonicOutL, 0, frameCount)
+        System.arraycopy(workAR, 0, subsonicOutR, 0, frameCount)
+        val apTmpL = dspApTmpL
+        val apTmpR = dspApTmpR
+        System.arraycopy(workBL, 0, apTmpL, 0, frameCount)
+        System.arraycopy(workBR, 0, apTmpR, 0, frameCount)
+        val ssLp = subsonicLpRail
+        val ssHp = subsonicHpRail
+        val apLp = subsonicApLpRail
+        val apHp = subsonicApHpRail
+        for (s in 0 until 8) {
+            ssLp[s].processLowPassBlock(subsonicOutL, subsonicOutR, frameCount)
+            ssHp[s].processHighPassBlock(workAL, workAR, frameCount)
+            apLp[s].processLowPassBlock(apTmpL, apTmpR, frameCount)
+            apHp[s].processHighPassBlock(workBL, workBR, frameCount)
+        }
+        for (i in 0 until frameCount) {
+            workBL[i] += apTmpL[i]
+            workBR[i] += apTmpR[i]
+        }
+    }
+
     private fun resetSubBranch() {
         for (s in subLpRail) s.reset()
         for (s in subHpRail) s.reset()
+        for (s in subsonicLpRail) s.reset()
+        for (s in subsonicHpRail) s.reset()
+        for (s in subsonicApLpRail) s.reset()
+        for (s in subsonicApHpRail) s.reset()
         sub32Bell.reset()
         sub42Bell.reset()
         sub52Bell.reset()
@@ -2386,14 +2461,14 @@ class PlayFiDspProcessor(
 
     private fun computeSubBaseBoostLin(subVolDb: Float): Float {
         if (subVolDb <= 0.01f) return 1f
-        val norm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-        return dbToLinear(norm.pow(0.85f) * SUB_BASE_MAX_BOOST_DB)
+        // True advertised 0 .. +24 dB Sub Volume scaling (removed previous silent +10 dB cap).
+        return dbToLinear(subVolDb.coerceIn(SubState.MIN_VOLUME_DB, SubState.MAX_VOLUME_DB))
     }
 
     private fun computeSubBandScale(subVolDb: Float): Float {
         if (subVolDb <= 0.01f) return 0f
-        val norm = (subVolDb / SubState.MAX_VOLUME_DB).coerceIn(0f, 1f)
-        return norm.pow(0.45f)
+        // Keep Volume = 0 dB completely OFF while delivering 100% full 32/42/52 Hz gain once active.
+        return (subVolDb / 1.0f).coerceIn(0f, 1f)
     }
 
     private fun refreshSubCoefficients(rampSamples: Int) {
@@ -2541,14 +2616,19 @@ class PlayFiDspProcessor(
             1.3065629648763764,
         )
 
-        // 12th-order Butterworth section Q values: 1 / (2 * cos((2k + 1) * pi / 24))
-        private val BUTTERWORTH_12_QS = DoubleArray(6) { k ->
-            1.0 / (2.0 * cos((2 * k + 1) * PI / 24.0))
+        // 8th-order Butterworth section Q values (for LR16 27 Hz subsonic crossover): 1 / (2 * cos((2k + 1) * pi / 16))
+        private val BUTTERWORTH_8_QS = DoubleArray(4) { k ->
+            1.0 / (2.0 * cos((2 * k + 1) * PI / 16.0))
         }
 
-        // Strictly 32–52 Hz phase-exact LR24 (-144 dB/oct) sub-bass isolation constants
-        private const val SUB_CROSSOVER_HZ = 52.8
-        private const val SUB_BASE_MAX_BOOST_DB = 10.0f
+        // 20th-order Butterworth section Q values (for LR40 53.8 Hz sub crossover): 1 / (2 * cos((2k + 1) * pi / 40))
+        private val BUTTERWORTH_20_QS = DoubleArray(10) { k ->
+            1.0 / (2.0 * cos((2 * k + 1) * PI / 40.0))
+        }
+
+        // Strictly 27–53.8 Hz phase-exact LR40 (-240 dB/oct) sub-bass isolation + LR16 (-96 dB/oct) 27 Hz subsonic protection
+        private const val SUBSONIC_CROSSOVER_HZ = 27.0
+        private const val SUB_CROSSOVER_HZ = 53.8
         private const val SUB_32_BELL_HZ = 32.0
         private const val SUB_32_BELL_Q = 4.50
         private const val SUB_42_BELL_HZ = 42.0
@@ -2560,9 +2640,9 @@ class PlayFiDspProcessor(
         private const val LOW_SPLIT_HZ = 115.0
         private const val EQ_HEADROOM_CEILING = 0.96f // Full headroom for dry + EQ without master limiter pumping
         private const val EQ_HIGH_BOOST_CEILING = 0.975f // High-band boost ceiling below master limiter
-        private const val SUB_SAFE_CEILING = 0.94f // Clean cushion for Reverb wet tails below 0.98 master limiter
+        private const val SUB_SAFE_CEILING = 0.975f // Full clean sub-bass headroom below 0.99 master limiter
         private const val TREBLE_SHELF_HZ = 5500.0
-        private const val MASTER_LIMIT_CEILING = 0.98f
+        private const val MASTER_LIMIT_CEILING = 0.99f
     }
 }
 

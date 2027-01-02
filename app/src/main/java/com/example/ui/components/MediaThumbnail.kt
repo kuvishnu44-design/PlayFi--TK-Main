@@ -51,6 +51,9 @@ object MediaThumbnailCache {
     private const val NORMAL_MAX_CACHE_KB = 12 * 1024 // 12 MB cap on higher-RAM devices
 
     @Volatile
+    private var deviceConfigured: Boolean = false
+
+    @Volatile
     private var configuredMaxKb: Int = computeInitialCacheKb()
 
     private var cache: LruCache<String, Bitmap> = createCache(configuredMaxKb)
@@ -70,20 +73,36 @@ object MediaThumbnailCache {
 
     /**
      * Adjust cache ceiling once we have a Context to inspect `ActivityManager.isLowRamDevice`.
+     * Uses a volatile fast path so subsequent thumbnail loads avoid locking and system service lookups.
      */
-    @Synchronized
-    fun configureForDevice(context: Context) {
-        val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val isLowRam = am?.isLowRamDevice == true
-        val heapKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(16 * 1024)
-        val desiredKb = if (isLowRam || heapKb <= 192 * 1024) {
-            minOf(heapKb / 16, LOW_RAM_CACHE_KB).coerceAtLeast(2 * 1024)
-        } else {
-            (heapKb / 12).coerceIn(DEFAULT_CACHE_KB, NORMAL_MAX_CACHE_KB)
+    fun configureForDevice(context: Context, force: Boolean = false) {
+        if (!force && deviceConfigured) return
+        synchronized(this) {
+            if (!force && deviceConfigured) return
+            val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val isLowRam = am?.isLowRamDevice == true
+            val heapKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(16 * 1024)
+            val desiredKb = if (isLowRam || heapKb <= 192 * 1024) {
+                minOf(heapKb / 16, LOW_RAM_CACHE_KB).coerceAtLeast(2 * 1024)
+            } else {
+                (heapKb / 12).coerceIn(DEFAULT_CACHE_KB, NORMAL_MAX_CACHE_KB)
+            }
+            if (desiredKb != configuredMaxKb) {
+                configuredMaxKb = desiredKb
+                cache.resize(desiredKb)
+            }
+            deviceConfigured = true
         }
-        if (desiredKb != configuredMaxKb) {
-            configuredMaxKb = desiredKb
-            cache.resize(desiredKb)
+    }
+
+    internal fun maxSizeKbForTesting(): Int = cache.maxSize()
+
+    internal fun sizeKbForTesting(): Int = cache.size()
+
+    internal fun resetConfigurationForTesting() {
+        synchronized(this) {
+            deviceConfigured = false
+            cache.evictAll()
         }
     }
 

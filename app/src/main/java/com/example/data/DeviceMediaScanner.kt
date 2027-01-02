@@ -498,6 +498,9 @@ object DeviceMediaScanner {
                 @Suppress("DEPRECATION")
                 val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
 
+                val dateFmt = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
+                val reusableDate = Date()
+
                 while (cursor.moveToNext()) {
                     val mediaId = cursor.getLongOrDefault(idCol, -1L)
                     if (mediaId < 0L) continue
@@ -547,7 +550,7 @@ object DeviceMediaScanner {
                         MediaItem(
                             id = stableId,
                             title = title,
-                            date = if (recentMs > 0L) formatDateLabel(recentMs) else "Unknown",
+                            date = if (recentMs > 0L) formatDateLabel(recentMs, dateFmt, reusableDate) else "Unknown",
                             fileSize = formatSizeLabel(sizeBytes),
                             sizeBytesMb = sizeMb,
                             format = formatLabel,
@@ -654,6 +657,9 @@ object DeviceMediaScanner {
                     -1
                 }
 
+                val dateFmt = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
+                val reusableDate = Date()
+
                 while (cursor.moveToNext()) {
                     val mediaId = cursor.getLongOrDefault(idCol, -1L)
                     if (mediaId < 0L) continue
@@ -721,7 +727,7 @@ object DeviceMediaScanner {
                         MediaItem(
                             id = stableId,
                             title = title,
-                            date = if (recentMs > 0L) formatDateLabel(recentMs) else "Unknown",
+                            date = if (recentMs > 0L) formatDateLabel(recentMs, dateFmt, reusableDate) else "Unknown",
                             fileSize = formatSizeLabel(sizeBytes),
                             sizeBytesMb = sizeMb,
                             format = formatLabel,
@@ -830,8 +836,9 @@ object DeviceMediaScanner {
         }
     }
 
-    private fun formatDateLabel(timeMs: Long): String = try {
-        SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timeMs))
+    private fun formatDateLabel(timeMs: Long, dateFmt: SimpleDateFormat, reusableDate: Date): String = try {
+        reusableDate.time = timeMs
+        dateFmt.format(reusableDate)
     } catch (_: Throwable) {
         "Unknown"
     }

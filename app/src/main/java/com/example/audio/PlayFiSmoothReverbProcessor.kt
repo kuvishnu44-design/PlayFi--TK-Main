@@ -3,6 +3,7 @@ package com.example.audio
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -162,6 +163,7 @@ class PlayFiSmoothReverbProcessor(
     )
     private val paramVersion = AtomicLong(1L)
     private val pendingReset = AtomicBoolean(false)
+    private val nativeLock = ReentrantReadWriteLock()
     private val nativeHandle = AtomicLong(
         if (PlayFiNativeReverbBridge.isAvailable) PlayFiNativeReverbBridge.create(sr) else 0L,
     )
@@ -228,10 +230,16 @@ class PlayFiSmoothReverbProcessor(
      * Releases the native C++17 reverb engine handle if one was created. Idempotent.
      */
     fun release() {
-        val handle = nativeHandle.getAndSet(0L)
-        if (handle != 0L) {
+        val writeLock = nativeLock.writeLock()
+        writeLock.lock()
+        try {
+            val handle = nativeHandle.getAndSet(0L)
             nativeInitialized = false
-            PlayFiNativeReverbBridge.destroy(handle)
+            if (handle != 0L) {
+                runCatching { PlayFiNativeReverbBridge.destroy(handle) }
+            }
+        } finally {
+            writeLock.unlock()
         }
     }
 
@@ -247,44 +255,50 @@ class PlayFiSmoothReverbProcessor(
         diffusionPercent: Float,
         forceAlgorithm: Boolean = false,
     ) {
-        val handle = nativeHandle.get()
-        if (handle == 0L) return
-        val needsAlgorithm = !nativeInitialized || forceAlgorithm || algorithmId != nativeLastAlgoId
-        if (needsAlgorithm) {
-            PlayFiNativeReverbBridge.setParamsWithPreset(
-                handle = handle,
-                enabled = enabled,
-                volumePercent = volumePercent,
-                distancePercent = distancePercent,
-                spreadPercent = spreadPercent,
-                algorithmId = algorithmId,
-                depthPercent = depthPercent,
-                diffusionPercent = diffusionPercent,
-            )
-            nativeInitialized = true
-            nativeLastEnabled = enabled
-            nativeLastAlgoId = algorithmId
-            nativeLastVolume = volumePercent
-            nativeLastDistance = distancePercent
-            nativeLastSpread = spreadPercent
-            return
-        }
-        if (enabled != nativeLastEnabled ||
-            volumePercent != nativeLastVolume ||
-            distancePercent != nativeLastDistance ||
-            spreadPercent != nativeLastSpread
-        ) {
-            PlayFiNativeReverbBridge.setParams(
-                handle = handle,
-                enabled = enabled,
-                volumePercent = volumePercent,
-                distancePercent = distancePercent,
-                spreadPercent = spreadPercent,
-            )
-            nativeLastEnabled = enabled
-            nativeLastVolume = volumePercent
-            nativeLastDistance = distancePercent
-            nativeLastSpread = spreadPercent
+        val readLock = nativeLock.readLock()
+        readLock.lock()
+        try {
+            val handle = nativeHandle.get()
+            if (handle == 0L) return
+            val needsAlgorithm = !nativeInitialized || forceAlgorithm || algorithmId != nativeLastAlgoId
+            if (needsAlgorithm) {
+                PlayFiNativeReverbBridge.setParamsWithPreset(
+                    handle = handle,
+                    enabled = enabled,
+                    volumePercent = volumePercent,
+                    distancePercent = distancePercent,
+                    spreadPercent = spreadPercent,
+                    algorithmId = algorithmId,
+                    depthPercent = depthPercent,
+                    diffusionPercent = diffusionPercent,
+                )
+                nativeInitialized = true
+                nativeLastEnabled = enabled
+                nativeLastAlgoId = algorithmId
+                nativeLastVolume = volumePercent
+                nativeLastDistance = distancePercent
+                nativeLastSpread = spreadPercent
+                return
+            }
+            if (enabled != nativeLastEnabled ||
+                volumePercent != nativeLastVolume ||
+                distancePercent != nativeLastDistance ||
+                spreadPercent != nativeLastSpread
+            ) {
+                PlayFiNativeReverbBridge.setParams(
+                    handle = handle,
+                    enabled = enabled,
+                    volumePercent = volumePercent,
+                    distancePercent = distancePercent,
+                    spreadPercent = spreadPercent,
+                )
+                nativeLastEnabled = enabled
+                nativeLastVolume = volumePercent
+                nativeLastDistance = distancePercent
+                nativeLastSpread = spreadPercent
+            }
+        } finally {
+            readLock.unlock()
         }
     }
 
@@ -516,9 +530,15 @@ class PlayFiSmoothReverbProcessor(
      * Wait-free, lock-free reset request. Buffer clearing executes safely on the audio thread.
      */
     fun reset() {
-        val handle = nativeHandle.get()
-        if (handle != 0L) {
-            PlayFiNativeReverbBridge.reset(handle)
+        val readLock = nativeLock.readLock()
+        readLock.lock()
+        try {
+            val handle = nativeHandle.get()
+            if (handle != 0L) {
+                PlayFiNativeReverbBridge.reset(handle)
+            }
+        } finally {
+            readLock.unlock()
         }
         pendingReset.set(true)
     }
@@ -650,10 +670,16 @@ class PlayFiSmoothReverbProcessor(
         val safeFrames = min(frameCount, maxFrames - offsetFrames)
         if (safeFrames <= 0) return
 
-        val handle = nativeHandle.get()
-        if (handle != 0L && channels == 2) {
-            PlayFiNativeReverbBridge.processBlockRange(handle, interleavedStereo, offsetFrames, safeFrames)
-            return
+        val readLock = nativeLock.readLock()
+        readLock.lock()
+        try {
+            val handle = nativeHandle.get()
+            if (handle != 0L && channels == 2) {
+                PlayFiNativeReverbBridge.processBlockRange(handle, interleavedStereo, offsetFrames, safeFrames)
+                return
+            }
+        } finally {
+            readLock.unlock()
         }
 
         if (pendingReset.getAndSet(false)) {

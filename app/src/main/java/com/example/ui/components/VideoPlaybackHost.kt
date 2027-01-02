@@ -1169,7 +1169,7 @@ private fun SharedRealVideoEngine(
                     },
                 ).also { tv ->
                     runtime.textureViewRef = tv
-                    tv.isOpaque = displayMode != VideoStageDisplayMode.FLOATING
+                    tv.isOpaque = false
                     tv.setRenderSuppressed(displayMode == VideoStageDisplayMode.HIDDEN_AUDIO_ONLY)
                     tv.updateRenderParams(
                         colorAdjust = colorAdjust,
@@ -1180,10 +1180,6 @@ private fun SharedRealVideoEngine(
                 }
             },
             update = { tv ->
-                val wantOpaque = displayMode != VideoStageDisplayMode.FLOATING
-                if (tv.isOpaque != wantOpaque) {
-                    tv.isOpaque = wantOpaque
-                }
                 tv.setRenderSuppressed(displayMode == VideoStageDisplayMode.HIDDEN_AUDIO_ONLY)
                 tv.updateRenderParams(
                     colorAdjust = colorAdjust,
